@@ -48,6 +48,12 @@ esac
 if [[ "$1" == "test" && -n "\${FAKE_TEST_OUTPUT:-}" ]]; then printf '%s\\n%s' "$FAKE_TEST_OUTPUT" "\${FAKE_TEST_PARTIAL:-}"; fi
 if [[ "$1" == "test" && -n "\${FAKE_WAIT_FOR_CHECK_LOG:-}" ]]; then wait-for-live-update "$FAKE_WAIT_FOR_CHECK_LOG" || exit 1; fi
 if [[ "$1" == "test" && -n "\${FAKE_TEST_PARTIAL:-}" ]]; then printf '%s\\n' "\${FAKE_TEST_PARTIAL_REST:-}"; fi
+# 監督役が親か親の親かは bash が fork を省くかで変わるので、祖先をたどって探す
+if [[ "$1" == "test" && -n "\${FAKE_TERM_DEPLOY:-}" ]]; then
+  pid=$PPID
+  until [[ "$pid" -le 1 ]] || tr '\\0' ' ' < "/proc/$pid/cmdline" | grep -q banto-deploy; do pid="$(cut -d' ' -f4 "/proc/$pid/stat")"; done
+  [[ "$pid" -gt 1 ]] && kill -TERM "$pid"
+fi
 if [[ "$1" == "test" && -n "\${FAKE_TEST_FAIL:-}" ]]; then echo "(fail) テストが 1 件落ちました"; exit 1; fi
 echo "bun $*"
 `,
@@ -59,6 +65,7 @@ case "$*" in
     if [[ -n "\${FAKE_WAIT_FOR_BOOT_LOG:-}" ]]; then wait-for-live-update "$FAKE_WAIT_FOR_BOOT_LOG" || exit 1; fi
     echo active ;;
   *restart*)
+    if [[ -n "\${FAKE_RESTART_FAILS:-}" ]]; then exit 1; fi
     if [[ "$(basename "$(readlink -f "$BANTO_STATE_DIR/current")")" != "\${FAKE_BROKEN_SHA:-}" ]]; then
       echo '{"pid":4242}' > "$BANTO_STATE_DIR/ready.json"
     fi ;;
@@ -329,6 +336,30 @@ describe("banto-deploy のログの途中経過", () => {
     expect(midway.some((text) => text.includes("テスト実行中"))).toBe(true);
     expect(midway.join("\n")).not.toContain("plain-l");
     expect(checkLog?.at(-1)).toContain("接続します [伏せました]");
+  });
+});
+
+describe("banto-deploy が途中で止まったとき", () => {
+  function lastProgress() {
+    return slackCalls()
+      .filter((call) => call.method === "chat.update" && call.fields.ts === PROGRESS_TS)
+      .at(-1)?.fields.text;
+  }
+
+  it("思わぬ失敗で抜けたら、進み具合の投稿を中断されたと書き換える", () => {
+    const result = deploy({ FAKE_RESTART_FAILS: "1" });
+
+    expect(result.exitCode).not.toBe(0);
+    expect(lastProgress()).toContain("⏹");
+    expect(lastProgress()).toContain("中断されました");
+  });
+
+  it("TERM で止められたら、進み具合の投稿を中断されたと書き換える", () => {
+    const result = deploy({ FAKE_TERM_DEPLOY: "1" });
+
+    expect(result.exitCode).not.toBe(0);
+    expect(lastProgress()).toContain("⏹");
+    expect(lastProgress()).toContain("中断されました");
   });
 });
 

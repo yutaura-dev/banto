@@ -111,7 +111,6 @@ log_message() {
 live_interval=5
 live_ts=""
 live_pid=""
-trap '[[ -z "$live_pid" ]] || kill "$live_pid" 2>/dev/null || true' EXIT
 
 # $1 見出し、残り: ログの末尾を出すコマンド
 live_start() {
@@ -184,6 +183,26 @@ live_finish() {
     detail "$1"
   fi
 }
+
+result_reported=0
+
+finish() {
+  result_reported=1
+  exit "$1"
+}
+
+on_exit() {
+  stop_live_loop
+  ((result_reported == 0)) && [[ -n "$progress_ts" ]] || return 0
+  # 待つのを短くする理由: systemd に止められたときは、残りの時間で抜けなければならないため
+  local slack_max_seconds=5
+  local text="⏹ \`$short\` のデプロイは中断されました。いま動いているリリースは確かめていません"
+  echo "$text"
+  slack chat.update "ts=$progress_ts" "text=$text" >/dev/null
+}
+trap on_exit EXIT
+# TERM などを exit に変える理由: bash は捕まえていないシグナルで死ぬとき EXIT の trap を走らせず、投稿が「途中」のまま残るため
+trap 'exit 143' TERM INT HUP
 
 build() {
   if [[ -f "$release/.banto-built" ]]; then return 0; fi
@@ -274,7 +293,7 @@ build || build_status=$?
 live_finish "$(log_message "検査ログの末尾（全体は $release.build.log）" "$(check_log)")"
 if ((build_status != 0)); then
   progress "❌ \`$short\` の検査に失敗したので、入れ替えませんでした。ログはスレッドに書きました"
-  exit 1
+  finish 1
 fi
 
 previous="$(readlink -f "$current" 2>/dev/null || true)"
@@ -287,6 +306,8 @@ if watch_boot "$switched_at" "$short"; then
   else
     progress "✅ \`$short\` をデプロイしました"
   fi
+  # 片付けより先に印を付ける理由: 片付けで落ちても、伝え終えた ✅ を ⏹ で上書きしないため
+  result_reported=1
   cleanup_old_releases
   exit 0
 fi
@@ -303,4 +324,4 @@ if [[ -n "$previous" && -d "$previous" ]]; then
 else
   progress "🚨 \`$short\` の起動を確かめられず、戻せる前のリリースもありません。SSH か Remote Control で直してください"
 fi
-exit 1
+finish 1
