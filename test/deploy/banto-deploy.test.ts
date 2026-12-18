@@ -29,6 +29,10 @@ if [[ -n "\${FAKE_SLACK_STALLS:-}" && "$args" == *chat.update* && "$args" != *"t
   read -t 60 -u "$fd" || true
   exit 28
 fi
+if [[ -n "\${FAKE_FINAL_UPDATE_FAILS:-}" && "$args" == *chat.update* && "$args" != *"ts=${PROGRESS_TS}"* && "$args" != *途中* ]]; then
+  printf '{"ok":false,"error":"ratelimited"}'
+  exit 0
+fi
 printf '{"ok":true,"channel":"C-main","ts":"%s"}' "$ts"
 `,
   git: `#!/usr/bin/env bash
@@ -321,6 +325,19 @@ describe("banto-deploy のログの途中経過", () => {
     expect(midway.some((text) => text.includes("テスト実行中"))).toBe(true);
     expect(midway.join("\n")).not.toContain("plain-l");
     expect(checkLog?.at(-1)).toContain("接続します [伏せました]");
+  });
+});
+
+describe("banto-deploy の最終のログの届け方", () => {
+  it("最終の書き換えを Slack が受け付けなければ、最終のログを新しくスレッドに投稿する", () => {
+    const result = deploy({ FAKE_TEST_OUTPUT: "(pass) 最後のテスト", FAKE_FINAL_UPDATE_FAILS: "1" });
+
+    expect(result.exitCode).toBe(0);
+    const posted = slackCalls()
+      .filter((call) => call.method === "chat.postMessage" && call.fields.thread_ts === PROGRESS_TS)
+      .map((call) => call.fields.text ?? "");
+    expect(posted).toContainEqual(expect.stringContaining("検査ログの末尾"));
+    expect(posted).toContainEqual(expect.stringContaining("末尾 40 行"));
   });
 });
 

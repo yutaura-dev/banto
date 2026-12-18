@@ -172,11 +172,16 @@ live_finish() {
     detail "$1" >/dev/null
     return 0
   fi
-  local text
+  local text response
   text="$(redact "$1")"
-  echo "$text"
-  slack chat.update "ts=$live_ts" "text=$text" >/dev/null
+  # 最終の書き換えだけ応答を確かめる理由: 失敗するとスレッドに古い途中のログが残り、それが最終だと読み違えるため
+  response="$(slack chat.update "ts=$live_ts" "text=$text")"
   live_ts=""
+  if [[ "$response" == *'"ok":true'* ]]; then
+    echo "$text"
+  else
+    detail "$1"
+  fi
 }
 
 build() {
