@@ -63,6 +63,20 @@ describe("createClaudeRunner", () => {
     expect(envKeys).not.toContain("BANTO_WORKER_SLACK_BOT_TOKEN");
   });
 
+  it("Slack CLI が渡すトークンも手代の環境に渡さない", async () => {
+    const run = createClaudeRunner({
+      command: fakeClaude,
+      cwd: dir,
+      env: { PATH: process.env.PATH ?? "", SLACK_APP_TOKEN: "x", SLACK_BOT_TOKEN: "x", SLACK_CLI_XAPP: "x", SLACK_CLI_XOXB: "x" },
+    });
+
+    const outcome = await run({ kind: "start", sessionId: "s-1" }, "hi");
+
+    if (!outcome.ok) throw new Error(outcome.error);
+    const envKeys: string[] = JSON.parse(outcome.text).envKeys;
+    expect(envKeys.filter((key) => key.startsWith("SLACK_"))).toEqual([]);
+  });
+
   it("結果を出さずに終わったら、終了コードと stderr を添えて失敗にする", async () => {
     const run = createClaudeRunner({ command: fakeClaude, cwd: dir });
 

@@ -1,40 +1,26 @@
 # 手代用の Slack app を用意する
 
 手代（worker）用の app を 1 つ作る。番頭（main）用の app は Phase 2 で別に作る（[ADR-0002](decisions/0002-main-and-worker-architecture.md)）。
+app の定義は `slack-apps/worker/`（Slack CLI のプロジェクト）にあり、manifest は `manifest.json`。
 
-1. https://api.slack.com/apps で **Create New App → From a manifest** を選び、下の manifest を貼る
-2. **Basic Information → App-Level Tokens** で `connections:write` のトークンを作る → `BANTO_WORKER_SLACK_APP_TOKEN`
-3. ワークスペースにインストールし、**OAuth & Permissions** の Bot User OAuth Token を控える → `BANTO_WORKER_SLACK_BOT_TOKEN`
-4. 手代用のチャンネルを作って bot を招待し、チャンネル ID を控える → `BANTO_WORKER_SLACK_CHANNEL_ID`
-5. 自分の Slack ユーザー ID → `BANTO_OWNER_SLACK_USER_ID`
+## 手元で動かす（slack run）
 
-値はすべて `.env.local` に書く（公開リポジトリには置かない）。
+Slack CLI が開発用の app を作ってワークスペースに入れ、トークンを環境変数で渡して起動する。トークンを手でコピーしなくてよい。
 
-```yaml
-display_information:
-  name: banto-worker
-features:
-  bot_user:
-    display_name: banto-worker
-    always_online: true
-oauth_config:
-  scopes:
-    bot:
-      - channels:history
-      - groups:history
-      - chat:write
-settings:
-  event_subscriptions:
-    bot_events:
-      - message.channels
-      - message.groups
-  socket_mode_enabled: true
-```
+1. `slack auth list` でワークスペースにログイン済みか確かめる（無ければ `slack login`）
+2. 手代用のチャンネルを作り、`.env.local` に次を書く（公開リポジトリには置かない）
+   - `BANTO_OWNER_SLACK_USER_ID` — 自分のユーザー ID（`slack auth list` の User ID）
+   - `BANTO_WORKER_SLACK_CHANNEL_ID` — 手代用チャンネルの ID
+   - `BANTO_WORKER_CWD` — 手代（claude）を動かすディレクトリ
+3. `cd slack-apps/worker && slack run`
+4. 手代用チャンネルに bot（`banto-worker (local)`）を招待する
 
-`groups:history` / `message.groups` はチャンネルを private にする場合のため。public だけなら外してよい。
+## 常駐させる
 
-## 起動
+`slack app install -E deployed` で本番用の app を作ってインストールする。
+常駐プロセスには長く使えるトークンが要るので、app 設定の画面から次を取って `.env.local`（または常駐先の env ファイル）に書く。
 
-```sh
-bun run worker
-```
+- **Basic Information → App-Level Tokens** で `connections:write` のトークンを作る → `BANTO_WORKER_SLACK_APP_TOKEN`
+- **OAuth & Permissions** の Bot User OAuth Token → `BANTO_WORKER_SLACK_BOT_TOKEN`
+
+`groups:history` / `message.groups` はチャンネルを private にする場合のため。

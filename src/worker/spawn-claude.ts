@@ -30,10 +30,14 @@ export function createClaudeRunner(options: ClaudeRunnerOptions) {
   };
 }
 
-// 手代に banto の設定を見せない理由: 手代は外から届いたテキストで動くので、
-// Slack のトークンを読めると、誘導されて外へ漏らす経路になるため。
+// 手代に banto の設定と Slack のトークン（Slack CLI が SLACK_* で渡す分を含む）を見せない理由:
+// 手代は外から届いたテキストで動くので、トークンを読めると、誘導されて外へ漏らす経路になるため。
+const HIDDEN_ENV_PREFIXES = ["BANTO_", "SLACK_"];
+
 function withoutBantoSettings(env: Record<string, string | undefined>): Record<string, string> {
   return Object.fromEntries(
-    Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined && !entry[0].startsWith("BANTO_")),
+    Object.entries(env).filter(
+      (entry): entry is [string, string] => entry[1] !== undefined && !HIDDEN_ENV_PREFIXES.some((prefix) => entry[0].startsWith(prefix)),
+    ),
   );
 }

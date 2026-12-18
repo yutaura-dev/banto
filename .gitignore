@@ -5,3 +5,7 @@
 .env*.local
 
 node_modules/
+
+# Slack CLI がワークスペースごとの app ID・チーム ID を書き込む（公開リポジトリに置かない）
+slack-apps/*/.slack/apps*.json
+slack-apps/*/.slack/cache/
