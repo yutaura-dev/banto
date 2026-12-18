@@ -61,6 +61,7 @@
 - [ADR-0005: 手代はスレッドごとに、指定したリポジトリの worktree で動く](decisions/0005-worker-runs-in-per-thread-worktree.md)
 - [ADR-0006: 番頭も Agent SDK で、1 つの長いセッションとして動かす](decisions/0006-main-runs-as-long-lived-agent-sdk-session.md)
 - [ADR-0007: 番頭と手代の受け渡しはプロセスの中で行い、会話の場には記録として残す](decisions/0007-in-process-handoff-between-main-and-worker.md)
+- [ADR-0008: Slack app は番頭と手代で 1 つにする](decisions/0008-single-slack-app.md)
 
 ## 外部依存
 

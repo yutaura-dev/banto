@@ -24,7 +24,7 @@ direnv allow          # nix devShell と .env / .env.local を有効化（初回
 $EDITOR .env.local    # 秘匿値と自分の環境の値を記入（キーは .env を参照）
 bun install
 bun test
-(cd slack-apps/worker && slack run)  # 手代を手元で起動（詳しくは docs/slack-app.md）
+(cd slack-apps/banto && slack run)  # 手元で起動（詳しくは docs/slack-app.md）
 ```
 
 ## ドキュメント

@@ -21,7 +21,7 @@ const sessions = await FileSessionStore.open(config.sessionStorePath);
 const approvals = new ApprovalBook(new Set([config.ownerId]));
 
 const bot = new Chat({
-  userName: "banto-worker",
+  userName: "banto",
   adapters: {
     slack: createSlackAdapter({ mode: "socket", botToken: config.slack.botToken, appToken: config.slack.appToken }),
   },

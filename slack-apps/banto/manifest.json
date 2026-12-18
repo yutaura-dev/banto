@@ -1,11 +1,11 @@
 {
   "display_information": {
-    "name": "banto-worker",
-    "description": "banto の手代。1 スレッド = 1 セッションで仕事を進める"
+    "name": "banto",
+    "description": "banto の番頭と手代。#main で番頭と話し、#worker で手代が 1 スレッド = 1 セッションで仕事を進める"
   },
   "features": {
     "bot_user": {
-      "display_name": "banto-worker",
+      "display_name": "banto",
       "always_online": true
     }
   },
@@ -15,6 +15,7 @@
         "channels:history",
         "groups:history",
         "chat:write",
+        "chat:write.customize",
         "users:read"
       ]
     }

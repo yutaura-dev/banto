@@ -3,8 +3,8 @@ import { loadWorkerConfig } from "../../src/worker/config";
 
 const REQUIRED = {
   BANTO_OWNER_SLACK_USER_ID: "U-owner",
-  BANTO_WORKER_SLACK_BOT_TOKEN: "bot-token",
-  BANTO_WORKER_SLACK_APP_TOKEN: "app-token",
+  BANTO_SLACK_BOT_TOKEN: "bot-token",
+  BANTO_SLACK_APP_TOKEN: "app-token",
   BANTO_WORKER_SLACK_CHANNEL_ID: "C-worker",
   BANTO_WORKER_REPOS_ROOT: "/home/someone/work/github.com",
   BANTO_WORKER_ALLOWED_ORGS: "some-org",
@@ -25,9 +25,9 @@ describe("loadWorkerConfig", () => {
   });
 
   it("欠けている必須の値を、すべて名前を挙げてエラーにする", () => {
-    const { BANTO_WORKER_SLACK_BOT_TOKEN, BANTO_WORKER_REPOS_ROOT, ...rest } = REQUIRED;
+    const { BANTO_SLACK_BOT_TOKEN, BANTO_WORKER_REPOS_ROOT, ...rest } = REQUIRED;
 
-    expect(() => loadWorkerConfig(rest)).toThrow(/BANTO_WORKER_SLACK_BOT_TOKEN.*BANTO_WORKER_REPOS_ROOT/);
+    expect(() => loadWorkerConfig(rest)).toThrow(/BANTO_SLACK_BOT_TOKEN.*BANTO_WORKER_REPOS_ROOT/);
   });
 
   it("手代を任せる org の許可リストを、カンマ区切りから小文字にそろえて読む", () => {

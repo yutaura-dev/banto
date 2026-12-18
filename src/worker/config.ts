@@ -15,8 +15,8 @@ type Env = Record<string, string | undefined>;
 
 const REQUIRED_KEYS = [
   "BANTO_OWNER_SLACK_USER_ID",
-  "BANTO_WORKER_SLACK_BOT_TOKEN",
-  "BANTO_WORKER_SLACK_APP_TOKEN",
+  "BANTO_SLACK_BOT_TOKEN",
+  "BANTO_SLACK_APP_TOKEN",
   "BANTO_WORKER_SLACK_CHANNEL_ID",
   "BANTO_WORKER_REPOS_ROOT",
   "BANTO_WORKER_ALLOWED_ORGS",
@@ -32,8 +32,8 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
   return {
     ownerId: required("BANTO_OWNER_SLACK_USER_ID"),
     slack: {
-      botToken: required("BANTO_WORKER_SLACK_BOT_TOKEN"),
-      appToken: required("BANTO_WORKER_SLACK_APP_TOKEN"),
+      botToken: required("BANTO_SLACK_BOT_TOKEN"),
+      appToken: required("BANTO_SLACK_APP_TOKEN"),
       channelId: required("BANTO_WORKER_SLACK_CHANNEL_ID"),
     },
     reposRoot: required("BANTO_WORKER_REPOS_ROOT"),
