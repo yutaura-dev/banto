@@ -89,6 +89,13 @@ const deploy =
         mainHead: async () => (await run("git", ["ls-remote", deployRepo, "refs/heads/main"])).stdout.split("\t")[0] ?? "",
         // --no-block で頼むだけにする理由: 監督役は banto 自身を再起動するので、終わりを待つと自分の停止を待つことになるため
         startDeploy: async (sha) => void (await run("systemctl", ["--user", "start", "--no-block", `banto-deploy@${sha}.service`])),
+        askOwner: (sha) =>
+          askOwner(
+            mainChannelConversation,
+            mainChannelId,
+            { id: crypto.randomUUID(), toolName: "mcp__banto__deploy", input: { sha } },
+            new AbortController().signal,
+          ),
       });
 const bantoTools = createSdkMcpServer({
   name: "banto",
@@ -108,7 +115,8 @@ const mainSession = new MainSession({
   state: { sessionId: mainState.sessionId, saveSessionId: (sessionId) => mainState.saveSessionId(sessionId) },
   newSessionId: () => crypto.randomUUID(),
   mcpServers: { banto: bantoTools },
-  allowedTools: ["mcp__banto__reply", "mcp__banto__post"],
+  // deploy も入れる理由: deploy は道具の中で主人に尋ねるので、SDK の側でも尋ねるとカードが 2 枚出て、分類器に断られることもあるため
+  allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__deploy"],
   appendSystemPrompt: MAIN_INSTRUCTIONS,
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),
   claudeExecutable: config.claudeExecutable,

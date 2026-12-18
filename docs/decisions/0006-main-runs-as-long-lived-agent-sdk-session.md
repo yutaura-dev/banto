@@ -1,6 +1,6 @@
 # ADR-0006: 番頭も Agent SDK で、1 つの長いセッションとして動かす
 
-- **Status**: Accepted
+- **Status**: Accepted（`permissionMode` の決定は [ADR-0010](0010-auto-permission-mode.md) で置き換え）
 - **Date**: 2026-12-19
 - **Deciders**: 作者
 

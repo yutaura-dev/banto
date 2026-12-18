@@ -95,7 +95,7 @@ describe("MainSession", () => {
     expect(turns).toEqual(["一つ目", "二つ目"]);
   });
 
-  it("主人の設定を読み、承認を自動にせず、番頭の道具と役割を渡し、API の認証情報を渡さない", async () => {
+  it("主人の設定を読み、auto の分類器が決めきれない操作だけを尋ね、番頭の道具と役割を渡し、API の認証情報を渡さない", async () => {
     const { query, calls } = fakeQuery();
     const { session } = setup(query);
 
@@ -105,7 +105,7 @@ describe("MainSession", () => {
     await running;
 
     expect(calls[0]?.cwd).toBe("/state/main");
-    expect(calls[0]?.permissionMode).toBe("default");
+    expect(calls[0]?.permissionMode).toBe("auto");
     expect(calls[0]?.settingSources).toEqual(["user", "project"]);
     expect(calls[0]?.mcpServers).toEqual({ banto: { type: "sdk" } });
     expect(calls[0]?.allowedTools).toEqual(["mcp__banto__reply"]);

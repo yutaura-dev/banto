@@ -18,7 +18,7 @@ type PermissionDecision = { behavior: "allow" } | { behavior: "deny"; message: s
 export type AgentQueryOptions = {
   cwd: string;
   env: Record<string, string>;
-  permissionMode: "default";
+  permissionMode: "auto";
   settingSources: ("user" | "project")[];
   sessionId?: string;
   resume?: string;
@@ -49,8 +49,8 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       options: {
         cwd: run.cwd,
         env,
-        // default を明示する理由: 省くと auto になりえ、主人に尋ねずに分類器が承認してしまうため。
-        permissionMode: "default",
+        // auto を明示する理由は番頭と同じ（ADR-0010）: 分類器が決めきれない操作だけを主人に尋ねる
+        permissionMode: "auto",
         // local を読まない理由: worktree には主人の手元の .claude/settings.local.json が無く、読んでも効かないため。
         settingSources: ["user", "project"],
         ...(run.kind === "start" ? { sessionId: run.sessionId } : { resume: run.sessionId }),

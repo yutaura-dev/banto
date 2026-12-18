@@ -1,6 +1,6 @@
 > **Stability**: 🌀 evolving
 > **最終更新**: 2026-12-19
-> **直近の変更 ADR**: [ADR-0009](decisions/0009-self-deploy-with-rollback.md)
+> **直近の変更 ADR**: [ADR-0010](decisions/0010-auto-permission-mode.md)
 
 # Plan — banto
 
