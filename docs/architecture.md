@@ -35,7 +35,7 @@
 | 言語 / ランタイム | TypeScript on Bun | [ADR-0003](decisions/0003-typescript-on-bun.md) |
 | 会話の場 | Slack（Socket Mode） | 外向きの接続だけで受け取れ、マシンにポートを開けなくてよい |
 | 頭脳と手足 | Claude Code（`claude -p`、Channels） | サブスクリプションの枠で動く。agent 実行基盤は自作しない（charter） |
-| データストア | TBD（次回更新時に決定。スレッドとセッションの対応表程度なので、ファイルか SQLite の想定） | |
+| データストア | JSON ファイル（スレッドとセッションの対応表のみ。`$XDG_STATE_HOME/banto/worker-sessions.json`） | 件数が少なく、検索も要らないため。一時ファイルへ書いて rename し、途中で落ちても壊れないようにしている |
 | ホスティング | 作者の NixOS マシン（systemd） | |
 | 開発環境 | nix flake + direnv | 版を `flake.lock` で固定し、手元・worktree を揃える |
 

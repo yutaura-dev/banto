@@ -1,0 +1,50 @@
+import { describe, expect, it } from "bun:test";
+import { loadWorkerConfig } from "../../src/worker/config";
+
+const REQUIRED = {
+  BANTO_OWNER_SLACK_USER_ID: "U-owner",
+  BANTO_WORKER_SLACK_BOT_TOKEN: "bot-token",
+  BANTO_WORKER_SLACK_APP_TOKEN: "app-token",
+  BANTO_WORKER_SLACK_CHANNEL_ID: "C-worker",
+  BANTO_WORKER_CWD: "/work",
+  HOME: "/home/someone",
+};
+
+describe("loadWorkerConfig", () => {
+  it("必須の値がそろっていれば、既定値を補って設定を返す", () => {
+    expect(loadWorkerConfig(REQUIRED)).toEqual({
+      ownerId: "U-owner",
+      slack: { botToken: "bot-token", appToken: "app-token", channelId: "C-worker" },
+      workerCwd: "/work",
+      maxConcurrency: 3,
+      sessionStorePath: "/home/someone/.local/state/banto/worker-sessions.json",
+      claudeCommand: "claude",
+    });
+  });
+
+  it("欠けている必須の値を、すべて名前を挙げてエラーにする", () => {
+    const { BANTO_WORKER_SLACK_BOT_TOKEN, BANTO_WORKER_CWD, ...rest } = REQUIRED;
+
+    expect(() => loadWorkerConfig(rest)).toThrow(/BANTO_WORKER_SLACK_BOT_TOKEN.*BANTO_WORKER_CWD/);
+  });
+
+  it("空文字の値は欠けているものとして扱う", () => {
+    expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_OWNER_SLACK_USER_ID: "" })).toThrow(/BANTO_OWNER_SLACK_USER_ID/);
+  });
+
+  it("状態の置き場所は BANTO_STATE_DIR、なければ XDG_STATE_HOME を優先する", () => {
+    expect(loadWorkerConfig({ ...REQUIRED, XDG_STATE_HOME: "/xdg" }).sessionStorePath).toBe("/xdg/banto/worker-sessions.json");
+    expect(loadWorkerConfig({ ...REQUIRED, XDG_STATE_HOME: "/xdg", BANTO_STATE_DIR: "/state" }).sessionStorePath).toBe(
+      "/state/worker-sessions.json",
+    );
+  });
+
+  it("同時に動く手代の数を変えられる", () => {
+    expect(loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_MAX_CONCURRENCY: "5" }).maxConcurrency).toBe(5);
+  });
+
+  it("同時に動く手代の数が正の整数でなければエラーにする", () => {
+    expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_MAX_CONCURRENCY: "0" })).toThrow(/BANTO_WORKER_MAX_CONCURRENCY/);
+    expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_MAX_CONCURRENCY: "abc" })).toThrow(/BANTO_WORKER_MAX_CONCURRENCY/);
+  });
+});

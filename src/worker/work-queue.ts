@@ -1,7 +1,4 @@
-/**
- * スレッドごとに直列、全体では同時実行数に上限を設けて仕事を流す。
- * 同じスレッドを直列にする理由: 同じセッションを 2 つの claude -p が同時に再開すると、会話の記録が壊れうるため。
- */
+// 同じスレッドを直列にする理由: 同じセッションを 2 つの claude -p が同時に再開すると、会話の記録が壊れうるため。
 export class WorkQueue {
   private readonly tails = new Map<string, Promise<unknown>>();
   private readonly waitingForSlot: (() => void)[] = [];

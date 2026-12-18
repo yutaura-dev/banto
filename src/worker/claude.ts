@@ -6,8 +6,7 @@ export type ClaudeOutcome = { ok: true; text: string; deniedTools: string[] } | 
 
 export function buildClaudeArgs(plan: RunnablePlan): string[] {
   const session = plan.kind === "start" ? ["--session-id", plan.sessionId] : ["--resume", plan.sessionId];
-  // --permission-prompts none: 承認の中継ができるまでは、確認が要る操作をすべて拒否させる。
-  // 主人の承認なしに操作が進む経路を作らないため（charter: 承認は主人だけが出せる）。
+  // 承認の中継ができるまでは none で確認の要る操作をすべて拒否させる。主人の承認なしに操作を進めないため。
   return ["-p", "--output-format", "json", ...session, "--permission-prompts", "none"];
 }
 
