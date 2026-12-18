@@ -20,6 +20,7 @@ function setup(behavior: Behavior = async () => ({ ok: true }), approvalTimeoutM
   const runs: { plan: RunnablePlan; prompt: string }[] = [];
   const replies: { threadId: string; events: WorkerEvent[]; finished: boolean }[] = [];
   const cards: { threadId: string; request: ApprovalRequest; settled?: ApprovalOutcome }[] = [];
+  const timeline: string[] = [];
   const approvals = new ApprovalBook(new Set([OWNER]));
   const router = new WorkerRouter({
     trustedAuthorIds: new Set([OWNER]),
@@ -33,11 +34,13 @@ function setup(behavior: Behavior = async () => ({ ok: true }), approvalTimeoutM
       openReply: (threadId) => {
         const reply = { threadId, events: [] as WorkerEvent[], finished: false };
         replies.push(reply);
+        timeline.push(`reply-${replies.length}`);
         return { push: (event) => void reply.events.push(event), finish: async () => void (reply.finished = true) };
       },
       postApprovalRequest: async (threadId, request) => {
         const card: (typeof cards)[number] = { threadId, request };
         cards.push(card);
+        timeline.push(`card-${cards.length}`);
         return { settle: async (outcome) => void (card.settled = outcome) };
       },
     },
@@ -45,7 +48,16 @@ function setup(behavior: Behavior = async () => ({ ok: true }), approvalTimeoutM
     approvals,
     approvalTimeoutMs,
   });
-  return { router, sessions, runs, replies, cards, approvals };
+  return { router, sessions, runs, replies, cards, approvals, timeline };
+}
+
+// 承認待ちが登録されるまでの非同期の段数に、テストを依存させない
+async function decideWhenAsked(approvals: ApprovalBook, id: string, userId: string, decision: "allow" | "deny"): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (approvals.decide(id, userId, decision) !== "unknown") return;
+    await Promise.resolve();
+  }
+  throw new Error(`承認待ち ${id} が登録されませんでした`);
 }
 
 const ask = (hooks: RunHooks) => hooks.askApproval({ id: "a-1", toolName: "Write", input: { file_path: "a.txt" } }, new AbortController().signal);
@@ -111,9 +123,7 @@ describe("WorkerRouter", () => {
     const decisions: ApprovalOutcome[] = [];
     const { router, cards, approvals } = setup(async (hooks) => {
       const pending = ask(hooks);
-      await Promise.resolve();
-      await Promise.resolve();
-      approvals.decide("a-1", OWNER, "allow");
+      await decideWhenAsked(approvals, "a-1", OWNER, "allow");
       decisions.push(await pending);
       return { ok: true };
     });
@@ -127,9 +137,7 @@ describe("WorkerRouter", () => {
   it("判断が決まったら、承認のカードにその結果を残す", async () => {
     const { router, cards, approvals } = setup(async (hooks) => {
       const pending = ask(hooks);
-      await Promise.resolve();
-      await Promise.resolve();
-      approvals.decide("a-1", OWNER, "deny");
+      await decideWhenAsked(approvals, "a-1", OWNER, "deny");
       await pending;
       return { ok: true };
     });
@@ -150,6 +158,38 @@ describe("WorkerRouter", () => {
 
     expect(decisions).toEqual([{ kind: "expired" }]);
     expect(cards[0]?.settled).toEqual({ kind: "expired" });
+  });
+
+  it("承認のカードのあとの途中経過は、カードより後ろの新しい返信に流す", async () => {
+    const { router, replies, approvals, timeline } = setup(async (hooks) => {
+      hooks.onEvent({ kind: "text", text: "消します" });
+      const pending = ask(hooks);
+      await decideWhenAsked(approvals, "a-1", OWNER, "deny");
+      await pending;
+      hooks.onEvent({ kind: "text", text: "拒否されたので消していません" });
+      return { ok: true };
+    });
+
+    await router.handle(message());
+
+    expect(timeline).toEqual(["reply-1", "card-1", "reply-2"]);
+    expect(replies.map((reply) => [reply.events, reply.finished])).toEqual([
+      [[{ kind: "text", text: "消します" }], true],
+      [[{ kind: "text", text: "拒否されたので消していません" }], true],
+    ]);
+  });
+
+  it("途中経過が何も無いうちは、返信を開かない", async () => {
+    const { router, approvals, timeline } = setup(async (hooks) => {
+      const pending = ask(hooks);
+      await decideWhenAsked(approvals, "a-1", OWNER, "allow");
+      await pending;
+      return { ok: true };
+    });
+
+    await router.handle(message());
+
+    expect(timeline).toEqual(["card-1"]);
   });
 
   it("手代が失敗したら、失敗したことを返信に流す", async () => {

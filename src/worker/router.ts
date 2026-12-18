@@ -41,11 +41,15 @@ export class WorkerRouter {
     if (plan.kind === "start") await this.deps.sessions.set(message.threadId, plan.sessionId);
 
     await this.deps.queue.run(message.threadId, async () => {
-      const reply = this.deps.conversation.openReply(message.threadId);
+      const reply = new LazyReply(this.deps.conversation, message.threadId);
       const outcome = await this.deps
         .runWorker(plan, message.text, {
           onEvent: (event) => reply.push(event),
-          askApproval: (request, signal) => this.askOwner(message.threadId, request, signal),
+          askApproval: async (request, signal) => {
+            // カードの前で返信を閉じる理由: 開いたままだと、判断のあとの報告がカードより上の古い返信に書き足され、見落とされるため
+            await reply.finish();
+            return this.askOwner(message.threadId, request, signal);
+          },
         })
         .catch((error: unknown): WorkerOutcome => ({ ok: false, error: error instanceof Error ? error.message : String(error) }));
       if (!outcome.ok) reply.push({ kind: "text", text: `手代が失敗しました: ${outcome.error}` });
@@ -59,5 +63,26 @@ export class WorkerRouter {
     // 判断をカードに残す理由: 押せるボタンが残ると二重の操作を招き、誰がどう判断したかの記録も残らないため。
     await card.settle(outcome);
     return outcome;
+  }
+}
+
+/** 最初の途中経過が届いたときに返信を開き、閉じたあとに届いた分は新しい返信に流す。 */
+class LazyReply {
+  private current: ReplyStream | undefined;
+
+  constructor(
+    private readonly conversation: Conversation,
+    private readonly threadId: string,
+  ) {}
+
+  push(event: WorkerEvent): void {
+    this.current ??= this.conversation.openReply(this.threadId);
+    this.current.push(event);
+  }
+
+  async finish(): Promise<void> {
+    const closing = this.current;
+    this.current = undefined;
+    await closing?.finish();
   }
 }
