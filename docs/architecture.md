@@ -93,7 +93,7 @@ TBD（次回更新時に決定。常駐先の既存の監視基盤で、プロ�
 
 ## デプロイ
 
-変更はブランチから PR にし、マージは主人が決める。デプロイは番頭の `deploy` の道具を主人がカードで承認したときだけ行う（次の節）。監督役（`deploy/banto-deploy`）を変えたときは、マージのあと主人が `deploy/install.sh` を実行する。
+変更はブランチから PR にし、マージは主人が決める。ただし banto 自身の PR は、番頭がレビューし、テストと typecheck が通るのを確かめたら番頭がマージしてよい。デプロイは番頭の `deploy` の道具を主人がカードで承認したときだけ行う（次の節）。監督役（`deploy/banto-deploy`）を変えたときは、マージのあと主人が `deploy/install.sh` を実行する。
 
 今は systemd のユーザー unit で動かしている。M4 で flake の `nixosModules.default` を作者の NixOS 設定から取り込む形に移す（[ADR-0009](decisions/0009-self-deploy-with-rollback.md)）。
 
