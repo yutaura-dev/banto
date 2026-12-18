@@ -202,6 +202,16 @@ describe("createAgentRunner", () => {
       expect(decision).toEqual({ behavior: "allow" });
     });
 
+    it("質問の数や文の長さが上限を超える相談は回さず、承認として尋ねる", async () => {
+      const { hooks, approvals, questions } = recordingHooks(undefined, { kind: "answered", answers: {} });
+      const tooLong = { questions: [{ ...QUESTION_INPUT.questions[0], question: "あ".repeat(501) }] };
+
+      await askUserQuestion(hooks, tooLong);
+
+      expect(questions).toEqual([]);
+      expect(approvals).toHaveLength(1);
+    });
+
     it("質問の形が読めないときは相談として回さず、承認として尋ねる", async () => {
       const { hooks, approvals, questions } = recordingHooks(undefined, { kind: "answered", answers: {} });
 

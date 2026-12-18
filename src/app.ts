@@ -131,8 +131,8 @@ const bantoTools = createSdkMcpServer({
     ),
     tool(
       "answer",
-      "<worker-question> で届いた手代の相談に答える。question_id はその相談の ID、answers は質問の番号の順に並べた答え（選択肢のラベルか、自由な文。複数選べる質問はカンマ区切り）",
-      { question_id: z.string(), answers: z.array(z.string()) },
+      "<worker-question> で届いた手代の相談に答える。thread_id と question_id はその相談の囲みにあるもの、answers は質問の番号の順に並べた答え（選択肢のラベルか、自由な文。複数選べる質問はカンマ区切り）",
+      { thread_id: z.string(), question_id: z.string(), answers: z.array(z.string()) },
       delegatedWorkers.answer,
     ),
     ...(deploy === undefined

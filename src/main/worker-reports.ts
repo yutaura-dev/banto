@@ -1,4 +1,4 @@
-import { MAIN_ANSWER_MARK, type QuestionOutcome, type QuestionRequest, type WorkerQuestion } from "../worker/question";
+import { MAIN_ANSWER_MARK, visibleText, type QuestionOutcome, type QuestionRequest, type WorkerQuestion } from "../worker/question";
 import type { QuestionDesk, WorkerObserver } from "../worker/router";
 import { escape } from "./prompt";
 import type { ToolResult } from "./tools";
@@ -15,7 +15,7 @@ export type DelegatedWorkersDeps = {
 
 type PendingQuestion = { threadId: string; questions: WorkerQuestion[]; finish: (outcome: QuestionOutcome) => void };
 
-type AnswerRejection = "not-pending" | "answer-count";
+type AnswerRejection = "not-pending" | "thread-mismatch" | "answer-count";
 
 /**
  * 番頭が頼んだ手代の完了・承認待ち・相談を、番頭のセッションに渡す（ADR-0007）。
@@ -67,11 +67,16 @@ export class DelegatedWorkers {
   };
 
   /** 番頭の answer の道具。answers は質問の順に並べた答え。 */
-  answer = async ({ question_id, answers }: { question_id: string; answers: string[] }): Promise<ToolResult> => {
+  answer = async ({ thread_id, question_id, answers }: { thread_id: string; question_id: string; answers: string[] }): Promise<ToolResult> => {
     const pending = this.pending.get(question_id);
     if (pending === undefined) {
       this.reject(question_id, "not-pending");
       return failure(`question_id ${question_id} の相談は答えを待っていません（受け取っていない ID か、答え済み・期限切れ・取り消し済みです）`);
+    }
+    // スレッドも合わせて確かめる理由: 別の手代の相談の ID を取り違えて答えると、その手代が違う前提で進んでしまうため
+    if (pending.threadId !== thread_id) {
+      this.reject(question_id, "thread-mismatch", pending);
+      return failure(`question_id ${question_id} は thread_id ${thread_id} の相談ではありません。<worker-question> の thread_id と question_id の組で答えてください`);
     }
     if (answers.length !== pending.questions.length || answers.some((answer) => answer.trim() === "")) {
       this.reject(question_id, "answer-count", pending);
@@ -127,11 +132,16 @@ function formatQuestion(threadId: string, request: QuestionRequest): string {
   const body = request.questions
     .map((q, i) => {
       const how = q.multiSelect ? "複数選べる" : "1 つ選ぶ";
-      const options = q.options.map((option) => `   - ${escape(option.label)}: ${escape(option.description)}\n`).join("");
-      return `${i + 1}. [${escape(q.header)}] ${escape(q.question)}（${how}）\n${options}`;
+      const options = q.options.map((option) => `   - ${shown(option.label)}: ${shown(option.description)}\n`).join("");
+      return `${i + 1}. [${shown(q.header)}] ${shown(q.question)}（${how}）\n${options}`;
     })
     .join("");
   return `<worker-question thread_id="${escape(threadId)}" question_id="${escape(request.id)}">\n${body}</worker-question>`;
+}
+
+// 改行を消す理由: 手代が質問の中に改行を入れると、番号つきの別の質問や選択肢を装えるため
+function shown(text: string): string {
+  return escape(visibleText(text));
 }
 
 function failure(text: string): ToolResult {
