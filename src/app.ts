@@ -32,6 +32,7 @@ import { WorkerRouter } from "./worker/router";
 import { FileSessionStore } from "./worker/session-store";
 import { WorkQueue } from "./worker/work-queue";
 import { WorkspacePreparer } from "./worker/workspace";
+import { WorktreeSweeper, type SweepResult } from "./worker/worktree-sweeper";
 
 // 承認待ちの手代は同時実行の枠を使い続けるので、主人が離れている間に枠が埋まりきらない長さにする
 const APPROVAL_TIMEOUT_MS = 60 * 60 * 1000;
@@ -41,6 +42,8 @@ const DEPLOY_RESULT_POLL_MS = 5_000;
 const MAIN_STATUS_INTERVAL_MS = 3_000;
 // systemd の TimeoutStopSec より短くし、待ちきれなかった手代があっても自分で後始末して終われるようにする
 const SHUTDOWN_GRACE_MS = 10 * 60 * 1000;
+// 1 時間おきにする理由: 片付けまでの期間は日の単位なので、これより細かく見ても片付く時刻はほとんど変わらないため
+const WORKTREE_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 const run = promisify(execFile);
 
 const config = loadWorkerConfig(process.env);
@@ -101,15 +104,17 @@ const delegatedWorkers = new DelegatedWorkers({
   isMainRunning: () => mainSession.isRunning(),
 });
 
+const workspaces = new WorkspacePreparer({ reposRoot: config.reposRoot, worktreesRoot: config.worktreesRoot });
+const workQueue = new WorkQueue(config.maxConcurrency);
 const router = new WorkerRouter({
   trustedAuthorIds,
   allowedOrgs: config.allowedOrgs,
   sessions,
   newSessionId: () => crypto.randomUUID(),
-  workspaces: new WorkspacePreparer({ reposRoot: config.reposRoot, worktreesRoot: config.worktreesRoot }),
+  workspaces,
   runWorker: createAgentRunner({ env: process.env, query, claudeExecutable: config.claudeExecutable }),
   conversation,
-  queue: new WorkQueue(config.maxConcurrency),
+  queue: workQueue,
   approvals,
   approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
   observer: delegatedWorkers.observer,
@@ -264,8 +269,25 @@ bot.onAction([APPROVE_ACTION_ID, DENY_ACTION_ID], async (event) => {
   if (result !== "accepted") console.warn("approval action ignored", { result, userId: event.user.userId });
 });
 
+// 手代と同じキューを使う理由: 動いている・承認や相談を待っている手代の worktree を消さず、片付け中に届いた返信を後に回すため
+const worktreeSweeper = new WorktreeSweeper({ sessions, queue: workQueue, workspaces, idleMs: config.worktreeIdleMs, now: () => Date.now() });
+
 let stopping = false;
 let deployResultTimer: ReturnType<typeof setInterval> | undefined;
+let worktreeSweepTimer: ReturnType<typeof setInterval> | undefined;
+
+function logSweepResult({ threadId, cwd, result }: SweepResult): void {
+  if (result.kind === "removed") console.log("worktree removed; the branch is kept", { threadId, cwd, unpushedCommits: result.unpushedCommits });
+  else if (result.kind === "kept") console.log("worktree kept", { threadId, cwd, reason: result.reason });
+  else console.warn("worktree sweep failed", { threadId, cwd, error: result.error });
+}
+
+function sweepWorktrees(): void {
+  worktreeSweeper
+    .sweep()
+    .then((results) => results.forEach(logSweepResult))
+    .catch((error: unknown) => console.error("worktree sweep failed", { error }));
+}
 
 function checkDeployResult(): void {
   deployResults.check().catch((error: unknown) => console.error("deploy result check failed", { error }));
@@ -276,6 +298,8 @@ async function shutdown(signal: string): Promise<void> {
   stopping = true;
   console.log("banto stopping", { signal });
   clearInterval(deployResultTimer);
+  clearInterval(worktreeSweepTimer);
+  worktreeSweeper.stop();
   await rm(config.readyPath, { force: true });
   const drained = router.shutdown();
   // 承認待ちを取り消す理由: 主人がいないと承認は決まらず、待つと再起動が止まったままになるため。取り消した操作は実行しない
@@ -301,6 +325,9 @@ void keepMainRunning();
 // fs.watch を使わない理由: まだ無いファイルは見張れず、state のディレクトリを見張ると番頭の状態ファイルの書き換えでも起きるため。5 秒おきに 1 回読むだけなら軽い
 checkDeployResult();
 deployResultTimer = setInterval(checkDeployResult, DEPLOY_RESULT_POLL_MS);
+// 起動時にも走らせる理由: デプロイで頻繁に再起動しても、止まっていた間に期限を過ぎた分をすぐ片付けられるようにするため
+sweepWorktrees();
+worktreeSweepTimer = setInterval(sweepWorktrees, WORKTREE_SWEEP_INTERVAL_MS);
 await mkdir(dirname(config.readyPath), { recursive: true });
 await writeFile(config.readyPath, JSON.stringify({ pid: process.pid, cwd: process.cwd(), startedAt: new Date().toISOString() }));
 console.log("banto started");

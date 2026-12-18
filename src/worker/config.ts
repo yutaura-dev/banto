@@ -13,6 +13,8 @@ export type WorkerConfig = {
   reposRoot: string;
   allowedOrgs: ReadonlySet<string>;
   maxConcurrency: number;
+  /** 手代が最後に動いてから、worktree を片付けるまでの長さ（ADR-0015） */
+  worktreeIdleMs: number;
   sessionStorePath: string;
   worktreesRoot: string;
   main: { cwd: string; statePath: string };
@@ -39,6 +41,9 @@ const REQUIRED_KEYS = [
 ] as const;
 
 const DEFAULT_MAX_CONCURRENCY = 3;
+// 3 日: PR のレビューが返るまでの数日は残したいが、片付けても作り直して続けられるので長くは要らない
+const DEFAULT_WORKTREE_IDLE_DAYS = 3;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export function loadWorkerConfig(env: Env): WorkerConfig {
   const missing = REQUIRED_KEYS.filter((key) => !env[key]);
@@ -60,6 +65,7 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
     reposRoot: required("BANTO_WORKER_REPOS_ROOT"),
     allowedOrgs: parseAllowedOrgs(required("BANTO_WORKER_ALLOWED_ORGS")),
     maxConcurrency: parseMaxConcurrency(env.BANTO_WORKER_MAX_CONCURRENCY),
+    worktreeIdleMs: parseWorktreeIdleDays(env.BANTO_WORKER_WORKTREE_IDLE_DAYS) * DAY_MS,
     sessionStorePath: join(stateDir(env), "worker-sessions.json"),
     worktreesRoot: join(stateDir(env), "worktrees"),
     // 番頭の作業ディレクトリをリポジトリの外の動かない場所に置く理由: セッションの記録は作業ディレクトリごとに保存され、同じ場所でないと再開できないため
@@ -91,6 +97,13 @@ function parseMaxConcurrency(value: string | undefined): number {
   if (!value) return DEFAULT_MAX_CONCURRENCY;
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed < 1) throw new Error(`BANTO_WORKER_MAX_CONCURRENCY must be a positive integer: ${value}`);
+  return parsed;
+}
+
+function parseWorktreeIdleDays(value: string | undefined): number {
+  if (!value) return DEFAULT_WORKTREE_IDLE_DAYS;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) throw new Error(`BANTO_WORKER_WORKTREE_IDLE_DAYS must be a positive number: ${value}`);
   return parsed;
 }
 

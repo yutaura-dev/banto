@@ -27,7 +27,7 @@ Claude Code には次の制約がある。
   3. `origin/<base>` から、`banto/<スレッドごとの ID>` ブランチの worktree を、banto の状態ディレクトリの下に切る
   4. リポジトリの `.worktreeinclude` に書かれた gitignore 対象のファイル（`.env.local` など）を、元の checkout からコピーする
 - スレッドとセッションの対応表には、セッション ID と作業ディレクトリ（worktree）の組を記録する。続きは同じ worktree で再開する
-- worktree の後片付け（マージ済みのものを消すなど）は、ここでは決めない
+- worktree の後片付け（マージ済みのものを消すなど）は、ここでは決めない（→ 動きの無いスレッドの worktree を片付けることを [ADR-0015](0015-sweep-idle-worker-worktrees.md) で決めた）
 
 ## Alternatives Considered
 
@@ -40,5 +40,5 @@ Claude Code には次の制約がある。
 
 - 手代は、主人の手元の作業と干渉せず、常に origin の最新から始まる
 - 手代の変更はブランチに残る。push や PR は、そのリポジトリのハーネスと承認の範囲で手代が行う
-- worktree とブランチは片付けるまで溜まる。数が増えて困るようになったら、後片付けの仕組みを決める
+- worktree とブランチは片付けるまで溜まる。数が増えて困るようになったら、後片付けの仕組みを決める（→ worktree は [ADR-0015](0015-sweep-idle-worker-worktrees.md) で片付けるようにした。ブランチは残る）
 - 指定を書き忘れると 1 往復増える

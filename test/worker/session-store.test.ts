@@ -57,4 +57,46 @@ describe("FileSessionStore", () => {
     expect(store.get("thread-old")).toBeUndefined();
     expect(store.get("thread-1")).toEqual(SESSION);
   });
+
+  it("保存したときの時刻を、最後に動いた時刻として覚える", async () => {
+    const path = join(dir, "sessions.json");
+    const store = await FileSessionStore.open(path, { now: () => Date.parse("2026-12-01T00:00:00Z") });
+
+    await store.set("thread-1", SESSION);
+
+    expect(store.entries()).toEqual([{ threadId: "thread-1", session: SESSION, lastActiveAt: Date.parse("2026-12-01T00:00:00Z") }]);
+    expect((await FileSessionStore.open(path)).entries()[0]?.lastActiveAt).toBe(Date.parse("2026-12-01T00:00:00Z"));
+  });
+
+  it("touch すると、セッションを変えずに最後に動いた時刻だけを進める", async () => {
+    let now = Date.parse("2026-12-01T00:00:00Z");
+    const path = join(dir, "sessions.json");
+    const store = await FileSessionStore.open(path, { now: () => now });
+    await store.set("thread-1", SESSION);
+
+    now = Date.parse("2026-12-05T00:00:00Z");
+    await store.touch("thread-1");
+
+    expect(store.get("thread-1")).toEqual(SESSION);
+    expect((await FileSessionStore.open(path)).entries()[0]?.lastActiveAt).toBe(now);
+  });
+
+  it("対応の無いスレッドを touch しても、対応を作らない", async () => {
+    const store = await FileSessionStore.open(join(dir, "sessions.json"));
+
+    await store.touch("thread-unknown");
+
+    expect(store.entries()).toEqual([]);
+  });
+
+  it("最後に動いた時刻を持たない対応は、開いた時刻を最後に動いた時刻として書き戻す", async () => {
+    const path = join(dir, "sessions.json");
+    await writeFile(path, JSON.stringify({ "thread-1": SESSION }));
+    const openedAt = Date.parse("2026-12-10T00:00:00Z");
+
+    await FileSessionStore.open(path, { now: () => openedAt });
+    const reopened = await FileSessionStore.open(path, { now: () => openedAt + 1_000 });
+
+    expect(reopened.entries()[0]?.lastActiveAt).toBe(openedAt);
+  });
 });

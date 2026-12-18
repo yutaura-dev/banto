@@ -26,6 +26,7 @@ describe("loadWorkerConfig", () => {
       reposRoot: "/home/someone/work/github.com",
       allowedOrgs: new Set(["some-org"]),
       maxConcurrency: 3,
+      worktreeIdleMs: 3 * 24 * 60 * 60 * 1000,
       sessionStorePath: "/home/someone/.local/state/banto/worker-sessions.json",
       worktreesRoot: "/home/someone/.local/state/banto/worktrees",
       main: {
@@ -69,6 +70,16 @@ describe("loadWorkerConfig", () => {
   it("同時に動く手代の数が正の整数でなければエラーにする", () => {
     expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_MAX_CONCURRENCY: "0" })).toThrow(/BANTO_WORKER_MAX_CONCURRENCY/);
     expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_MAX_CONCURRENCY: "abc" })).toThrow(/BANTO_WORKER_MAX_CONCURRENCY/);
+  });
+
+  it("worktree を片付けるまでの、動きの無い日数を変えられる", () => {
+    expect(loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_WORKTREE_IDLE_DAYS: "7" }).worktreeIdleMs).toBe(7 * 24 * 60 * 60 * 1000);
+    expect(loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_WORKTREE_IDLE_DAYS: "0.5" }).worktreeIdleMs).toBe(12 * 60 * 60 * 1000);
+  });
+
+  it("worktree を片付けるまでの日数が正の数でなければエラーにする", () => {
+    expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_WORKTREE_IDLE_DAYS: "0" })).toThrow(/BANTO_WORKER_WORKTREE_IDLE_DAYS/);
+    expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_WORKTREE_IDLE_DAYS: "abc" })).toThrow(/BANTO_WORKER_WORKTREE_IDLE_DAYS/);
   });
 
   it("claude の実行ファイルを指定できる", () => {

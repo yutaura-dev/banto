@@ -20,7 +20,8 @@
   router（systemd で常駐）
      新しい投稿          → 先頭の [<org>/<repo>] のリポジトリで origin を fetch し、スレッド用の worktree を切って
                             Agent SDK で新しいセッション（sessionId）（ADR-0005）
-     スレッドへの返信    → 同じ worktree で Agent SDK を再開（resume）
+     スレッドへの返信    → 同じ worktree で Agent SDK を再開（resume）。片付けられていたら、同じ場所にブランチから作り直す
+     片付け（1 時間ごと） → 動きの無いスレッドの worktree を消す。ブランチと未コミットの変更がある worktree は残す（ADR-0015）
      途中経過            → 考え中・使っている道具を、スレッドの返信にカードとして流す（ADR-0013）
      承認                → スレッドにボタンを出し、主人が押したときだけ許可（canUseTool）
      │  番頭が頼んだ手代の「完了」「承認待ちの知らせ」「相談」だけを、プロセスの中で番頭に届ける（承認は主人のボタンだけ）
@@ -37,7 +38,7 @@
 | 言語 / ランタイム | TypeScript on Bun | [ADR-0003](decisions/0003-typescript-on-bun.md) |
 | 会話の場 | Slack（Socket Mode）を Chat SDK（`chat`、`@chat-adapter/slack`）越しに使う | 外向きの接続だけで受け取れ、マシンにポートを開けなくてよい。会話の場の固有の扱いを adapter に任せられる（[ADR-0004](decisions/0004-agent-sdk-and-chat-sdk-for-worker.md)） |
 | 頭脳と手足 | Claude Code（番頭も手代も Claude Agent SDK） | サブスクリプションの枠で動く。agent 実行基盤は自作しない（charter）。番頭も手代も、主人の user の設定（`~/.claude`）とプロジェクトの設定を読む。`permissionMode` は `auto` を明示し、分類器が決めきれない操作だけを主人にカードで尋ねる。デプロイだけは道具の中で毎回主人に尋ねる（[ADR-0010](decisions/0010-auto-permission-mode.md)） |
-| データストア | JSON ファイル。手代はスレッドと、セッションと worktree の組の対応表（`$XDG_STATE_HOME/banto/worker-sessions.json`）、番頭はセッション ID と #main で最後に受け取った投稿の位置（`$XDG_STATE_HOME/banto/main-state.json`。作業ディレクトリは `$XDG_STATE_HOME/banto/main`）。worktree は `$XDG_STATE_HOME/banto/worktrees/<org>/<repo>/<セッション ID>`。監督役とのやりとりは、起動できたことを知らせる `ready.json` と、デプロイの結果の `deploy-result.json`（どちらも `$XDG_STATE_HOME/banto/`） | 件数が少なく、検索も要らないため。一時ファイルへ書いて rename し、途中で落ちても壊れないようにしている |
+| データストア | JSON ファイル。手代はスレッドと、セッションと worktree の組と最後に動いた時刻の対応表（`$XDG_STATE_HOME/banto/worker-sessions.json`）、番頭はセッション ID と #main で最後に受け取った投稿の位置（`$XDG_STATE_HOME/banto/main-state.json`。作業ディレクトリは `$XDG_STATE_HOME/banto/main`）。worktree は `$XDG_STATE_HOME/banto/worktrees/<org>/<repo>/<セッション ID>`。監督役とのやりとりは、起動できたことを知らせる `ready.json` と、デプロイの結果の `deploy-result.json`（どちらも `$XDG_STATE_HOME/banto/`） | 件数が少なく、検索も要らないため。一時ファイルへ書いて rename し、途中で落ちても壊れないようにしている |
 | ホスティング | 作者の NixOS マシン（systemd のユーザー unit。M4 で NixOS module に移す） | [ADR-0009](decisions/0009-self-deploy-with-rollback.md) |
 | 開発環境 | nix flake + direnv | 版を `flake.lock` で固定し、手元・worktree を揃える |
 
@@ -68,6 +69,7 @@
 - [ADR-0012: 番頭は止まらずに次へ進み、デプロイが終わったら自分から動き出す](decisions/0012-main-keeps-going.md)
 - [ADR-0013: 番頭と手代が動いているあいだ、会話の場に様子を出す](decisions/0013-show-progress-while-working.md)
 - [ADR-0014: 番頭と手代の投稿を、名前とアイコンで見分けられるようにする](decisions/0014-separate-names-for-main-and-worker.md)
+- [ADR-0015: 動きの無いスレッドの worktree を片付け、返信が来たら作り直す](decisions/0015-sweep-idle-worker-worktrees.md)
 
 ## 外部依存
 

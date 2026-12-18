@@ -5,6 +5,7 @@ import type { WorkerMessage } from "../../src/worker/message";
 import type { WorkerRun, WorkerSession } from "../../src/worker/plan";
 import type { RepoTarget } from "../../src/worker/target";
 import type { WorkerEvent } from "../../src/worker/progress";
+import type { RestoreResult } from "../../src/worker/workspace";
 import { WorkerRouter } from "../../src/worker/router";
 import { WorkQueue } from "../../src/worker/work-queue";
 import type { QuestionOutcome, QuestionRequest } from "../../src/worker/question";
@@ -30,24 +31,41 @@ function setup(
   const sessions = new Map<string, WorkerSession>();
   const runs: { run: WorkerRun; prompt: string }[] = [];
   const prepared: { target: RepoTarget; id: string }[] = [];
+  const restored: string[] = [];
+  const touched: string[] = [];
+  const workspace: { restoreResult: RestoreResult } = { restoreResult: { ok: true, recreated: false } };
   const replies: { threadId: string; events: WorkerEvent[]; finished: boolean }[] = [];
   const cards: { threadId: string; request: ApprovalRequest; settled?: ApprovalOutcome }[] = [];
   const timeline: string[] = [];
+  const steps: string[] = [];
   const observed: { event: string; threadId: string; detail: unknown }[] = [];
   const approvals = new ApprovalBook(new Set([OWNER]));
   const router = new WorkerRouter({
     trustedAuthorIds: new Set([OWNER]),
     allowedOrgs: new Set(["some-org"]),
-    sessions: { get: (id) => sessions.get(id), set: async (id, s) => void sessions.set(id, s) },
+    sessions: {
+      get: (id) => sessions.get(id),
+      set: async (id, s) => void sessions.set(id, s),
+      touch: async (id) => {
+        touched.push(id);
+        steps.push(`touch-${id}`);
+      },
+    },
     newSessionId: () => "session-new",
     workspaces: {
       prepare: async (target, id) => {
         prepared.push({ target, id });
         return target.repo === "missing" ? { ok: false, error: "some-org/missing が見つかりません" } : { ok: true, cwd: WORKTREE };
       },
+      restore: async (cwd) => {
+        restored.push(cwd);
+        steps.push("restore");
+        return workspace.restoreResult;
+      },
     },
     runWorker: async (run, prompt, hooks) => {
       runs.push({ run, prompt });
+      steps.push(`run-${run.kind}`);
       return behavior(hooks);
     },
     conversation: {
@@ -79,7 +97,7 @@ function setup(
       },
     },
   });
-  return { router, sessions, runs, replies, cards, approvals, timeline, prepared, observed, questionCalls };
+  return { router, sessions, runs, replies, cards, approvals, timeline, prepared, observed, questionCalls, restored, touched, workspace, steps };
 }
 
 // 承認待ちが登録されるまでの非同期の段数に、テストを依存させない
@@ -119,6 +137,69 @@ describe("WorkerRouter", () => {
 
     expect(prepared).toEqual([]);
     expect(runs).toEqual([{ run: { kind: "resume", sessionId: "session-1", cwd: "/worktrees/x" }, prompt: "続けて" }]);
+  });
+
+  it("返信で再開する前に、片付けられた worktree を同じ場所に作り直す", async () => {
+    const { router, sessions, runs, restored, steps, workspace } = setup();
+    sessions.set("thread-1", { sessionId: "session-1", cwd: "/worktrees/x" });
+    workspace.restoreResult = { ok: true, recreated: true };
+
+    await router.handle(message({ startsThread: false, text: "続けて" }));
+
+    expect(restored).toEqual(["/worktrees/x"]);
+    expect(steps).toEqual(["restore", "run-resume", "touch-thread-1"]);
+    expect(runs).toEqual([{ run: { kind: "resume", sessionId: "session-1", cwd: "/worktrees/x" }, prompt: "続けて" }]);
+  });
+
+  it("worktree を作り直したときは、そのことをスレッドに伝える", async () => {
+    const { router, sessions, replies, workspace } = setup();
+    sessions.set("thread-1", { sessionId: "session-1", cwd: "/worktrees/x" });
+    workspace.restoreResult = { ok: true, recreated: true };
+
+    await router.handle(message({ startsThread: false, text: "続けて" }));
+
+    expect(JSON.stringify(replies[0]?.events)).toContain("作り直し");
+  });
+
+  it("worktree が残っていれば、スレッドには何も足さずに再開する", async () => {
+    const { router, sessions, replies } = setup();
+    sessions.set("thread-1", { sessionId: "session-1", cwd: "/worktrees/x" });
+
+    await router.handle(message({ startsThread: false, text: "続けて" }));
+
+    expect(replies).toEqual([]);
+  });
+
+  it("worktree を作り直せなければ、手代を動かさず、理由をスレッドに返して番頭に失敗を知らせる", async () => {
+    const { router, sessions, runs, replies, observed, workspace } = setup();
+    sessions.set("thread-1", { sessionId: "session-1", cwd: "/worktrees/x" });
+    workspace.restoreResult = { ok: false, error: "ブランチ banto/session-1 が見つかりません" };
+
+    await router.handle(message({ startsThread: false, text: "続けて" }));
+
+    expect(runs).toEqual([]);
+    expect(JSON.stringify(replies[0]?.events)).toContain("banto/session-1");
+    expect(observed).toEqual([{ event: "finished", threadId: "thread-1", detail: { ok: false, error: "ブランチ banto/session-1 が見つかりません" } }]);
+  });
+
+  it("手代が動き終わったら、そのスレッドの最後に動いた時刻を進める", async () => {
+    const { router, sessions, touched, steps } = setup();
+    sessions.set("thread-1", { sessionId: "session-1", cwd: "/worktrees/x" });
+
+    await router.handle(message({ startsThread: false, text: "続けて" }));
+
+    expect(touched).toEqual(["thread-1"]);
+    expect(steps.indexOf("run-resume")).toBeLessThan(steps.indexOf("touch-thread-1"));
+  });
+
+  it("手代が失敗しても、最後に動いた時刻を進める", async () => {
+    const { router, touched } = setup(async () => {
+      throw new Error("boom");
+    });
+
+    await router.handle(message());
+
+    expect(touched).toEqual(["thread-1"]);
   });
 
   it("スレッドを始めた直後の返信も、同じセッションの続きとして扱う", async () => {
