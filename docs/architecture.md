@@ -67,6 +67,7 @@
 - [ADR-0011: 手代の報告に仕込まれた指示への備えは、いまは仕組みを足さない](decisions/0011-no-extra-guard-against-injected-worker-reports.md)
 - [ADR-0012: 番頭は止まらずに次へ進み、デプロイが終わったら自分から動き出す](decisions/0012-main-keeps-going.md)
 - [ADR-0013: 番頭と手代が動いているあいだ、会話の場に様子を出す](decisions/0013-show-progress-while-working.md)
+- [ADR-0014: 番頭と手代の投稿を、名前とアイコンで見分けられるようにする](decisions/0014-separate-names-for-main-and-worker.md)
 
 ## 外部依存
 

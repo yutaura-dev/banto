@@ -7,10 +7,11 @@ import { createSlackAdapter } from "@chat-adapter/slack";
 import { createMemoryState } from "@chat-adapter/state-memory";
 import { Chat, type Message, type Thread } from "chat";
 import { z } from "zod";
-import { ChatConversation } from "./adapters/chat/conversation";
+import { ChatConversation, type ChatThread } from "./adapters/chat/conversation";
 import { fetchMessagesSince } from "./adapters/chat/history";
 import { APPROVE_ACTION_ID, DENY_ACTION_ID } from "./adapters/chat/render";
 import { isThreadInChannel, toMainMessage, toWorkerMessage, type IncomingChatMessage } from "./adapters/chat/translate";
+import { asPersonaChatApi, chatSdkWebClient, SlackPersonas, type Persona } from "./adapters/slack/persona";
 import { planStatusSurface } from "./adapters/slack/status-message";
 import { nativeStreamReply } from "./adapters/slack/stream";
 import { createDelegateHandler } from "./main/delegate";
@@ -58,10 +59,32 @@ const bot = new Chat({
   state: createMemoryState(),
   logger: "warn",
 });
+// 番頭と手代の投稿を名前とアイコンで見分ける（ADR-0014）。付けられないときは今の表示（app の名前）のまま投稿する
+const personas = new SlackPersonas({
+  onUnavailable: (error) => console.warn("chat:write.customize is not granted; posting without the main/worker names", { error }),
+});
+// Chat SDK の投稿と、番頭の様子（slack.client から直接送る）とで WebClient が別なので、両方に付ける
+for (const [name, client] of [
+  ["Chat SDK", chatSdkWebClient(slack)],
+  ["status", asPersonaChatApi(slack.client)],
+] as const) {
+  if (client === undefined) console.warn("could not reach a Slack client; posting without the main/worker names", { client: name });
+  else personas.install(client);
+}
+const { main: mainPersona, worker: workerPersona } = config.slack.personas;
+
+function threadAs(persona: Persona, threadId: string): ChatThread {
+  const thread = bot.thread(threadId);
+  return { post: personas.speaking(persona, (content: Parameters<ChatThread["post"]>[0]) => thread.post(content)) };
+}
+
 // 起動して auth.test で分かるまでは undefined。分からないあいだの返信は、ネイティブの流し方を使わずに投稿で流す
 let slackTeamId: string | undefined;
-const conversation = new ChatConversation((threadId) => bot.thread(threadId), config.ownerId, {
-  streamReply: nativeStreamReply(slack, () => ({ userId: config.ownerId, teamId: slackTeamId }), (threadId, chunks) => bot.thread(threadId).post(chunks)),
+const conversation = new ChatConversation((threadId) => threadAs(workerPersona, threadId), config.ownerId, {
+  streamReply: personas.speaking(
+    workerPersona,
+    nativeStreamReply(slack, () => ({ userId: config.ownerId, teamId: slackTeamId }), (threadId, chunks) => bot.thread(threadId).post(chunks)),
+  ),
 });
 
 async function askOwner(where: ChatConversation, threadId: string, request: ApprovalRequest, signal: AbortSignal): Promise<ApprovalOutcome> {
@@ -94,11 +117,14 @@ const router = new WorkerRouter({
 });
 
 // 番頭の承認カードをチャンネルに出す理由: 主人は #main をチャンネルのまま読むので、スレッドの中のカードは見落とされるため
-const mainChannelConversation = new ChatConversation(() => bot.channel(mainChannelId), config.ownerId);
+const mainChannelConversation = new ChatConversation(() => {
+  const channel = bot.channel(mainChannelId);
+  return { post: personas.speaking(mainPersona, (content: Parameters<ChatThread["post"]>[0]) => channel.post(content)) };
+}, config.ownerId);
 const mainTools = createMainToolHandlers({
   conversation: {
-    post: async (text) => void (await bot.channel(mainChannelId).post({ markdown: text })),
-    reply: async (threadId, text) => void (await bot.thread(threadId).post({ markdown: text })),
+    post: personas.speaking(mainPersona, async (text: string) => void (await bot.channel(mainChannelId).post({ markdown: text }))),
+    reply: personas.speaking(mainPersona, async (threadId: string, text: string) => void (await bot.thread(threadId).post({ markdown: text }))),
   },
   isMainThread: (threadId) => isThreadInChannel(threadId, mainChannelId),
 });
@@ -119,13 +145,13 @@ const deploy =
           ),
       });
 const delegate = createDelegateHandler({
-  postRequest: async (text) => {
+  postRequest: personas.speaking(mainPersona, async (text: string) => {
     const sent = await bot.channel(workerChannelId).post({ markdown: text });
     // スレッドの ID が取れないと、手代を記録の投稿と別の場所で動かすことになるので、始めずに止める
     if (!isThreadInChannel(sent.threadId, workerChannelId)) throw new Error(`#worker の投稿からスレッドを特定できませんでした: ${sent.threadId}`);
     return sent.threadId;
-  },
-  noteInThread: async (threadId, text) => void (await bot.thread(threadId).post({ markdown: text })),
+  }),
+  noteInThread: personas.speaking(mainPersona, async (threadId: string, text: string) => void (await bot.thread(threadId).post({ markdown: text }))),
   delegate: (threadId, target, prompt) => router.delegate(threadId, target, prompt),
   track: (threadId) => delegatedWorkers.track(threadId),
 });
@@ -152,7 +178,7 @@ const bantoTools = createSdkMcpServer({
   ],
 });
 const mainStatus = new MainStatus({
-  surface: planStatusSurface(slack.client, { channel: config.slack.mainChannelId, token: config.slack.botToken }),
+  surface: { post: personas.speaking(mainPersona, planStatusSurface(slack.client, { channel: config.slack.mainChannelId, token: config.slack.botToken }).post) },
   minIntervalMs: MAIN_STATUS_INTERVAL_MS,
   clock: { now: () => Date.now(), sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) },
   // 様子の表示は補助なので、出せなくても番頭は止めない

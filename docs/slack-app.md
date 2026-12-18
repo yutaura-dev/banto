@@ -27,4 +27,13 @@ Slack CLI が開発用の app を作ってワークスペースに入れ、ト�
 
 `groups:history` / `message.groups` はチャンネルを private にする場合のため。`chat:write.customize` は、1 つの bot のまま投稿ごとに「番頭」「手代」と名前を変えて見分けられるようにするため。
 
+## 番頭と手代の名前とアイコン
+
+番頭の投稿は「番頭」と :older_man:、手代の投稿は「手代」と :boy: で出る。監督役（デプロイ）の投稿は app の名前（`banto`）のまま出る（[ADR-0014](decisions/0014-separate-names-for-main-and-worker.md)）。
+名前と絵文字は `.env.local` の `BANTO_MAIN_SLACK_USERNAME` / `BANTO_MAIN_SLACK_ICON_EMOJI` / `BANTO_WORKER_SLACK_USERNAME` / `BANTO_WORKER_SLACK_ICON_EMOJI` で変えられる。
+
+名前とアイコンを変えるには `chat:write.customize` の scope が要る。manifest には入っているが、入れてある app に無い場合（app 設定の **OAuth & Permissions → Bot Token Scopes** に無い場合）は、主人が scope を足して app を再インストールする。再インストールで Bot User OAuth Token が変わったら、`BANTO_SLACK_BOT_TOKEN` も書き換える。
+
+scope が無いあいだも投稿は失敗しない。名前を付けて断られたら（`missing_scope`）、名前を外して送り直し、以後は app の名前のまま出す。ログに `chat:write.customize is not granted` と 1 度出る。scope を足したあとは banto を再起動すると名前が付く。
+
 番頭と手代が動いているあいだの様子（手代のスレッドのカード、#main の plan ブロック）は、`chat.startStream` / `chat.appendStream` / `chat.stopStream` / `chat.postMessage` / `chat.update` / `chat.delete` で出し、どれも `chat:write` で足りる。様子のために足す scope は無い（[ADR-0013](decisions/0013-show-progress-while-working.md)）。
