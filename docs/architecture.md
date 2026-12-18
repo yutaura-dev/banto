@@ -1,0 +1,88 @@
+> **Stability**: 🌊 living
+> **最終更新**: 2026-12-19
+> **直近の変更 ADR**: なし（初版）
+
+# Architecture — banto
+
+技術構成と設計判断。実装に追従して自由に更新する。重要な設計判断は `decisions/` に ADR として記録する。
+
+## 全体構成
+
+番頭（1 つの長命なセッション）と手代（スレッドごとの短命なセッション）を、会話の場（今は Slack）でつなぐ常駐プロセス群。
+
+```
+#main（主人と番頭の会話）
+  主人 ⇄ 番頭: claude --channels（端末多重化ソフトの中で常駐）
+     │  会話の場の出来事を channel で番頭のセッションに押し込む
+     │  仕事を投げる = #worker に投稿する
+     ▼
+#worker（1 スレッド = 1 セッション）
+  router（systemd で常駐）
+     新しい投稿          → claude -p --session-id <新しい ID>
+     スレッドへの返信    → claude -p --resume <ID>
+     承認                → スレッドにボタンを出し、主人が押したときだけ許可
+     │  手代の「完了」「相談」だけを番頭に届ける
+     ▼
+  番頭が自分で返すか、#main で主人に相談する
+```
+
+詳しい理由は [ADR-0002](decisions/0002-main-and-worker-architecture.md)。
+
+## 技術スタック
+
+| 領域 | 採用技術 | 採用理由 / 関連 ADR |
+|------|----------|---------------------|
+| 言語 / ランタイム | TypeScript on Bun | [ADR-0003](decisions/0003-typescript-on-bun.md) |
+| 会話の場 | Slack（Socket Mode） | 外向きの接続だけで受け取れ、マシンにポートを開けなくてよい |
+| 頭脳と手足 | Claude Code（`claude -p`、Channels） | サブスクリプションの枠で動く。agent 実行基盤は自作しない（charter） |
+| データストア | TBD（次回更新時に決定。スレッドとセッションの対応表程度なので、ファイルか SQLite の想定） | |
+| ホスティング | 作者の NixOS マシン（systemd） | |
+| 開発環境 | nix flake + direnv | 版を `flake.lock` で固定し、手元・worktree を揃える |
+
+## 開発環境
+
+| ファイル | 役割 |
+|----------|------|
+| `flake.nix` / `flake.lock` | Bun などのツールの固定。追加は `devShells.default` の `packages` へ |
+| `.envrc` | `use flake` で devShell 有効化 + `dotenv_if_exists` で `.env` / `.env.local` 読み込み |
+| `.env` | キーの一覧と説明、非秘匿の既定値。commit する |
+| `.env.local` | 秘匿値と公開リポジトリに置けない値（Slack のトークン、ユーザー ID）。gitignore |
+| `.worktreeinclude` | worktree 作成時にコピーする gitignore 対象ファイルの列挙 |
+| `bunfig.toml` | 公開から日の浅い npm パッケージを入れない設定（供給網攻撃への対策） |
+
+## 主要な設計判断
+
+- [ADR-0001: アーキテクチャ判断記録方式の採用](decisions/0001-record-architecture-decisions.md)
+- [ADR-0002: 番頭は Channels、手代はスレッドごとのセッションにする](decisions/0002-main-and-worker-architecture.md)
+- [ADR-0003: TypeScript on Bun で実装する](decisions/0003-typescript-on-bun.md)
+
+## 外部依存
+
+| 依存先 | 用途 | リスク |
+|--------|------|--------|
+| Slack（Socket Mode、Web API） | 会話の場 | 仕様変更。Slack 依存は adapter に閉じ込める |
+| Claude Code（`claude -p` / `--resume`） | 手代の実行 | CLI の出力形式やフラグの変更 |
+| Claude Code Channels | 番頭への出来事の押し込み | research preview。自作 channel は許可リスト外なので開発用フラグで起動する必要がある |
+
+## 非機能要件
+
+- **セキュリティ**（最優先）:
+  - 会話の場から受け付けるのは、主人と番頭の bot だけ（ユーザー ID で判定）。それ以外の投稿はセッションに渡さない
+  - 承認は主人だけが出せる。番頭が手代の承認を代行する経路を作らない
+  - 承認の要求と、そこに含まれるツールの入力は、決められた場所（そのスレッド）以外に投稿しない
+  - 常駐プロセスは systemd の sandbox（`ProtectSystem`、`InaccessiblePaths` など）で動かし、その定義は banto の NixOS module が持つ
+- **可用性**: 常駐プロセスは落ちても自動で再起動する。再起動しても、スレッドとセッションの対応は失わない
+- **コスト**: 同時に動く手代の数に上限を設ける（初期値 3 の想定）
+
+## テスト戦略
+
+- Slack や Claude Code に触れない中核（スレッドとセッションの対応、送り手の判定、承認の状態遷移、手代の報告の絞り込み）を純粋な関数として切り出し、`bun test` で単体テストする
+- 外部との境界（Slack、`claude` の起動）は adapter として分け、テストでは差し替える
+
+## 監視・観測
+
+TBD（次回更新時に決定。常駐先の既存の監視基盤で、プロセスの生死と手代の失敗を見る想定）
+
+## デプロイ
+
+flake の `nixosModules.default` を作者の NixOS 設定から取り込み、`services.banto.enable` で有効にする（Phase 1 で実装）。

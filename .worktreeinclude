@@ -1,0 +1,4 @@
+# worktree 作成時にコピーする gitignore 対象ファイル（.gitignore 構文）。tracked ファイルは書かなくてよい。
+
+# 秘匿値と、公開リポジトリに置けない値（Slack のトークン、ユーザー ID）
+.env.local
