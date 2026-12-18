@@ -19,7 +19,7 @@ export type AgentQueryOptions = {
   cwd: string;
   env: Record<string, string>;
   permissionMode: "default";
-  settingSources: "project"[];
+  settingSources: ("user" | "project")[];
   sessionId?: string;
   resume?: string;
   pathToClaudeCodeExecutable?: string;
@@ -51,8 +51,8 @@ export function createAgentRunner(options: AgentRunnerOptions) {
         env,
         // default を明示する理由: 省くと auto になりえ、主人に尋ねずに分類器が承認してしまうため。
         permissionMode: "default",
-        // 主人の手元のユーザー設定（hook や出力スタイル）に手代の振る舞いを左右させないため。
-        settingSources: ["project"],
+        // local を読まない理由: worktree には主人の手元の .claude/settings.local.json が無く、読んでも効かないため。
+        settingSources: ["user", "project"],
         ...(run.kind === "start" ? { sessionId: run.sessionId } : { resume: run.sessionId }),
         ...(options.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: options.claudeExecutable }),
         abortController,

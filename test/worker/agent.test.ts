@@ -57,14 +57,14 @@ describe("createAgentRunner", () => {
     expect(calls[0]?.options.sessionId).toBeUndefined();
   });
 
-  it("確認が要る操作で必ず承認を求め、読む設定はプロジェクトのものだけにする", async () => {
+  it("確認が要る操作で必ず承認を求め、主人の user の設定とプロジェクトの設定を読む", async () => {
     const { query, calls } = fakeQuery(finishes);
     const run = createAgentRunner({ env: {}, query });
 
     await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
 
     expect(calls[0]?.options.permissionMode).toBe("default");
-    expect(calls[0]?.options.settingSources).toEqual(["project"]);
+    expect(calls[0]?.options.settingSources).toEqual(["user", "project"]);
     expect(calls[0]?.options.cwd).toBe("/work");
   });
 
