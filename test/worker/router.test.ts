@@ -28,6 +28,7 @@ function setup(behavior: Behavior = async () => ({ ok: true }), approvalTimeoutM
   const approvals = new ApprovalBook(new Set([OWNER]));
   const router = new WorkerRouter({
     trustedAuthorIds: new Set([OWNER]),
+    allowedOrgs: new Set(["some-org"]),
     sessions: { get: (id) => sessions.get(id), set: async (id, s) => void sessions.set(id, s) },
     newSessionId: () => "session-new",
     workspaces: {
@@ -116,6 +117,19 @@ describe("WorkerRouter", () => {
     expect(runs).toEqual([]);
     expect(replies[0]?.events[0]).toMatchObject({ kind: "text" });
     expect(JSON.stringify(replies[0]?.events)).toContain("[<org>/<repo>]");
+  });
+
+  it("許可リストに無い org を指定されたら、worktree を用意せず、断る理由をスレッドに返す", async () => {
+    const { router, runs, prepared, replies, sessions } = setup();
+
+    await router.handle(message({ text: "[other-org/some-repo] 調べて" }));
+
+    expect(prepared).toEqual([]);
+    expect(runs).toEqual([]);
+    expect(sessions.size).toBe(0);
+    expect(replies).toHaveLength(1);
+    expect(replies[0]?.events).toEqual([{ kind: "text", text: expect.stringContaining("other-org") }]);
+    expect(replies[0]?.finished).toBe(true);
   });
 
   it("worktree を用意できなければ、手代を動かさず、理由をスレッドに返して対応も残さない", async () => {

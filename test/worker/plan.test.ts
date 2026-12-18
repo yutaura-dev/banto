@@ -8,11 +8,15 @@ function message(overrides: Partial<WorkerMessage> = {}): WorkerMessage {
   return { threadId: "thread-1", authorId: "owner", text: "[some-org/some-repo] 調べて", startsThread: true, ...overrides };
 }
 
-const lookup = (sessions: Record<string, WorkerSession>) => ({ get: (threadId: string) => sessions[threadId] });
+const ALLOWED_ORGS = new Set(["some-org"]);
+
+function deps(sessions: Record<string, WorkerSession> = {}) {
+  return { sessions: { get: (threadId: string) => sessions[threadId] }, newSessionId: () => "session-new", allowedOrgs: ALLOWED_ORGS };
+}
 
 describe("planRun", () => {
   it("リポジトリを指定してスレッドを始めると、新しいセッションをそのリポジトリで始める", () => {
-    expect(planRun(message(), lookup({}), () => "session-new")).toEqual({
+    expect(planRun(message(), deps())).toEqual({
       kind: "start",
       sessionId: "session-new",
       target: { org: "some-org", repo: "some-repo" },
@@ -21,12 +25,20 @@ describe("planRun", () => {
   });
 
   it("リポジトリの指定が無いか読めないときは、指定を求める", () => {
-    expect(planRun(message({ text: "調べて" }), lookup({}), () => "session-new")).toEqual({ kind: "ask-target", reason: "missing" });
-    expect(planRun(message({ text: "[../x] 調べて" }), lookup({}), () => "session-new")).toEqual({ kind: "ask-target", reason: "invalid" });
+    expect(planRun(message({ text: "調べて" }), deps())).toEqual({ kind: "ask-target", reason: "missing" });
+    expect(planRun(message({ text: "[../x] 調べて" }), deps())).toEqual({ kind: "ask-target", reason: "invalid" });
+  });
+
+  it("許可リストに無い org を指定すると、手代を始めずに断る", () => {
+    expect(planRun(message({ text: "[other-org/some-repo] 調べて" }), deps())).toEqual({ kind: "refuse-org", org: "other-org" });
+  });
+
+  it("org は大文字小文字を区別せずに許可リストと照らす", () => {
+    expect(planRun(message({ text: "[Some-Org/some-repo] 調べて" }), deps()).kind).toBe("start");
   });
 
   it("スレッドへの返信は、記録してある作業ディレクトリでセッションを再開する", () => {
-    expect(planRun(message({ startsThread: false, text: "続けて" }), lookup({ "thread-1": SESSION }), () => "session-new")).toEqual({
+    expect(planRun(message({ startsThread: false, text: "続けて" }), deps({ "thread-1": SESSION }))).toEqual({
       kind: "resume",
       session: SESSION,
       prompt: "続けて",
@@ -34,6 +46,6 @@ describe("planRun", () => {
   });
 
   it("対応の無いスレッドへの返信では、何もしない", () => {
-    expect(planRun(message({ startsThread: false }), lookup({}), () => "session-new")).toEqual({ kind: "ignore", reason: "unknown-thread" });
+    expect(planRun(message({ startsThread: false }), deps())).toEqual({ kind: "ignore", reason: "unknown-thread" });
   });
 });

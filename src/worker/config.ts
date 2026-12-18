@@ -4,6 +4,7 @@ export type WorkerConfig = {
   ownerId: string;
   slack: { botToken: string; appToken: string; channelId: string };
   reposRoot: string;
+  allowedOrgs: ReadonlySet<string>;
   maxConcurrency: number;
   sessionStorePath: string;
   worktreesRoot: string;
@@ -18,6 +19,7 @@ const REQUIRED_KEYS = [
   "BANTO_WORKER_SLACK_APP_TOKEN",
   "BANTO_WORKER_SLACK_CHANNEL_ID",
   "BANTO_WORKER_REPOS_ROOT",
+  "BANTO_WORKER_ALLOWED_ORGS",
 ] as const;
 
 const DEFAULT_MAX_CONCURRENCY = 3;
@@ -35,11 +37,18 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
       channelId: required("BANTO_WORKER_SLACK_CHANNEL_ID"),
     },
     reposRoot: required("BANTO_WORKER_REPOS_ROOT"),
+    allowedOrgs: parseAllowedOrgs(required("BANTO_WORKER_ALLOWED_ORGS")),
     maxConcurrency: parseMaxConcurrency(env.BANTO_WORKER_MAX_CONCURRENCY),
     sessionStorePath: join(stateDir(env), "worker-sessions.json"),
     worktreesRoot: join(stateDir(env), "worktrees"),
     ...(env.BANTO_CLAUDE_EXECUTABLE ? { claudeExecutable: env.BANTO_CLAUDE_EXECUTABLE } : {}),
   };
+}
+
+function parseAllowedOrgs(value: string): ReadonlySet<string> {
+  const orgs = value.split(",").map((org) => org.trim().toLowerCase()).filter((org) => org !== "");
+  if (orgs.length === 0) throw new Error(`BANTO_WORKER_ALLOWED_ORGS must list at least one org: ${value}`);
+  return new Set(orgs);
 }
 
 function parseMaxConcurrency(value: string | undefined): number {

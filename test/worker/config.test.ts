@@ -7,6 +7,7 @@ const REQUIRED = {
   BANTO_WORKER_SLACK_APP_TOKEN: "app-token",
   BANTO_WORKER_SLACK_CHANNEL_ID: "C-worker",
   BANTO_WORKER_REPOS_ROOT: "/home/someone/work/github.com",
+  BANTO_WORKER_ALLOWED_ORGS: "some-org",
   HOME: "/home/someone",
 };
 
@@ -16,6 +17,7 @@ describe("loadWorkerConfig", () => {
       ownerId: "U-owner",
       slack: { botToken: "bot-token", appToken: "app-token", channelId: "C-worker" },
       reposRoot: "/home/someone/work/github.com",
+      allowedOrgs: new Set(["some-org"]),
       maxConcurrency: 3,
       sessionStorePath: "/home/someone/.local/state/banto/worker-sessions.json",
       worktreesRoot: "/home/someone/.local/state/banto/worktrees",
@@ -26,6 +28,14 @@ describe("loadWorkerConfig", () => {
     const { BANTO_WORKER_SLACK_BOT_TOKEN, BANTO_WORKER_REPOS_ROOT, ...rest } = REQUIRED;
 
     expect(() => loadWorkerConfig(rest)).toThrow(/BANTO_WORKER_SLACK_BOT_TOKEN.*BANTO_WORKER_REPOS_ROOT/);
+  });
+
+  it("手代を任せる org の許可リストを、カンマ区切りから小文字にそろえて読む", () => {
+    expect(loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_ALLOWED_ORGS: " Some-Org , other-org ,," }).allowedOrgs).toEqual(new Set(["some-org", "other-org"]));
+  });
+
+  it("org の許可リストが空なら、どこでも動けるとは見なさずエラーにする", () => {
+    expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_ALLOWED_ORGS: " , " })).toThrow(/BANTO_WORKER_ALLOWED_ORGS/);
   });
 
   it("空文字の値は欠けているものとして扱う", () => {

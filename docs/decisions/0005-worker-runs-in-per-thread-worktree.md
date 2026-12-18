@@ -20,6 +20,7 @@ Claude Code には次の制約がある。
 
 - **スレッドの最初の投稿の先頭に `[<org>/<repo>]` を書いてリポジトリを指定する**。base にするブランチを変えたいときは `[<org>/<repo>@<branch>]` と書く。指定が無い投稿では手代を動かさず、書き方をスレッドで返す
 - リポジトリは `BANTO_WORKER_REPOS_ROOT`（例: `~/work/github.com`）の下の `<org>/<repo>` に限る。名前は英数字と `.` `_` `-` だけを受け付け、`..` などで外に出る指定は受け付けない
+- org は `BANTO_WORKER_ALLOWED_ORGS` の許可リストに限る。手代は worktree の `.claude/` や `.mcp.json` を、対話モードの「このフォルダを信頼しますか」の確認なしに読み込むため、他人が push できる org で hook などを仕込まれても動かないようにする
 - **手代はスレッドごとに新しい worktree で動く**。router が次の順に用意する
   1. `git fetch origin`
   2. base のブランチを決める。指定が無ければ origin の既定のブランチ（`git ls-remote --symref origin HEAD`。main や develop など）

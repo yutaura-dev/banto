@@ -28,6 +28,7 @@ export type Conversation = {
 
 export type WorkerRouterDeps = {
   trustedAuthorIds: ReadonlySet<string>;
+  allowedOrgs: ReadonlySet<string>;
   sessions: SessionStore;
   newSessionId: () => string;
   workspaces: Workspaces;
@@ -46,13 +47,16 @@ export class WorkerRouter {
     // 始めるか続けるかをキューの中で決める理由: worktree を用意している間に届いた返信も、
     // 対応を保存したあとに同じスレッドの続きとして扱えるようにするため
     await this.deps.queue.run(message.threadId, async () => {
-      const plan = planRun(message, this.deps.sessions, this.deps.newSessionId);
+      const plan = planRun(message, this.deps);
       const reply = new LazyReply(this.deps.conversation, message.threadId);
       switch (plan.kind) {
         case "ignore":
           return;
         case "ask-target":
           reply.push({ kind: "text", text: TARGET_USAGE });
+          return reply.finish();
+        case "refuse-org":
+          reply.push({ kind: "text", text: `\`${plan.org}\` は手代に任せる org の許可リスト（BANTO_WORKER_ALLOWED_ORGS）にありません。` });
           return reply.finish();
         case "resume":
           return this.runWorker(message.threadId, { kind: "resume", ...plan.session }, plan.prompt, reply);

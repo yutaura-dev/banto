@@ -33,6 +33,7 @@ const bot = new Chat({
 
 const router = new WorkerRouter({
   trustedAuthorIds: new Set([config.ownerId]),
+  allowedOrgs: config.allowedOrgs,
   sessions,
   newSessionId: () => crypto.randomUUID(),
   workspaces: new WorkspacePreparer({ reposRoot: config.reposRoot, worktreesRoot: config.worktreesRoot }),
