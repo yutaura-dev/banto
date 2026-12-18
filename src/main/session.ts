@@ -1,5 +1,5 @@
 import type { ApprovalRequest } from "../worker/agent";
-import type { ApprovalOutcome } from "../worker/approval";
+import { denialMessage, type ApprovalOutcome } from "../worker/approval";
 import { workerEnv } from "../worker/env";
 
 type PermissionDecision = { behavior: "allow" } | { behavior: "deny"; message: string };
@@ -117,7 +117,7 @@ export class MainSession {
       canUseTool: async (toolName, input, { signal }) => {
         const outcome = await this.deps.askApproval({ id: crypto.randomUUID(), toolName, input }, signal, this.currentThreadId);
         if (outcome.kind === "allow") return { behavior: "allow" };
-        return { behavior: "deny", message: outcome.kind === "deny" ? "主人が拒否しました" : "主人の承認が得られないまま期限が切れました" };
+        return { behavior: "deny", message: denialMessage(outcome) };
       },
     };
   }

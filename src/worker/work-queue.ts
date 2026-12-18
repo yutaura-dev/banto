@@ -18,6 +18,11 @@ export class WorkQueue {
     return result;
   }
 
+  /** いま積まれている仕事がすべて終わったら解決する。 */
+  async idle(): Promise<void> {
+    while (this.tails.size > 0) await Promise.all(this.tails.values());
+  }
+
   private async withSlot<T>(task: () => Promise<T>): Promise<T> {
     if (this.running >= this.maxConcurrency) {
       await new Promise<void>((resolve) => this.waitingForSlot.push(resolve));

@@ -77,4 +77,24 @@ describe("WorkQueue", () => {
     block.resolve();
     await Promise.all([a, b, c]);
   });
+
+  it("動いている仕事がすべて終わると、idle が解決する", async () => {
+    const queue = new WorkQueue(2);
+    let finish: () => void = () => {};
+    const running = queue.run("a", () => new Promise<void>((resolve) => (finish = resolve)));
+    let idle = false;
+    const waiting = queue.idle().then(() => (idle = true));
+
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    expect(idle).toBe(false);
+    finish();
+    await running;
+    await waiting;
+
+    expect(idle).toBe(true);
+  });
+
+  it("何も動いていなければ、idle はすぐに解決する", async () => {
+    await new WorkQueue(1).idle();
+  });
 });

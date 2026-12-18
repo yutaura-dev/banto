@@ -62,6 +62,7 @@
 - [ADR-0006: 番頭も Agent SDK で、1 つの長いセッションとして動かす](decisions/0006-main-runs-as-long-lived-agent-sdk-session.md)
 - [ADR-0007: 番頭と手代の受け渡しはプロセスの中で行い、会話の場には記録として残す](decisions/0007-in-process-handoff-between-main-and-worker.md)
 - [ADR-0008: Slack app は番頭と手代で 1 つにする](decisions/0008-single-slack-app.md)
+- [ADR-0009: banto は監督役を通して自分をデプロイし、壊れたら前のリリースに戻す](decisions/0009-self-deploy-with-rollback.md)
 
 ## 外部依存
 
@@ -93,3 +94,7 @@ TBD（次回更新時に決定。常駐先の既存の監視基盤で、プロ�
 ## デプロイ
 
 flake の `nixosModules.default` を作者の NixOS 設定から取り込み、`services.banto.enable` で有効にする（Phase 1 で実装）。
+
+## 常駐と自己デプロイ
+
+本体は systemd のユーザー unit で動き、主人がボタンで承認したデプロイを監督役が検査・入れ替え・起動確認し、だめなら前のリリースに戻す（[ADR-0009](decisions/0009-self-deploy-with-rollback.md)、手順は [deploy/README.md](../deploy/README.md)）。

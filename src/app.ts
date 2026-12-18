@@ -1,4 +1,7 @@
-import { mkdir } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import { promisify } from "node:util";
 import { createSdkMcpServer, query, tool } from "@anthropic-ai/claude-agent-sdk";
 import { createSlackAdapter } from "@chat-adapter/slack";
 import { createMemoryState } from "@chat-adapter/state-memory";
@@ -8,6 +11,7 @@ import { ChatConversation } from "./adapters/chat/conversation";
 import { fetchMessagesSince } from "./adapters/chat/history";
 import { APPROVE_ACTION_ID, DENY_ACTION_ID } from "./adapters/chat/render";
 import { isThreadInChannel, toMainMessage, toWorkerMessage, type IncomingChatMessage } from "./adapters/chat/translate";
+import { createDeployHandler } from "./main/deploy";
 import { MainInbox } from "./main/inbox";
 import { MAIN_INSTRUCTIONS } from "./main/instructions";
 import type { MainMessage } from "./main/message";
@@ -25,6 +29,9 @@ import { WorkspacePreparer } from "./worker/workspace";
 // 承認待ちの手代は同時実行の枠を使い続けるので、主人が離れている間に枠が埋まりきらない長さにする
 const APPROVAL_TIMEOUT_MS = 60 * 60 * 1000;
 const MAIN_RESTART_DELAY_MS = 5_000;
+// systemd の TimeoutStopSec より短くし、待ちきれなかった手代があっても自分で後始末して終われるようにする
+const SHUTDOWN_GRACE_MS = 10 * 60 * 1000;
+const run = promisify(execFile);
 
 const config = loadWorkerConfig(process.env);
 const sessions = await FileSessionStore.open(config.sessionStorePath);
@@ -74,11 +81,23 @@ const mainTools = createMainToolHandlers({
   },
   isMainThread: (threadId) => isThreadInChannel(threadId, mainChannelId),
 });
+const deployRepo = config.deployRepo;
+const deploy =
+  deployRepo === undefined
+    ? undefined
+    : createDeployHandler({
+        mainHead: async () => (await run("git", ["ls-remote", deployRepo, "refs/heads/main"])).stdout.split("\t")[0] ?? "",
+        // --no-block で頼むだけにする理由: 監督役は banto 自身を再起動するので、終わりを待つと自分の停止を待つことになるため
+        startDeploy: async (sha) => void (await run("systemctl", ["--user", "start", "--no-block", `banto-deploy@${sha}.service`])),
+      });
 const bantoTools = createSdkMcpServer({
   name: "banto",
   tools: [
     tool("reply", "#main のスレッドに返信する。主人がスレッドの中で話しているときだけ使う", { thread_id: z.string(), text: z.string() }, mainTools.reply),
     tool("post", "#main のトップレベルに投稿する。主人のトップレベルの投稿への返事と、自分から話を切り出すときに使う", { text: z.string() }, mainTools.post),
+    ...(deploy === undefined
+      ? []
+      : [tool("deploy", "origin/main の先頭のコミットを banto にデプロイする。sha は 40 桁で、git ls-remote で確かめた main の先頭を渡す。主人の承認が要る", { sha: z.string() }, deploy)]),
   ],
 });
 const mainSession = new MainSession({
@@ -156,7 +175,27 @@ bot.onAction([APPROVE_ACTION_ID, DENY_ACTION_ID], async (event) => {
   if (result !== "accepted") console.warn("approval action ignored", { result, userId: event.user.userId });
 });
 
+let stopping = false;
+
+async function shutdown(signal: string): Promise<void> {
+  if (stopping) return;
+  stopping = true;
+  console.log("banto stopping", { signal });
+  await rm(config.readyPath, { force: true });
+  const drained = router.shutdown();
+  // 承認待ちを取り消す理由: 主人がいないと承認は決まらず、待つと再起動が止まったままになるため。取り消した操作は実行しない
+  approvals.cancelAll();
+  mainSession.stop();
+  await Promise.race([drained, new Promise((resolve) => setTimeout(resolve, SHUTDOWN_GRACE_MS))]);
+  process.exit(0);
+}
+
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));
+
 await bot.initialize();
 caughtUp = catchUpMain().catch((error: unknown) => console.error("main catch-up failed", { error }));
 void keepMainRunning();
+await mkdir(dirname(config.readyPath), { recursive: true });
+await writeFile(config.readyPath, JSON.stringify({ pid: process.pid, cwd: process.cwd(), startedAt: new Date().toISOString() }));
 console.log("banto started");

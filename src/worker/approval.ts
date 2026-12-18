@@ -1,4 +1,4 @@
-export type ApprovalOutcome = { kind: "allow"; by: string } | { kind: "deny"; by: string } | { kind: "expired" };
+export type ApprovalOutcome = { kind: "allow"; by: string } | { kind: "deny"; by: string } | { kind: "expired" } | { kind: "cancelled" };
 
 export type DecideResult = "accepted" | "not-approver" | "unknown";
 
@@ -28,11 +28,28 @@ export class ApprovalBook {
     });
   }
 
+  /** banto を止めるときに、待っている承認をすべて取り消す。取り消した操作は実行しない。 */
+  cancelAll(): void {
+    for (const finish of [...this.waiting.values()]) finish({ kind: "cancelled" });
+  }
+
   decide(id: string, userId: string, decision: "allow" | "deny"): DecideResult {
     const finish = this.waiting.get(id);
     if (finish === undefined) return "unknown";
     if (!this.approverIds.has(userId)) return "not-approver";
     finish({ kind: decision, by: userId });
     return "accepted";
+  }
+}
+
+/** 許可されなかった操作について、agent に返す理由。 */
+export function denialMessage(outcome: Exclude<ApprovalOutcome, { kind: "allow" }>): string {
+  switch (outcome.kind) {
+    case "deny":
+      return "主人が拒否しました";
+    case "expired":
+      return "主人の承認が得られないまま期限が切れました";
+    case "cancelled":
+      return "banto の再起動のため取り消されました。再起動のあとに主人が続きを頼んだら、もう一度試してください";
   }
 }

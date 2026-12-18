@@ -332,4 +332,41 @@ describe("WorkerRouter", () => {
       expect(observed[0]).toEqual({ event: "awaiting-approval", threadId: "thread-1", detail: "Write" });
     });
   });
+
+  describe("止めるとき", () => {
+    it("止め始めたら、新しい投稿では手代を動かさず、少し待ってから送り直すよう返す", async () => {
+      const { router, runs, replies } = setup();
+
+      void router.shutdown();
+      await router.handle(message());
+
+      expect(runs).toEqual([]);
+      expect(replies[0]?.events).toEqual([{ kind: "text", text: expect.stringContaining("再起動") }]);
+    });
+
+    it("止め始めたら、番頭の依頼も断る", () => {
+      const { router } = setup();
+
+      void router.shutdown();
+
+      expect(router.delegate("thread-9", { org: "some-org", repo: "some-repo" }, "調べて")).toEqual({ ok: false, error: expect.stringContaining("再起動") });
+    });
+
+    it("動いている手代が終わるまで待ってから終わる", async () => {
+      let finish: () => void = () => {};
+      const { router } = setup(() => new Promise((resolve) => (finish = () => resolve({ ok: true, result: "" }))));
+      const handling = router.handle(message());
+      await new Promise((resolve) => setTimeout(resolve, 1));
+
+      let stopped = false;
+      const stopping = router.shutdown().then(() => (stopped = true));
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      expect(stopped).toBe(false);
+      finish();
+      await handling;
+      await stopping;
+
+      expect(stopped).toBe(true);
+    });
+  });
 });

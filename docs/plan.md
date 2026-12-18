@@ -1,6 +1,6 @@
 > **Stability**: 🌀 evolving
 > **最終更新**: 2026-12-19
-> **直近の変更 ADR**: [ADR-0006](decisions/0006-main-runs-as-long-lived-agent-sdk-session.md)、[ADR-0007](decisions/0007-in-process-handoff-between-main-and-worker.md)
+> **直近の変更 ADR**: [ADR-0009](decisions/0009-self-deploy-with-rollback.md)
 
 # Plan — banto
 
@@ -8,7 +8,7 @@
 
 ## 現在のフェーズ
 
-**Phase 2: 番頭** — 手元の `slack run` で、#main で番頭と話し、再起動しても同じ会話を続けられるところまで動いた（番頭と手代は同じプロセス）。次は番頭が手代に仕事を投げる（M3）。
+**自己デプロイ（M3 の前に割り込み）** — banto の開発を Slack から番頭と手代に任せるため、常駐と、主人のボタンでのデプロイ、壊れたときの巻き戻しを先に作る（[ADR-0009](decisions/0009-self-deploy-with-rollback.md)）。M3 は router の依頼の入口まで進めて止めている。
 
 ## MVP 定義
 
@@ -63,7 +63,8 @@
 | M0 | 文書と開発環境 | ✅ 完了 |
 | M1 | 手代が Slack のスレッドで動く（手元で起動） | ✅ 完了 |
 | M2 | 番頭と #main で会話できる（Phase 2） | ✅ 完了 |
-| M3 | 番頭が手代に仕事を投げ、完了と相談が番頭に届く（Phase 3） | ⬜ 未着手 |
+| M2.5 | 常駐し、主人のボタンで自分をデプロイし、壊れたら戻る（ADR-0009） | 🚧 進行中 |
+| M3 | 番頭が手代に仕事を投げ、完了と相談が番頭に届く（Phase 3） | 🚧 途中（router の入口まで） |
 | M4 | 番頭と手代が NixOS module で常駐する（MVP） | ⬜ 未着手 |
 | M5 | 番頭が自分から動く（Phase 4） | ⬜ 未着手 |
 

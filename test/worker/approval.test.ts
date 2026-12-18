@@ -66,4 +66,16 @@ describe("ApprovalBook", () => {
 
     expect(await waiting).toEqual({ kind: "expired" });
   });
+
+  it("取り消すと、待っている承認はすべて取り消しとして終わり、あとからの判断は受け付けない", async () => {
+    const book = new ApprovalBook(new Set(["owner-1"]));
+    const first = book.wait("a-1");
+    const second = book.wait("a-2");
+
+    book.cancelAll();
+
+    expect(await first).toEqual({ kind: "cancelled" });
+    expect(await second).toEqual({ kind: "cancelled" });
+    expect(book.decide("a-1", "owner-1", "allow")).toBe("unknown");
+  });
 });

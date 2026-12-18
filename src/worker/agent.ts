@@ -1,4 +1,4 @@
-import type { ApprovalOutcome } from "./approval";
+import { denialMessage, type ApprovalOutcome } from "./approval";
 import { workerEnv } from "./env";
 import type { WorkerRun } from "./plan";
 import { ProgressTracker, type WorkerEvent } from "./progress";
@@ -82,6 +82,3 @@ export function createAgentRunner(options: AgentRunnerOptions) {
   };
 }
 
-function denialMessage(outcome: Exclude<ApprovalOutcome, { kind: "allow" }>): string {
-  return outcome.kind === "deny" ? "主人が拒否しました" : "主人の承認が得られないまま期限が切れました";
-}

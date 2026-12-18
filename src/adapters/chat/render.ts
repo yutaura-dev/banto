@@ -27,6 +27,8 @@ export function describeOutcome(outcome: ApprovalOutcome): string {
       return "❌ 主人が拒否しました";
     case "expired":
       return "⌛ 判断がないまま期限が切れました（実行していません）";
+    case "cancelled":
+      return "🔁 banto の再起動のため取り消しました（実行していません）";
   }
 }
 

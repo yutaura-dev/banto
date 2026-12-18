@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# banto の監督役（ADR-0009）。指定の sha を検査し、通ったら入れ替え、起動を確かめ、だめなら前のリリースに戻す。
+# 本体（src/）と分けて置き、install.sh で固定の場所に写す。本体が壊れても、この script で前に戻せるようにするため。
+set -euo pipefail
+
+sha="${1:?usage: banto-deploy <40 桁の sha>}"
+if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "invalid sha: $sha" >&2
+  exit 2
+fi
+short="${sha:0:8}"
+
+state="${BANTO_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/banto}"
+repo="${BANTO_DEPLOY_REPO:?BANTO_DEPLOY_REPO is required}"
+source_dir="$state/source.git"
+releases="$state/releases"
+release="$releases/$sha"
+current="$state/current"
+ready="$state/ready.json"
+unit="banto.service"
+ready_timeout=120
+stable_seconds=30
+keep_releases=3
+
+notify() {
+  # 通知に失敗してもデプロイの成否は変えない。結果はジャーナルにも残る
+  curl -sS -X POST https://slack.com/api/chat.postMessage \
+    -H "Authorization: Bearer ${BANTO_SLACK_BOT_TOKEN:-}" \
+    --data-urlencode "channel=${BANTO_MAIN_SLACK_CHANNEL_ID:-}" \
+    --data-urlencode "text=$1" >/dev/null || true
+  echo "$1"
+}
+
+build() {
+  if [[ -f "$release/.banto-built" ]]; then return 0; fi
+  [[ -d "$source_dir" ]] || git clone --bare --quiet "$repo" "$source_dir"
+  git -C "$source_dir" fetch --quiet "$repo" "+refs/heads/main:refs/heads/main"
+  rm -rf "$release"
+  mkdir -p "$release"
+  git -C "$source_dir" archive "$sha" | tar -x -C "$release"
+  (
+    cd "$release"
+    bun install --frozen-lockfile
+    bun run typecheck
+    bun test
+  ) >"$release.build.log" 2>&1
+  touch "$release/.banto-built"
+}
+
+main_pid() { systemctl --user show -p MainPID --value "$unit"; }
+restarts() { systemctl --user show -p NRestarts --value "$unit"; }
+
+# 新しいプロセスが ready を書き、そのあと落ちずに動き続けるかを見る
+healthy() {
+  local deadline=$((SECONDS + ready_timeout))
+  while ((SECONDS < deadline)); do
+    if [[ -f "$ready" ]] && [[ "$(sed -n 's/.*"pid":\([0-9]*\).*/\1/p' "$ready")" == "$(main_pid)" ]]; then
+      local before
+      before="$(restarts)"
+      sleep "$stable_seconds"
+      [[ "$(systemctl --user is-active "$unit")" == "active" && "$(restarts)" == "$before" ]]
+      return
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+switch_to() {
+  ln -sfn "$1" "$current.next"
+  mv -T "$current.next" "$current"
+  rm -f "$ready"
+  systemctl --user restart "$unit"
+}
+
+cleanup_old_releases() {
+  local active
+  active="$(readlink -f "$current")"
+  find "$releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -rn | tail -n +$((keep_releases + 1)) | while read -r _ dir; do
+    [[ "$dir" == "$active" ]] || rm -rf "$dir" "$dir.build.log"
+  done
+}
+
+mkdir -p "$releases"
+if ! build; then
+  notify "❌ \`$short\` の検査（install / 型検査 / テスト）に失敗したので、入れ替えませんでした。ログ: $release.build.log
+\`\`\`
+$(tail -n 20 "$release.build.log" 2>/dev/null)
+\`\`\`"
+  exit 1
+fi
+
+previous="$(readlink -f "$current" 2>/dev/null || true)"
+switch_to "$release"
+if healthy; then
+  notify "✅ \`$short\` をデプロイしました"
+  cleanup_old_releases
+  exit 0
+fi
+
+if [[ -n "$previous" && -d "$previous" ]]; then
+  switch_to "$previous"
+  if healthy; then
+    notify "⚠️ \`$short\` は起動を確かめられなかったので、前のリリース \`$(basename "$previous" | cut -c1-8)\` に戻しました。\`journalctl --user -u $unit\` を見てください"
+  else
+    notify "🚨 \`$short\` も前のリリースも起動を確かめられませんでした。SSH か Remote Control で直してください"
+  fi
+else
+  notify "🚨 \`$short\` の起動を確かめられず、戻せる前のリリースもありません。SSH か Remote Control で直してください"
+fi
+exit 1

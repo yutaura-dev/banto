@@ -26,6 +26,7 @@ describe("loadWorkerConfig", () => {
         cwd: "/home/someone/.local/state/banto/main",
         statePath: "/home/someone/.local/state/banto/main-state.json",
       },
+      readyPath: "/home/someone/.local/state/banto/ready.json",
     });
   });
 
@@ -65,5 +66,9 @@ describe("loadWorkerConfig", () => {
 
   it("claude の実行ファイルを指定できる", () => {
     expect(loadWorkerConfig({ ...REQUIRED, BANTO_CLAUDE_EXECUTABLE: "/nix/store/x/bin/claude" }).claudeExecutable).toBe("/nix/store/x/bin/claude");
+  });
+
+  it("デプロイに使うリポジトリの URL を指定できる", () => {
+    expect(loadWorkerConfig({ ...REQUIRED, BANTO_DEPLOY_REPO: "https://example.com/some-org/some-repo.git" }).deployRepo).toBe("https://example.com/some-org/some-repo.git");
   });
 });

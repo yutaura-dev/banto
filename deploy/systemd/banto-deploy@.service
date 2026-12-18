@@ -1,0 +1,8 @@
+[Unit]
+Description=banto のデプロイ（%i）
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/banto/env
+Environment=PATH=%h/.local/state/banto/tools/bun/bin:/etc/profiles/per-user/%u/bin:/run/current-system/sw/bin
+ExecStart=%h/.local/state/banto/supervisor/banto-deploy %i

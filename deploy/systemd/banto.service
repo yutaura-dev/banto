@@ -1,0 +1,18 @@
+[Unit]
+Description=banto（番頭と手代）
+Documentation=https://github.com/yutaura-dev/banto
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/.local/state/banto/current
+EnvironmentFile=%h/.config/banto/env
+Environment=PATH=%h/.local/state/banto/tools/bun/bin:/etc/profiles/per-user/%u/bin:/run/current-system/sw/bin
+ExecStart=%h/.local/state/banto/tools/bun/bin/bun run src/app.ts
+Restart=always
+RestartSec=5
+# 動いている手代を待つ時間（app の SHUTDOWN_GRACE_MS）より長くする
+TimeoutStopSec=15min
+KillMode=mixed
+
+[Install]
+WantedBy=default.target

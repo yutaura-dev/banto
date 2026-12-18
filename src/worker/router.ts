@@ -48,11 +48,20 @@ export type WorkerRouterDeps = {
   observer?: WorkerObserver;
 };
 
+const RESTARTING = "banto を再起動しています。少し待ってから、もう一度送ってください。";
+
 export class WorkerRouter {
+  private stopping = false;
+
   constructor(private readonly deps: WorkerRouterDeps) {}
 
   async handle(message: WorkerMessage): Promise<void> {
     if (!acceptsMessage(message, this.deps.trustedAuthorIds)) return;
+    if (this.stopping) {
+      const reply = new LazyReply(this.deps.conversation, message.threadId);
+      reply.push({ kind: "text", text: RESTARTING });
+      return reply.finish();
+    }
     // 始めるか続けるかをキューの中で決める理由: worktree を用意している間に届いた返信も、
     // 対応を保存したあとに同じスレッドの続きとして扱えるようにするため
     await this.deps.queue.run(message.threadId, async () => {
@@ -76,7 +85,14 @@ export class WorkerRouter {
   }
 
   /** 番頭の依頼で、記録の投稿をしたスレッドに手代を始める。会話の場の投稿を経由しない（ADR-0007）。 */
+  /** 新しい仕事を断り始め、動いている手代がすべて終わったら解決する。 */
+  shutdown(): Promise<void> {
+    this.stopping = true;
+    return this.deps.queue.idle();
+  }
+
   delegate(threadId: string, target: RepoTarget, prompt: string): DelegateResult {
+    if (this.stopping) return { ok: false, error: RESTARTING };
     // 依頼でも許可リストを確かめる理由: 番頭は会話の場の文を読んで動くので、番頭を通して他人が push できる org で手代を動かされないようにするため
     if (!this.deps.allowedOrgs.has(target.org.toLowerCase())) return { ok: false, error: refuseOrgMessage(target.org) };
     const sessionId = this.deps.newSessionId();
