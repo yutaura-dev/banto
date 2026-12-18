@@ -17,10 +17,12 @@ function fakeThreads() {
   return { thread, posted };
 }
 
+const NO_WAIT = { minIntervalMs: 0, now: () => 0, sleep: async () => {} };
+
 describe("ChatConversation", () => {
-  it("返信には、流した途中経過が順に入り、閉じると投稿が終わる", async () => {
+  it("返信には、文章と、ツールの進み具合をまとめたカードが入り、閉じるとカードが完了の形になる", async () => {
     const { thread, posted } = fakeThreads();
-    const conversation = new ChatConversation(thread, "U-owner");
+    const conversation = new ChatConversation(thread, "U-owner", { pacing: NO_WAIT });
 
     const reply = conversation.openReply("slack:C:1");
     reply.push({ kind: "text", text: "読みます" });
@@ -30,13 +32,33 @@ describe("ChatConversation", () => {
     expect(posted[0]?.threadId).toBe("slack:C:1");
     expect(posted[0]?.streamed).toEqual([
       { type: "markdown_text", text: "読みます\n\n" },
-      { type: "task_update", id: "t-1", title: "Read", details: "{}", status: "in_progress" },
+      { type: "task_update", id: "progress-1", title: "道具を 1 回使いました", details: "▸ Read {}\n", status: "complete" },
     ]);
+  });
+
+  it("流し先を渡したときは、スレッドへの投稿ではなくその流し先で返信を流す", async () => {
+    const { thread, posted } = fakeThreads();
+    const streamed: { threadId: string; chunks: unknown[] }[] = [];
+    const conversation = new ChatConversation(thread, "U-owner", {
+      pacing: NO_WAIT,
+      streamReply: async (threadId, chunks) => {
+        const record = { threadId, chunks: [] as unknown[] };
+        streamed.push(record);
+        for await (const chunk of chunks) record.chunks.push(chunk);
+      },
+    });
+
+    const reply = conversation.openReply("slack:C:1");
+    reply.push({ kind: "text", text: "はい" });
+    await reply.finish();
+
+    expect(posted).toEqual([]);
+    expect(streamed).toEqual([{ threadId: "slack:C:1", chunks: [{ type: "markdown_text", text: "はい\n\n" }] }]);
   });
 
   it("承認のカードを同じスレッドに出し、決着したら結果を書き込んだカードに置き換える", async () => {
     const { thread, posted } = fakeThreads();
-    const conversation = new ChatConversation(thread, "U-owner");
+    const conversation = new ChatConversation(thread, "U-owner", { pacing: NO_WAIT });
 
     const card = await conversation.postApprovalRequest("slack:C:1", { id: "a-1", toolName: "Write", input: { file_path: "a.txt" } });
     await card.settle({ kind: "allow", by: "U-owner" });

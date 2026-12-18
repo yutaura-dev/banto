@@ -21,7 +21,7 @@
      新しい投稿          → 先頭の [<org>/<repo>] のリポジトリで origin を fetch し、スレッド用の worktree を切って
                             Agent SDK で新しいセッション（sessionId）（ADR-0005）
      スレッドへの返信    → 同じ worktree で Agent SDK を再開（resume）
-     途中経過            → ツールの進み具合をスレッドにタスクとして流す
+     途中経過            → 考え中・使っている道具を、スレッドの返信にカードとして流す（ADR-0013）
      承認                → スレッドにボタンを出し、主人が押したときだけ許可（canUseTool）
      │  手代の「完了」「相談」だけを、プロセスの中で番頭に届ける（承認は主人のボタンだけ）
      ▼
@@ -66,12 +66,13 @@
 - [ADR-0010: 番頭と手代の承認を auto モードにし、デプロイだけは道具の中で主人に尋ねる](decisions/0010-auto-permission-mode.md)
 - [ADR-0011: 手代の報告に仕込まれた指示への備えは、いまは仕組みを足さない](decisions/0011-no-extra-guard-against-injected-worker-reports.md)
 - [ADR-0012: 番頭は止まらずに次へ進み、デプロイが終わったら自分から動き出す](decisions/0012-main-keeps-going.md)
+- [ADR-0013: 番頭と手代が動いているあいだ、会話の場に様子を出す](decisions/0013-show-progress-while-working.md)
 
 ## 外部依存
 
 | 依存先 | 用途 | リスク |
 |--------|------|--------|
-| Slack（Socket Mode、Web API） | 会話の場 | 仕様変更。Slack 依存は Chat SDK の adapter と起動時の設定に閉じ込める |
+| Slack（Socket Mode、Web API） | 会話の場。番頭の様子（plan ブロック）だけは Chat SDK を通さず Web API を直接呼ぶ（ADR-0013） | 仕様変更。Slack 依存は Chat SDK の adapter と起動時の設定に閉じ込める |
 | Chat SDK | 会話の場との接続、途中経過の表示、承認のカード | 変化が速い。banto 側は `Conversation` の型の裏に隠す |
 | Claude Agent SDK | 番頭と手代の実行と承認 | 変化が速い。サブスクリプションの扱いが変わると見直しが要る（起動時に `apiKeySource` を確かめ、ログイン以外なら止める） |
 

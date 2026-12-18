@@ -26,3 +26,5 @@ Slack CLI が開発用の app を作ってワークスペースに入れ、ト�
 - **OAuth & Permissions** の Bot User OAuth Token → `BANTO_SLACK_BOT_TOKEN`
 
 `groups:history` / `message.groups` はチャンネルを private にする場合のため。`chat:write.customize` は、1 つの bot のまま投稿ごとに「番頭」「手代」と名前を変えて見分けられるようにするため。
+
+番頭と手代が動いているあいだの様子（手代のスレッドのカード、#main の plan ブロック）は、`chat.startStream` / `chat.appendStream` / `chat.stopStream` / `chat.postMessage` / `chat.update` / `chat.delete` で出し、どれも `chat:write` で足りる。様子のために足す scope は無い（[ADR-0013](decisions/0013-show-progress-while-working.md)）。

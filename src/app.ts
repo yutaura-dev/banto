@@ -11,6 +11,8 @@ import { ChatConversation } from "./adapters/chat/conversation";
 import { fetchMessagesSince } from "./adapters/chat/history";
 import { APPROVE_ACTION_ID, DENY_ACTION_ID } from "./adapters/chat/render";
 import { isThreadInChannel, toMainMessage, toWorkerMessage, type IncomingChatMessage } from "./adapters/chat/translate";
+import { planStatusSurface } from "./adapters/slack/status-message";
+import { nativeStreamReply } from "./adapters/slack/stream";
 import { createDelegateHandler } from "./main/delegate";
 import { createDeployHandler } from "./main/deploy";
 import { DeployResultWatcher } from "./main/deploy-report";
@@ -18,6 +20,7 @@ import { MainInbox } from "./main/inbox";
 import { MAIN_INSTRUCTIONS } from "./main/instructions";
 import type { MainMessage } from "./main/message";
 import { MainSession, type MainQuery } from "./main/session";
+import { MainStatus } from "./main/status";
 import { FileMainState } from "./main/state-store";
 import { createMainToolHandlers } from "./main/tools";
 import { DelegatedWorkers } from "./main/worker-reports";
@@ -33,6 +36,8 @@ import { WorkspacePreparer } from "./worker/workspace";
 const APPROVAL_TIMEOUT_MS = 60 * 60 * 1000;
 const MAIN_RESTART_DELAY_MS = 5_000;
 const DEPLOY_RESULT_POLL_MS = 5_000;
+// 番頭の様子を書き換える間隔。chat.update は Tier 3（毎分 50 回ほど）なので、それより十分に少なくする
+const MAIN_STATUS_INTERVAL_MS = 3_000;
 // systemd の TimeoutStopSec より短くし、待ちきれなかった手代があっても自分で後始末して終われるようにする
 const SHUTDOWN_GRACE_MS = 10 * 60 * 1000;
 const run = promisify(execFile);
@@ -53,7 +58,11 @@ const bot = new Chat({
   state: createMemoryState(),
   logger: "warn",
 });
-const conversation = new ChatConversation((threadId) => bot.thread(threadId), config.ownerId);
+// 起動して auth.test で分かるまでは undefined。分からないあいだの返信は、ネイティブの流し方を使わずに投稿で流す
+let slackTeamId: string | undefined;
+const conversation = new ChatConversation((threadId) => bot.thread(threadId), config.ownerId, {
+  streamReply: nativeStreamReply(slack, () => ({ userId: config.ownerId, teamId: slackTeamId }), (threadId, chunks) => bot.thread(threadId).post(chunks)),
+});
 
 async function askOwner(where: ChatConversation, threadId: string, request: ApprovalRequest, signal: AbortSignal): Promise<ApprovalOutcome> {
   const card = await where.postApprovalRequest(threadId, request);
@@ -142,6 +151,13 @@ const bantoTools = createSdkMcpServer({
       : [tool("deploy", "origin/main の先頭のコミットを banto にデプロイする。sha は 40 桁で、git ls-remote で確かめた main の先頭を渡す。主人の承認が要る", { sha: z.string() }, deploy)]),
   ],
 });
+const mainStatus = new MainStatus({
+  surface: planStatusSurface(slack.client, { channel: config.slack.mainChannelId, token: config.slack.botToken }),
+  minIntervalMs: MAIN_STATUS_INTERVAL_MS,
+  clock: { now: () => Date.now(), sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) },
+  // 様子の表示は補助なので、出せなくても番頭は止めない
+  onError: (error) => console.warn("main status failed", { error }),
+});
 const mainSession = new MainSession({
   // SDK の型は banto が使わない項目まで持つため、使う部分だけを MainQuery として渡す
   query: query as unknown as MainQuery,
@@ -159,6 +175,7 @@ const mainSession = new MainSession({
   appendSystemPrompt: MAIN_INSTRUCTIONS,
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),
   claudeExecutable: config.claudeExecutable,
+  status: mainStatus,
 });
 const inbox = new MainInbox({ trustedAuthorIds, session: mainSession, state: mainState });
 const deployResults = new DeployResultWatcher({ path: config.deployResultPath, push: (text) => mainSession.push(text, mainChannelId) });
@@ -247,6 +264,11 @@ process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
 
 await bot.initialize();
+try {
+  slackTeamId = (await slack.client.auth.test({ token: config.slack.botToken })).team_id;
+} catch (error) {
+  console.warn("could not resolve the Slack team; worker progress cards are disabled", { error });
+}
 caughtUp = catchUpMain().catch((error: unknown) => console.error("main catch-up failed", { error }));
 void keepMainRunning();
 // 起動時に一度読むだけにしない理由: 監督役が結果を書くのは本体が ready を書いて 30 秒様子を見たあとで、起動した時点ではまだ無いため。

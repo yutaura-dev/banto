@@ -40,6 +40,14 @@ export type MainSessionDeps = {
   appendSystemPrompt: string;
   askApproval: (request: ApprovalRequest, signal: AbortSignal, threadId: string | undefined) => Promise<ApprovalOutcome>;
   claudeExecutable?: string;
+  /** 番頭が動いている様子を会話の場に出す係。入力を渡したことと、セッションから届いたメッセージを知らせる。 */
+  status?: MainActivityObserver;
+};
+
+export type MainActivityObserver = {
+  inputSent(): void;
+  observe(message: unknown): void;
+  ended(): void;
 };
 
 export type MainRunOutcome = { kind: "stopped" } | { kind: "failed"; error: string } | { kind: "refused"; error: string };
@@ -85,6 +93,7 @@ export class MainSession {
     const messages = this.deps.query({ prompt: this.inputs(run), options: this.options(run.abortController, resuming) });
     try {
       for await (const message of messages) {
+        this.deps.status?.observe(message);
         const { type, subtype, apiKeySource, session_id } = message as Record<string, unknown>;
         if (type !== "system" || subtype !== "init") continue;
         if (apiKeySource !== SUBSCRIPTION_KEY_SOURCE) {
@@ -101,6 +110,7 @@ export class MainSession {
     } catch (error) {
       return { kind: "failed", error: error instanceof Error ? error.message : String(error) };
     } finally {
+      this.deps.status?.ended();
       this.running = false;
       run.closed = true;
       this.wake?.();
@@ -140,6 +150,7 @@ export class MainSession {
         continue;
       }
       this.currentThreadId = next.threadId;
+      this.deps.status?.inputSent();
       yield { type: "user", message: { role: "user", content: next.text }, parent_tool_use_id: null };
     }
   }

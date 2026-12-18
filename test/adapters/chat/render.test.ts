@@ -1,31 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { approvalCard, describeOutcome, toStreamChunk } from "../../../src/adapters/chat/render";
-
-describe("toStreamChunk", () => {
-  it("文章は段落として流す", () => {
-    expect(toStreamChunk({ kind: "text", text: "読みます" })).toEqual({ type: "markdown_text", text: "読みます\n\n" });
-  });
-
-  it("ツールの開始は、ツール名と入力の要約つきの実行中のタスクにする", () => {
-    expect(toStreamChunk({ kind: "tool-started", id: "t-1", name: "Read", summary: '{"file_path":"a"}' })).toEqual({
-      type: "task_update",
-      id: "t-1",
-      title: "Read",
-      details: '{"file_path":"a"}',
-      status: "in_progress",
-    });
-  });
-
-  it("ツールの終了は、同じタスクを完了かエラーにする", () => {
-    expect(toStreamChunk({ kind: "tool-finished", id: "t-1", name: "Read", ok: true })).toEqual({
-      type: "task_update",
-      id: "t-1",
-      title: "Read",
-      status: "complete",
-    });
-    expect(toStreamChunk({ kind: "tool-finished", id: "t-1", name: "Read", ok: false })).toMatchObject({ status: "error" });
-  });
-});
+import { approvalCard, describeOutcome } from "../../../src/adapters/chat/render";
 
 describe("approvalCard", () => {
   it("入力が長くて全部を出せないときは、省いた文字数をカードに明記する", () => {

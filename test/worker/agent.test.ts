@@ -234,7 +234,7 @@ describe("createAgentRunner", () => {
 
     await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "読んで", hooks);
 
-    expect(events.map((event) => event.kind)).toEqual(["text", "tool-started", "tool-finished"]);
+    expect(events.map((event) => event.kind)).toEqual(["thinking", "text", "tool-started", "tool-finished", "thinking"]);
   });
 
   it("最後まで動いたら、手代の最後の報告の文を添えて成功を返す", async () => {
