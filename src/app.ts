@@ -44,8 +44,8 @@ const bot = new Chat({
 });
 const conversation = new ChatConversation((threadId) => bot.thread(threadId), config.ownerId);
 
-async function askOwner(threadId: string, request: ApprovalRequest, signal: AbortSignal): Promise<ApprovalOutcome> {
-  const card = await conversation.postApprovalRequest(threadId, request);
+async function askOwner(where: ChatConversation, threadId: string, request: ApprovalRequest, signal: AbortSignal): Promise<ApprovalOutcome> {
+  const card = await where.postApprovalRequest(threadId, request);
   const outcome = await approvals.wait(request.id, { timeoutMs: APPROVAL_TIMEOUT_MS, signal });
   await card.settle(outcome);
   return outcome;
@@ -65,6 +65,8 @@ const router = new WorkerRouter({
 });
 
 const mainChannelId = `slack:${config.slack.mainChannelId}`;
+// 番頭の承認カードをチャンネルに出す理由: 主人は #main をチャンネルのまま読むので、スレッドの中のカードは見落とされるため
+const mainChannelConversation = new ChatConversation(() => bot.channel(mainChannelId), config.ownerId);
 const mainTools = createMainToolHandlers({
   conversation: {
     post: async (text) => void (await bot.channel(mainChannelId).post({ markdown: text })),
@@ -89,8 +91,7 @@ const mainSession = new MainSession({
   mcpServers: { banto: bantoTools },
   allowedTools: ["mcp__banto__reply", "mcp__banto__post"],
   appendSystemPrompt: MAIN_INSTRUCTIONS,
-  askApproval: (request, signal, threadId) =>
-    threadId === undefined ? Promise.resolve({ kind: "expired" }) : askOwner(threadId, request, signal),
+  askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),
   claudeExecutable: config.claudeExecutable,
 });
 const inbox = new MainInbox({ trustedAuthorIds, session: mainSession, state: mainState });
