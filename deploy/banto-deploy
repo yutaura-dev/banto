@@ -45,13 +45,74 @@ slack() {
     -H @- "${args[@]}" 2>/dev/null <<<"Authorization: Bearer ${BANTO_SLACK_BOT_TOKEN:-}" || true
 }
 
+# 進み具合の投稿は Block Kit の plan ブロックにし、段階ごとのタスクの状態を書き換える（番頭の様子と同じ見せ方。ADR-0013）。
+# タスクは始めた段階だけを並べる。まだの段階を出さない理由: task card の status に「まだ」（pending）が決まっておらず、
+# 受け付けられないと投稿ごと落ちるため
+task_ids=()
+declare -A task_titles=() task_statuses=()
+
+# $1 id、$2 状態（in_progress / complete / error）、$3 見出し（省くと前のまま）
+set_task() {
+  [[ -v "task_statuses[$1]" ]] || task_ids+=("$1")
+  task_statuses[$1]="$2"
+  [[ -z "${3:-}" ]] || task_titles[$1]="$3"
+}
+
+fail_running_tasks() {
+  local id
+  for id in "${task_ids[@]}"; do
+    [[ "${task_statuses[$id]}" != "in_progress" ]] || task_statuses[$id]="error"
+  done
+}
+
+# jq / jaq を使わない理由: 監督役は本体と別に動くので、PATH にあるか分からないコマンドに頼らない。
+# 制御文字は JSON に書けないので、改行・タブ・CR だけ逃がし、ほかは落とす
+json_string() {
+  local s
+  s="$(printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037')"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '"%s"' "$s"
+}
+
+# $1 plan の見出し
+plan_blocks() {
+  local id tasks="" separator=""
+  for id in "${task_ids[@]}"; do
+    tasks+="$separator{\"task_id\":$(json_string "$id"),\"title\":$(json_string "${task_titles[$id]}"),\"status\":$(json_string "${task_statuses[$id]}")}"
+    separator=","
+  done
+  printf '[{"type":"plan","title":%s,"tasks":[%s]}]' "$(json_string "$1")" "$tasks"
+}
+
+# Slack が plan ブロックを受け付けなかったら 0 にし、以後は text だけで伝える。
+# ブロックの形が変わって弾かれても、進み具合が届かなくなるのを避けるため
+plan_enabled=1
+
+# $1 plan の見出し、$2 text（通知や、ブロックを出せない画面のためのもの）
 progress() {
-  echo "$1"
+  local title="$1" text="$2" response=""
+  echo "$text"
   if [[ -z "$progress_ts" ]]; then
-    # jq を使わない理由: 監督役は本体と別に動くので、PATH にあるか分からないコマンドに頼らない
-    progress_ts="$(slack chat.postMessage "text=$1" | sed -n 's/.*"ts":"\([0-9.]*\)".*/\1/p')"
+    response="$(slack chat.postMessage "text=$text" "blocks=$(plan_blocks "$title")")"
+    # 応答が無いときに送り直さない理由: Slack に届かないときは、待ちが倍になるだけなため
+    if [[ "$response" == *invalid_blocks* ]]; then
+      plan_enabled=0
+      response="$(slack chat.postMessage "text=$text")"
+    fi
+    progress_ts="$(sed -n 's/.*"ts":"\([0-9.]*\)".*/\1/p' <<<"$response")"
+  elif ((plan_enabled == 1)); then
+    response="$(slack chat.update "ts=$progress_ts" "text=$text" "blocks=$(plan_blocks "$title")")"
+    if [[ "$response" == *invalid_blocks* ]]; then
+      plan_enabled=0
+      # 空のブロックを送る理由: blocks を省くと前の plan が残り、古い段階のまま見えるため
+      slack chat.update "ts=$progress_ts" "text=$text" "blocks=[]" >/dev/null
+    fi
   else
-    slack chat.update "ts=$progress_ts" "text=$1" >/dev/null
+    slack chat.update "ts=$progress_ts" "text=$text" >/dev/null
   fi
 }
 
@@ -209,9 +270,8 @@ on_exit() {
   ((result_reported == 0)) && [[ -n "$progress_ts" ]] || return 0
   # 待つのを短くする理由: systemd に止められたときは、残りの時間で抜けなければならないため
   local slack_max_seconds=5
-  local text="⏹ \`$short\` のデプロイは中断されました。いま動いているリリースは確かめていません"
-  echo "$text"
-  slack chat.update "ts=$progress_ts" "text=$text" >/dev/null
+  fail_running_tasks
+  progress "⏹ $short のデプロイは中断されました" "⏹ \`$short\` のデプロイは中断されました。いま動いているリリースは確かめていません"
 }
 trap on_exit EXIT
 # TERM などを exit に変える理由: bash は捕まえていないシグナルで死ぬとき EXIT の trap を走らせず、投稿が「途中」のまま残るため
@@ -298,7 +358,8 @@ watch_boot() {
   return "$status"
 }
 
-progress "🚀 \`$short\` のデプロイを始めました。検査中です（install / 型検査 / テスト）。ログはスレッドに出します"
+set_task check in_progress "検査（install / 型検査 / テスト）"
+progress "🚀 $short をデプロイしています: 検査中" "🚀 \`$short\` のデプロイを始めました。検査中です（install / 型検査 / テスト）。ログはスレッドに出します"
 mkdir -p "$releases"
 # 前の結果を消す理由: このデプロイの途中で本体が古い結果を読み、いま終わったものと取り違えないようにするため
 rm -f "$result_file"
@@ -307,7 +368,8 @@ build_status=0
 build || build_status=$?
 live_finish "$(log_message "検査ログの末尾（全体は $release.build.log）" "$(check_log)")"
 if ((build_status != 0)); then
-  progress "❌ \`$short\` の検査に失敗したので、入れ替えませんでした。ログはスレッドに書きました"
+  set_task check error
+  progress "❌ $short は検査に失敗したので、入れ替えませんでした" "❌ \`$short\` の検査に失敗したので、入れ替えませんでした。ログはスレッドに書きました"
   write_result check-failed "$(release_sha "$(readlink -e "$current" 2>/dev/null || true)")"
   finish 1
 fi
@@ -315,14 +377,20 @@ fi
 # -f でなく -e を使う理由: -f は current がまだ無くてもそのパスを返し、初めてのデプロイで起動しないとき、
 # 入れ替えた新しいリリースを「前のリリース」として戻し先にしてしまうため
 previous="$(readlink -e "$current" 2>/dev/null || true)"
-progress "🔄 \`$short\` の検査が通りました。入れ替えて、起動を確かめています。ログはスレッドに出します"
+set_task check complete
+# 入れ替えは symlink の付け替えと再起動の指示だけで一瞬なので、進行中の形は見せずに起動確認と同時に出す
+set_task switch complete "入れ替え"
+set_task boot in_progress "起動確認"
+progress "🔄 $short をデプロイしています: 起動を確かめています" "🔄 \`$short\` の検査が通りました。入れ替えて、起動を確かめています。ログはスレッドに出します"
 switched_at="$(date +%s)"
 switch_to "$release"
 if watch_boot "$switched_at" "$short"; then
   if ((boot_errors > 0)); then
-    progress "✅ \`$short\` をデプロイしました。起動後のログにエラーらしい行が $boot_errors 行あります（スレッドを見てください）"
+    set_task boot complete "起動確認（起動後のログにエラーらしい行が $boot_errors 行。スレッドを見てください）"
+    progress "✅ $short をデプロイしました" "✅ \`$short\` をデプロイしました。起動後のログにエラーらしい行が $boot_errors 行あります（スレッドを見てください）"
   else
-    progress "✅ \`$short\` をデプロイしました"
+    set_task boot complete
+    progress "✅ $short をデプロイしました" "✅ \`$short\` をデプロイしました"
   fi
   write_result deployed "$sha"
   # 片付けより先に印を付ける理由: 片付けで落ちても、伝え終えた ✅ を ⏹ で上書きしないため
@@ -333,17 +401,23 @@ fi
 
 if [[ -n "$previous" && -d "$previous" ]]; then
   previous_short="$(basename "$previous" | cut -c1-8)"
+  set_task boot error
+  set_task rollback in_progress "前のリリース $previous_short に戻す"
+  progress "↩️ $short が起動しないので、前のリリース $previous_short に戻しています" "↩️ \`$short\` の起動を確かめられなかったので、前のリリース \`$previous_short\` に戻して、起動を確かめています"
   restored_at="$(date +%s)"
   switch_to "$previous"
   if watch_boot "$restored_at" "$previous_short"; then
-    progress "⚠️ \`$short\` は起動を確かめられなかったので、前のリリース \`$previous_short\` に戻しました。起動しなかったときのログはスレッドに書きました"
+    set_task rollback complete
+    progress "⚠️ $short は起動しなかったので、前のリリース $previous_short に戻しました" "⚠️ \`$short\` は起動を確かめられなかったので、前のリリース \`$previous_short\` に戻しました。起動しなかったときのログはスレッドに書きました"
     write_result rolled-back "$(release_sha "$previous")"
   else
-    progress "🚨 \`$short\` も前のリリースも起動を確かめられませんでした。SSH か Remote Control で直してください"
+    set_task rollback error
+    progress "🚨 $short も前のリリースも起動しません。直してください" "🚨 \`$short\` も前のリリースも起動を確かめられませんでした。SSH か Remote Control で直してください"
     write_result broken ""
   fi
 else
-  progress "🚨 \`$short\` の起動を確かめられず、戻せる前のリリースもありません。SSH か Remote Control で直してください"
+  set_task boot error
+  progress "🚨 $short が起動せず、戻せる前のリリースもありません。直してください" "🚨 \`$short\` の起動を確かめられず、戻せる前のリリースもありません。SSH か Remote Control で直してください"
   write_result broken ""
 fi
 finish 1

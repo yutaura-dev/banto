@@ -35,6 +35,12 @@ if [[ -n "\${FAKE_FINAL_UPDATE_FAILS:-}" && "$args" == *chat.update* && "$args" 
   printf '{"ok":false,"error":"ratelimited"}'
   exit 0
 fi
+# FAKE_BLOCKS_REJECTED=update なら、書き換えのときだけブロックを受け付けない
+if [[ -n "\${FAKE_BLOCKS_REJECTED:-}" && ( "$FAKE_BLOCKS_REJECTED" != update || "$args" == *chat.update* ) ]]; then
+  for arg in "$@"; do
+    if [[ "$arg" == blocks=* ]]; then printf '{"ok":false,"error":"invalid_blocks"}'; exit 0; fi
+  done
+fi
 printf '{"ok":true,"channel":"C-main","ts":"%s"}' "$ts"
 `,
   git: `#!/usr/bin/env bash
@@ -66,7 +72,8 @@ case "$*" in
     echo active ;;
   *restart*)
     if [[ -n "\${FAKE_RESTART_FAILS:-}" ]]; then exit 1; fi
-    if [[ "$(basename "$(readlink -f "$BANTO_STATE_DIR/current")")" != "\${FAKE_BROKEN_SHA:-}" ]]; then
+    # FAKE_BROKEN_SHA: 起動しないリリースの sha。空白区切りで複数書ける
+    if [[ " \${FAKE_BROKEN_SHA:-} " != *" $(basename "$(readlink -f "$BANTO_STATE_DIR/current")") "* ]]; then
       echo '{"pid":4242}' > "$BANTO_STATE_DIR/ready.json"
     fi ;;
 esac
@@ -287,7 +294,130 @@ describe("banto-deploy の進み具合の知らせ", () => {
   }, 45_000);
 });
 
+type PlanTask = { task_id: string; title: string; status: string };
+type PlanBlock = { type: string; title: string; tasks: PlanTask[] };
+
+/** 進み具合の投稿（#main の 1 通）に送った plan ブロックを、送った順に並べる */
+function progressPlans(): PlanBlock[] {
+  return slackCalls()
+    .filter((call) => call.fields.blocks !== undefined && call.fields.thread_ts === undefined)
+    .filter((call) => call.method === "chat.postMessage" || call.fields.ts === PROGRESS_TS)
+    .map((call) => {
+      const blocks = JSON.parse(call.fields.blocks ?? "[]") as PlanBlock[];
+      expect(blocks).toHaveLength(1);
+      return blocks[0] as PlanBlock;
+    });
+}
+
+function statuses(plan: PlanBlock | undefined): Record<string, string> {
+  return Object.fromEntries((plan?.tasks ?? []).map((task) => [task.task_id, task.status]));
+}
+
+describe("banto-deploy の #main の plan ブロック", () => {
+  it("始めの投稿は、検査を進行中のタスクにした plan ブロックで出し、text も残す", () => {
+    deploy();
+
+    const [first] = slackCalls();
+    const [plan] = progressPlans();
+    expect(plan?.type).toBe("plan");
+    expect(plan?.title).toContain("aaaaaaaa");
+    expect(plan?.tasks).toEqual([{ task_id: "check", title: "検査（install / 型検査 / テスト）", status: "in_progress" }]);
+    expect(first?.fields.text).toContain("検査中");
+  });
+
+  it("検査が通ると、検査と入れ替えを完了にし、起動確認を進行中にする", () => {
+    deploy();
+
+    expect(statuses(progressPlans()[1])).toEqual({ check: "complete", switch: "complete", boot: "in_progress" });
+  });
+
+  it("デプロイできたら、すべてのタスクを完了にし、見出しで成功を伝える", () => {
+    deploy();
+
+    const final = progressPlans().at(-1);
+    expect(statuses(final)).toEqual({ check: "complete", switch: "complete", boot: "complete" });
+    expect(final?.title).toContain("デプロイしました");
+  });
+
+  it("起動後のログにエラーらしい行があれば、起動確認のタスクに行数を出す", () => {
+    deploy({ FAKE_JOURNAL: "booted\nError: 接続に失敗しました\n" });
+
+    const boot = progressPlans()
+      .at(-1)
+      ?.tasks.find((task) => task.task_id === "boot");
+    expect(boot?.title).toContain("エラーらしい行が 1 行");
+  });
+
+  it("検査に失敗したら、検査を error にし、入れ替えのタスクは出さない", () => {
+    deploy({ FAKE_TEST_FAIL: "1" });
+
+    const final = progressPlans().at(-1);
+    expect(statuses(final)).toEqual({ check: "error" });
+    expect(final?.title).toContain("検査に失敗");
+  });
+
+  it("新しいリリースが起動しなければ、戻している途中を見せてから、戻したことを見出しで伝える", () => {
+    givenPreviousRelease();
+
+    deploy({ FAKE_BROKEN_SHA: NEW_SHA });
+
+    const plans = progressPlans();
+    expect(plans.map(statuses)).toContainEqual({ check: "complete", switch: "complete", boot: "error", rollback: "in_progress" });
+    const final = plans.at(-1);
+    expect(statuses(final)).toEqual({ check: "complete", switch: "complete", boot: "error", rollback: "complete" });
+    expect(final?.tasks.find((task) => task.task_id === "rollback")?.title).toContain("bbbbbbbb");
+    expect(final?.title).toContain("前のリリース");
+  });
+
+  it("前のリリースも起動しなければ、戻すタスクを error にし、見出しで壊れたことを伝える", () => {
+    givenPreviousRelease();
+
+    deploy({ FAKE_BROKEN_SHA: `${NEW_SHA} ${OLD_SHA}` });
+
+    const final = progressPlans().at(-1);
+    expect(statuses(final)).toEqual({ check: "complete", switch: "complete", boot: "error", rollback: "error" });
+    expect(final?.title).toContain("🚨");
+  });
+
+  it("戻せる前のリリースがなく起動しなければ、起動確認を error にし、見出しで壊れたことを伝える", () => {
+    deploy({ FAKE_BROKEN_SHA: NEW_SHA });
+
+    const final = progressPlans().at(-1);
+    expect(statuses(final)).toEqual({ check: "complete", switch: "complete", boot: "error" });
+    expect(final?.title).toContain("🚨");
+  });
+
+  it("中断されたら、進行中だったタスクを error にし、見出しで中断を伝える", () => {
+    deploy({ FAKE_TERM_DEPLOY: "1" });
+
+    const final = progressPlans().at(-1);
+    expect(statuses(final)).toEqual({ check: "error" });
+    expect(final?.title).toContain("中断");
+  });
+
+  it("Slack がブロックを受け付けなければ、text だけで送り直して進み具合を伝え続ける", () => {
+    const result = deploy({ FAKE_BLOCKS_REJECTED: "1" });
+
+    expect(result.exitCode).toBe(0);
+    const textOnly = slackCalls().filter((call) => call.fields.blocks === undefined && call.fields.thread_ts === undefined);
+    expect(textOnly[0]?.method).toBe("chat.postMessage");
+    expect(textOnly.at(-1)?.fields.ts).toBe(PROGRESS_TS);
+    expect(textOnly.at(-1)?.fields.text).toContain("✅");
+  });
+
+  it("書き換えでブロックを受け付けなければ、空のブロックと text で書き換え、古い plan を残さない", () => {
+    const result = deploy({ FAKE_BLOCKS_REJECTED: "update" });
+
+    expect(result.exitCode).toBe(0);
+    const updates = slackCalls().filter((call) => call.method === "chat.update" && call.fields.ts === PROGRESS_TS);
+    expect(updates.some((call) => call.fields.blocks === "[]")).toBe(true);
+    expect(updates.at(-1)?.fields.blocks).toBeUndefined();
+    expect(updates.at(-1)?.fields.text).toContain("✅");
+  });
+});
+
 describe("banto-deploy のログの途中経過", () => {
+
   it("検査のあいだ、スレッドの 1 通を書き換えて検査ログの末尾を出し、終わったら最終の末尾にする", () => {
     const result = deploy({ FAKE_TEST_OUTPUT: "(pass) 12 件目を実行中", FAKE_WAIT_FOR_CHECK_LOG: "12 件目を実行中" });
 
