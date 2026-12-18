@@ -14,7 +14,7 @@
 #main（主人と番頭の会話）
   主人 ⇄ 番頭: Agent SDK の長いセッション（streaming input。再起動したら resume）（ADR-0006）
      │  会話の場の出来事を、送り手を確かめて user メッセージとして押し込む
-     │  仕事を投げる = #worker に投稿する
+     │  仕事を投げる = delegate の道具。#worker に記録を投稿し、プロセスの中で手代を始める（ADR-0007）
      ▼
 #worker（1 スレッド = 1 セッション）
   router（systemd で常駐）
@@ -23,7 +23,7 @@
      スレッドへの返信    → 同じ worktree で Agent SDK を再開（resume）
      途中経過            → ツールの進み具合をスレッドにタスクとして流す
      承認                → スレッドにボタンを出し、主人が押したときだけ許可（canUseTool）
-     │  手代の「完了」「相談」だけを番頭に届ける
+     │  手代の「完了」「相談」だけを、プロセスの中で番頭に届ける（承認は主人のボタンだけ）
      ▼
   番頭が自分で返すか、#main で主人に相談する
 ```
@@ -60,6 +60,7 @@
 - [ADR-0004: 手代の実行を Agent SDK、会話の場を Chat SDK にする](decisions/0004-agent-sdk-and-chat-sdk-for-worker.md)
 - [ADR-0005: 手代はスレッドごとに、指定したリポジトリの worktree で動く](decisions/0005-worker-runs-in-per-thread-worktree.md)
 - [ADR-0006: 番頭も Agent SDK で、1 つの長いセッションとして動かす](decisions/0006-main-runs-as-long-lived-agent-sdk-session.md)
+- [ADR-0007: 番頭と手代の受け渡しはプロセスの中で行い、会話の場には記録として残す](decisions/0007-in-process-handoff-between-main-and-worker.md)
 
 ## 外部依存
 
@@ -72,7 +73,7 @@
 ## 非機能要件
 
 - **セキュリティ**（最優先）:
-  - 会話の場から受け付けるのは、主人と番頭の bot だけ（ユーザー ID で判定）。それ以外の投稿はセッションに渡さない
+  - 会話の場から受け付けるのは主人の投稿だけ（ユーザー ID で判定）。番頭からの依頼は会話の場を経由せず、プロセスの中で受け渡す
   - 承認は主人だけが出せる。番頭が手代の承認を代行する経路を作らない
   - 承認の要求と、そこに含まれるツールの入力は、決められた場所（そのスレッド）以外に投稿しない
   - 常駐プロセスは systemd の sandbox（`ProtectSystem`、`InaccessiblePaths` など）で動かし、その定義は banto の NixOS module が持つ

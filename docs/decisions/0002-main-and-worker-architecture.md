@@ -1,6 +1,6 @@
 # ADR-0002: 番頭は Channels、手代はスレッドごとのセッションにする
 
-- **Status**: Accepted（番頭を Channels で動かす部分は [ADR-0006](0006-main-runs-as-long-lived-agent-sdk-session.md) で置き換え。手代の起動手段は [ADR-0004](0004-agent-sdk-and-chat-sdk-for-worker.md) で変更）
+- **Status**: Accepted（番頭を Channels で動かす部分は [ADR-0006](0006-main-runs-as-long-lived-agent-sdk-session.md) で置き換え。手代の起動手段は [ADR-0004](0004-agent-sdk-and-chat-sdk-for-worker.md) で変更。番頭と手代の受け渡しは [ADR-0007](0007-in-process-handoff-between-main-and-worker.md) で置き換え）
 - **Date**: 2026-12-19
 - **Deciders**: 作者
 
