@@ -1,0 +1,135 @@
+import type { ApprovalRequest } from "../worker/agent";
+import type { ApprovalOutcome } from "../worker/approval";
+import { workerEnv } from "../worker/env";
+
+type PermissionDecision = { behavior: "allow" } | { behavior: "deny"; message: string };
+
+export type MainUserMessage = {
+  type: "user";
+  message: { role: "user"; content: string };
+  parent_tool_use_id: null;
+};
+
+/** Agent SDK の query に渡す設定のうち、番頭が使うもの。 */
+export type MainQueryOptions = {
+  cwd: string;
+  env: Record<string, string>;
+  permissionMode: "default";
+  settingSources: ("user" | "project")[];
+  sessionId?: string;
+  resume?: string;
+  pathToClaudeCodeExecutable?: string;
+  mcpServers: Record<string, unknown>;
+  allowedTools: string[];
+  systemPrompt: { type: "preset"; preset: "claude_code"; append: string };
+  abortController: AbortController;
+  canUseTool: (toolName: string, input: Record<string, unknown>, options: { signal: AbortSignal }) => Promise<PermissionDecision>;
+};
+
+export type MainQuery = (params: { prompt: AsyncIterable<MainUserMessage>; options: MainQueryOptions }) => AsyncIterable<unknown>;
+
+export type MainSessionDeps = {
+  query: MainQuery;
+  env: Record<string, string | undefined>;
+  cwd: string;
+  state: { sessionId: string | undefined; saveSessionId(sessionId: string): Promise<void> };
+  newSessionId: () => string;
+  mcpServers: Record<string, unknown>;
+  /** 主人に尋ねずに使わせる道具。会話の場への返事など、banto が渡す道具に限る。 */
+  allowedTools: string[];
+  appendSystemPrompt: string;
+  askApproval: (request: ApprovalRequest, signal: AbortSignal, threadId: string | undefined) => Promise<ApprovalOutcome>;
+  claudeExecutable?: string;
+};
+
+export type MainRunOutcome = { kind: "stopped" } | { kind: "failed"; error: string } | { kind: "refused"; error: string };
+
+const SUBSCRIPTION_KEY_SOURCE = "none";
+
+type QueuedInput = { text: string; threadId: string };
+
+/** 番頭の 1 つの長いセッション。開いたまま、届いた投稿を user メッセージとして押し込み続ける。 */
+export class MainSession {
+  private readonly queue: QueuedInput[] = [];
+  private wake: (() => void) | undefined;
+  private sessionId: string | undefined;
+  private currentThreadId: string | undefined;
+  private current: { closed: boolean; abortController: AbortController } | undefined;
+
+  constructor(private readonly deps: MainSessionDeps) {
+    this.sessionId = deps.state.sessionId;
+  }
+
+  push(text: string, threadId: string): void {
+    this.queue.push({ text, threadId });
+    this.wake?.();
+  }
+
+  stop(): void {
+    if (this.current === undefined) return;
+    this.current.closed = true;
+    this.wake?.();
+  }
+
+  /** セッションが終わるまで動かす。終わったら、呼び手が続けて動かせば同じセッションを再開する。 */
+  async run(): Promise<MainRunOutcome> {
+    const run = { closed: false, abortController: new AbortController() };
+    this.current = run;
+    const resuming = this.sessionId;
+    const messages = this.deps.query({ prompt: this.inputs(run), options: this.options(run.abortController, resuming) });
+    try {
+      for await (const message of messages) {
+        const { type, subtype, apiKeySource, session_id } = message as Record<string, unknown>;
+        if (type !== "system" || subtype !== "init") continue;
+        if (apiKeySource !== SUBSCRIPTION_KEY_SOURCE) {
+          run.abortController.abort();
+          return { kind: "refused", error: `サブスクリプションのログイン以外で動き始めたため止めました（apiKeySource: ${String(apiKeySource)}）` };
+        }
+        if (typeof session_id === "string" && session_id !== this.sessionId) {
+          this.sessionId = session_id;
+          await this.deps.state.saveSessionId(session_id);
+        }
+      }
+      return run.closed ? { kind: "stopped" } : { kind: "failed", error: "番頭のセッションが終わりました" };
+    } catch (error) {
+      return { kind: "failed", error: error instanceof Error ? error.message : String(error) };
+    } finally {
+      run.closed = true;
+      this.wake?.();
+      if (this.current === run) this.current = undefined;
+    }
+  }
+
+  private options(abortController: AbortController, resuming: string | undefined): MainQueryOptions {
+    return {
+      cwd: this.deps.cwd,
+      env: workerEnv(this.deps.env),
+      // default を明示する理由: 主人の user の設定に defaultMode: auto があっても、番頭の操作を主人に尋ねずに通さないため
+      permissionMode: "default",
+      settingSources: ["user", "project"],
+      ...(resuming === undefined ? { sessionId: this.deps.newSessionId() } : { resume: resuming }),
+      ...(this.deps.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: this.deps.claudeExecutable }),
+      mcpServers: this.deps.mcpServers,
+      allowedTools: this.deps.allowedTools,
+      systemPrompt: { type: "preset", preset: "claude_code", append: this.deps.appendSystemPrompt },
+      abortController,
+      canUseTool: async (toolName, input, { signal }) => {
+        const outcome = await this.deps.askApproval({ id: crypto.randomUUID(), toolName, input }, signal, this.currentThreadId);
+        if (outcome.kind === "allow") return { behavior: "allow" };
+        return { behavior: "deny", message: outcome.kind === "deny" ? "主人が拒否しました" : "主人の承認が得られないまま期限が切れました" };
+      },
+    };
+  }
+
+  private async *inputs(run: { closed: boolean }): AsyncGenerator<MainUserMessage> {
+    while (!run.closed) {
+      const next = this.queue.shift();
+      if (next === undefined) {
+        await new Promise<void>((resolve) => (this.wake = resolve));
+        continue;
+      }
+      this.currentThreadId = next.threadId;
+      yield { type: "user", message: { role: "user", content: next.text }, parent_tool_use_id: null };
+    }
+  }
+}

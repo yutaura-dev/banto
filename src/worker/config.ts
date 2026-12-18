@@ -2,12 +2,13 @@ import { join } from "node:path";
 
 export type WorkerConfig = {
   ownerId: string;
-  slack: { botToken: string; appToken: string; channelId: string };
+  slack: { botToken: string; appToken: string; channelId: string; mainChannelId: string };
   reposRoot: string;
   allowedOrgs: ReadonlySet<string>;
   maxConcurrency: number;
   sessionStorePath: string;
   worktreesRoot: string;
+  main: { cwd: string; statePath: string };
   claudeExecutable?: string;
 };
 
@@ -18,6 +19,7 @@ const REQUIRED_KEYS = [
   "BANTO_SLACK_BOT_TOKEN",
   "BANTO_SLACK_APP_TOKEN",
   "BANTO_WORKER_SLACK_CHANNEL_ID",
+  "BANTO_MAIN_SLACK_CHANNEL_ID",
   "BANTO_WORKER_REPOS_ROOT",
   "BANTO_WORKER_ALLOWED_ORGS",
 ] as const;
@@ -35,12 +37,15 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
       botToken: required("BANTO_SLACK_BOT_TOKEN"),
       appToken: required("BANTO_SLACK_APP_TOKEN"),
       channelId: required("BANTO_WORKER_SLACK_CHANNEL_ID"),
+      mainChannelId: required("BANTO_MAIN_SLACK_CHANNEL_ID"),
     },
     reposRoot: required("BANTO_WORKER_REPOS_ROOT"),
     allowedOrgs: parseAllowedOrgs(required("BANTO_WORKER_ALLOWED_ORGS")),
     maxConcurrency: parseMaxConcurrency(env.BANTO_WORKER_MAX_CONCURRENCY),
     sessionStorePath: join(stateDir(env), "worker-sessions.json"),
     worktreesRoot: join(stateDir(env), "worktrees"),
+    // 番頭の作業ディレクトリをリポジトリの外の動かない場所に置く理由: セッションの記録は作業ディレクトリごとに保存され、同じ場所でないと再開できないため
+    main: { cwd: join(stateDir(env), "main"), statePath: join(stateDir(env), "main-state.json") },
     ...(env.BANTO_CLAUDE_EXECUTABLE ? { claudeExecutable: env.BANTO_CLAUDE_EXECUTABLE } : {}),
   };
 }

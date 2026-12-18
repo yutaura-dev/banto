@@ -1,0 +1,14 @@
+import type { MainMessage } from "./message";
+
+export function formatForMain(messages: readonly MainMessage[]): string {
+  return messages.map(formatOne).join("\n\n");
+}
+
+function formatOne(message: MainMessage): string {
+  const kind = message.startsThread ? "new-thread" : "reply";
+  return `<message thread_id="${escape(message.threadId)}" message_id="${escape(message.messageId)}" kind="${kind}">\n${escape(message.text)}\n</message>`;
+}
+
+function escape(text: string): string {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+}

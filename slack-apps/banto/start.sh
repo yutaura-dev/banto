@@ -6,4 +6,4 @@ export BANTO_SLACK_BOT_TOKEN="$SLACK_BOT_TOKEN"
 export BANTO_SLACK_APP_TOKEN="$SLACK_APP_TOKEN"
 # リポジトリのルートで動かす理由: bun がルートの .env / .env.local を自動で読むため。
 cd "$(dirname "$0")/../.."
-exec bun run src/worker/main.ts
+exec bun run src/app.ts

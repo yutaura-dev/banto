@@ -6,6 +6,7 @@ const REQUIRED = {
   BANTO_SLACK_BOT_TOKEN: "bot-token",
   BANTO_SLACK_APP_TOKEN: "app-token",
   BANTO_WORKER_SLACK_CHANNEL_ID: "C-worker",
+  BANTO_MAIN_SLACK_CHANNEL_ID: "C-main",
   BANTO_WORKER_REPOS_ROOT: "/home/someone/work/github.com",
   BANTO_WORKER_ALLOWED_ORGS: "some-org",
   HOME: "/home/someone",
@@ -15,12 +16,16 @@ describe("loadWorkerConfig", () => {
   it("必須の値がそろっていれば、既定値を補って設定を返す", () => {
     expect(loadWorkerConfig(REQUIRED)).toEqual({
       ownerId: "U-owner",
-      slack: { botToken: "bot-token", appToken: "app-token", channelId: "C-worker" },
+      slack: { botToken: "bot-token", appToken: "app-token", channelId: "C-worker", mainChannelId: "C-main" },
       reposRoot: "/home/someone/work/github.com",
       allowedOrgs: new Set(["some-org"]),
       maxConcurrency: 3,
       sessionStorePath: "/home/someone/.local/state/banto/worker-sessions.json",
       worktreesRoot: "/home/someone/.local/state/banto/worktrees",
+      main: {
+        cwd: "/home/someone/.local/state/banto/main",
+        statePath: "/home/someone/.local/state/banto/main-state.json",
+      },
     });
   });
 
