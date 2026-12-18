@@ -18,32 +18,65 @@ release="$releases/$sha"
 current="$state/current"
 ready="$state/ready.json"
 unit="banto.service"
-ready_timeout=120
+ready_timeout="${BANTO_DEPLOY_READY_TIMEOUT:-120}"
 stable_seconds=30
 keep_releases=3
+journal_lines=40
+error_pattern='error|exception|fatal|unhandled|panic'
 
-notify() {
-  # 通知に失敗してもデプロイの成否は変えない。結果はジャーナルにも残る
-  curl -sS -X POST https://slack.com/api/chat.postMessage \
+# 進み具合は 1 通の投稿を書き換えて伝え、詳細はその投稿のスレッドに書く。
+# 段階ごとに新しく投稿しないのは、#main が監督役の投稿で埋まるのを避けるため
+progress_ts=""
+
+slack() {
+  # Slack に届かなくてもデプロイの成否は変えない。内容はジャーナルにも残る
+  local method="$1"
+  shift
+  local args=(--data-urlencode "channel=${BANTO_MAIN_SLACK_CHANNEL_ID:-}")
+  for field in "$@"; do args+=(--data-urlencode "$field"); done
+  curl -sS -X POST "https://slack.com/api/$method" \
     -H "Authorization: Bearer ${BANTO_SLACK_BOT_TOKEN:-}" \
-    --data-urlencode "channel=${BANTO_MAIN_SLACK_CHANNEL_ID:-}" \
-    --data-urlencode "text=$1" >/dev/null || true
+    "${args[@]}" 2>/dev/null || true
+}
+
+progress() {
   echo "$1"
+  if [[ -z "$progress_ts" ]]; then
+    # jq を使わない理由: 監督役は本体と別に動くので、PATH にあるか分からないコマンドに頼らない
+    progress_ts="$(slack chat.postMessage "text=$1" | sed -n 's/.*"ts":"\([0-9.]*\)".*/\1/p')"
+  else
+    slack chat.update "ts=$progress_ts" "text=$1" >/dev/null
+  fi
+}
+
+detail() {
+  echo "$1"
+  if [[ -n "$progress_ts" ]]; then
+    slack chat.postMessage "thread_ts=$progress_ts" "text=$1" >/dev/null
+  else
+    slack chat.postMessage "text=$1" >/dev/null
+  fi
+}
+
+code_block() {
+  printf '```\n%s\n```' "$1"
 }
 
 build() {
   if [[ -f "$release/.banto-built" ]]; then return 0; fi
-  [[ -d "$source_dir" ]] || git clone --bare --quiet "$repo" "$source_dir"
-  git -C "$source_dir" fetch --quiet "$repo" "+refs/heads/main:refs/heads/main"
+  [[ -d "$source_dir" ]] || git clone --bare --quiet "$repo" "$source_dir" || return 1
+  git -C "$source_dir" fetch --quiet "$repo" "+refs/heads/main:refs/heads/main" || return 1
   rm -rf "$release"
   mkdir -p "$release"
-  git -C "$source_dir" archive "$sha" | tar -x -C "$release"
+  git -C "$source_dir" archive "$sha" | tar -x -C "$release" || return 1
+  # set -e に任せず && と || return でつなぐ理由: build は `if ! build` の中で呼ぶので set -e が効かず、
+  # 検査が落ちても先へ進んで .banto-built を書いてしまうため
   (
-    cd "$release"
-    bun install --frozen-lockfile
-    bun run typecheck
-    bun test
-  ) >"$release.build.log" 2>&1
+    cd "$release" &&
+      bun install --frozen-lockfile &&
+      bun run typecheck &&
+      bun test
+  ) >"$release.build.log" 2>&1 || return 1
   touch "$release/.banto-built"
 }
 
@@ -81,31 +114,53 @@ cleanup_old_releases() {
   done
 }
 
+boot_journal() {
+  journalctl --user -u "$unit" --since "@$1" --no-pager -o cat 2>/dev/null | tail -n "$journal_lines" || true
+}
+
+report_boot_journal() {
+  local log errors
+  log="$(boot_journal "$1")"
+  [[ -n "$log" ]] || { echo 0; return; }
+  errors="$(grep -ciE "$error_pattern" <<<"$log" || true)"
+  detail "起動後の \`$unit\` のログ（末尾 $journal_lines 行）
+$(code_block "$log")" >/dev/null
+  echo "$errors"
+}
+
+progress "🚀 \`$short\` のデプロイを始めました。検査中です（install / 型検査 / テスト）"
 mkdir -p "$releases"
 if ! build; then
-  notify "❌ \`$short\` の検査（install / 型検査 / テスト）に失敗したので、入れ替えませんでした。ログ: $release.build.log
-\`\`\`
-$(tail -n 20 "$release.build.log" 2>/dev/null)
-\`\`\`"
+  progress "❌ \`$short\` の検査に失敗したので、入れ替えませんでした。ログはスレッドに書きました"
+  detail "検査ログの末尾（全体は $release.build.log）
+$(code_block "$(tail -n 20 "$release.build.log" 2>/dev/null)")"
   exit 1
 fi
 
 previous="$(readlink -f "$current" 2>/dev/null || true)"
+progress "🔄 \`$short\` の検査が通りました。入れ替えて、起動を確かめています"
+switched_at="$(date +%s)"
 switch_to "$release"
 if healthy; then
-  notify "✅ \`$short\` をデプロイしました"
+  errors="$(report_boot_journal "$switched_at")"
+  if ((errors > 0)); then
+    progress "✅ \`$short\` をデプロイしました。起動後のログにエラーらしい行が $errors 行あります（スレッドを見てください）"
+  else
+    progress "✅ \`$short\` をデプロイしました"
+  fi
   cleanup_old_releases
   exit 0
 fi
 
+report_boot_journal "$switched_at" >/dev/null
 if [[ -n "$previous" && -d "$previous" ]]; then
   switch_to "$previous"
   if healthy; then
-    notify "⚠️ \`$short\` は起動を確かめられなかったので、前のリリース \`$(basename "$previous" | cut -c1-8)\` に戻しました。\`journalctl --user -u $unit\` を見てください"
+    progress "⚠️ \`$short\` は起動を確かめられなかったので、前のリリース \`$(basename "$previous" | cut -c1-8)\` に戻しました。起動しなかったときのログはスレッドに書きました"
   else
-    notify "🚨 \`$short\` も前のリリースも起動を確かめられませんでした。SSH か Remote Control で直してください"
+    progress "🚨 \`$short\` も前のリリースも起動を確かめられませんでした。SSH か Remote Control で直してください"
   fi
 else
-  notify "🚨 \`$short\` の起動を確かめられず、戻せる前のリリースもありません。SSH か Remote Control で直してください"
+  progress "🚨 \`$short\` の起動を確かめられず、戻せる前のリリースもありません。SSH か Remote Control で直してください"
 fi
 exit 1
