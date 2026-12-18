@@ -55,7 +55,7 @@
 - [ADR-0001: アーキテクチャ判断記録方式の採用](decisions/0001-record-architecture-decisions.md)
 - [ADR-0002: 番頭は Channels、手代はスレッドごとのセッションにする](decisions/0002-main-and-worker-architecture.md)
 - [ADR-0003: TypeScript on Bun で実装する](decisions/0003-typescript-on-bun.md)
-
+- [ADR-0004: 手代の実行を Agent SDK、会話の場を Chat SDK にする](decisions/0004-agent-sdk-and-chat-sdk-for-worker.md)
 ## 外部依存
 
 | 依存先 | 用途 | リスク |

@@ -14,7 +14,8 @@
       "bot": [
         "channels:history",
         "groups:history",
-        "chat:write"
+        "chat:write",
+        "users:read"
       ]
     }
   },
@@ -27,6 +28,9 @@
     },
     "socket_mode_enabled": true,
     "org_deploy_enabled": false,
-    "token_rotation_enabled": false
+    "token_rotation_enabled": false,
+    "interactivity": {
+      "is_enabled": true
+    }
   }
 }
