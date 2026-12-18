@@ -162,6 +162,27 @@ describe("banto-deploy の進み具合の知らせ", () => {
     expect(detail).toContain("[伏せました]");
   });
 
+  it("Slack の app トークンと、小文字の bearer の値も伏せる", () => {
+    deploy({ FAKE_JOURNAL: "app=xapp-1-A0123-4567-abcdef\nauthorization: bearer lowercase.secret\n" });
+
+    const detail = slackCalls().find((call) => call.fields.thread_ts === PROGRESS_TS)?.fields.text ?? "";
+    expect(detail).not.toContain("xapp-1-A0123");
+    expect(detail).not.toContain("lowercase.secret");
+  });
+
+  it("環境変数にあるトークンや鍵の値は、形によらずそのまま伏せる", () => {
+    deploy({
+      BANTO_SLACK_APP_TOKEN: "plain-looking-app-secret",
+      ANTHROPIC_AUTH_TOKEN: "another/odd+secret=",
+      FAKE_JOURNAL: "connecting with plain-looking-app-secret\nauth another/odd+secret= ok\n",
+    });
+
+    const detail = slackCalls().find((call) => call.fields.thread_ts === PROGRESS_TS)?.fields.text ?? "";
+    expect(detail).not.toContain("plain-looking-app-secret");
+    expect(detail).not.toContain("another/odd+secret=");
+    expect(detail).toContain("connecting with [伏せました]");
+  });
+
   it("起動後のログにエラーらしい行がなければ、本文に件数を出さない", () => {
     deploy({ FAKE_JOURNAL: "booted\nready\n" });
 
