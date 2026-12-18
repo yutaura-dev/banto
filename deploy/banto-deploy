@@ -17,6 +17,7 @@ releases="$state/releases"
 release="$releases/$sha"
 current="$state/current"
 ready="$state/ready.json"
+result_file="$state/deploy-result.json"
 unit="banto.service"
 ready_timeout="${BANTO_DEPLOY_READY_TIMEOUT:-120}"
 stable_seconds=30
@@ -184,6 +185,18 @@ live_finish() {
   fi
 }
 
+# 番頭が自分から続きを始められるよう、結果を本体に残す（ADR-0012）。
+# Slack の投稿を読ませない理由: 本体は #main の投稿を主人のものしか受け取らないため
+# $1 outcome（deployed / check-failed / rolled-back / broken）、$2 いま動いているリリースの sha（分からなければ空）
+write_result() {
+  printf '{"sha":"%s","outcome":"%s","running":"%s","finishedAt":"%s"}\n' "$sha" "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$result_file.tmp"
+  mv -f "$result_file.tmp" "$result_file"
+}
+
+release_sha() {
+  [[ -n "$1" ]] && basename "$1" || true
+}
+
 result_reported=0
 
 finish() {
@@ -287,16 +300,21 @@ watch_boot() {
 
 progress "🚀 \`$short\` のデプロイを始めました。検査中です（install / 型検査 / テスト）。ログはスレッドに出します"
 mkdir -p "$releases"
+# 前の結果を消す理由: このデプロイの途中で本体が古い結果を読み、いま終わったものと取り違えないようにするため
+rm -f "$result_file"
 live_start "検査ログ" check_log_so_far
 build_status=0
 build || build_status=$?
 live_finish "$(log_message "検査ログの末尾（全体は $release.build.log）" "$(check_log)")"
 if ((build_status != 0)); then
   progress "❌ \`$short\` の検査に失敗したので、入れ替えませんでした。ログはスレッドに書きました"
+  write_result check-failed "$(release_sha "$(readlink -e "$current" 2>/dev/null || true)")"
   finish 1
 fi
 
-previous="$(readlink -f "$current" 2>/dev/null || true)"
+# -f でなく -e を使う理由: -f は current がまだ無くてもそのパスを返し、初めてのデプロイで起動しないとき、
+# 入れ替えた新しいリリースを「前のリリース」として戻し先にしてしまうため
+previous="$(readlink -e "$current" 2>/dev/null || true)"
 progress "🔄 \`$short\` の検査が通りました。入れ替えて、起動を確かめています。ログはスレッドに出します"
 switched_at="$(date +%s)"
 switch_to "$release"
@@ -306,6 +324,7 @@ if watch_boot "$switched_at" "$short"; then
   else
     progress "✅ \`$short\` をデプロイしました"
   fi
+  write_result deployed "$sha"
   # 片付けより先に印を付ける理由: 片付けで落ちても、伝え終えた ✅ を ⏹ で上書きしないため
   result_reported=1
   cleanup_old_releases
@@ -318,10 +337,13 @@ if [[ -n "$previous" && -d "$previous" ]]; then
   switch_to "$previous"
   if watch_boot "$restored_at" "$previous_short"; then
     progress "⚠️ \`$short\` は起動を確かめられなかったので、前のリリース \`$previous_short\` に戻しました。起動しなかったときのログはスレッドに書きました"
+    write_result rolled-back "$(release_sha "$previous")"
   else
     progress "🚨 \`$short\` も前のリリースも起動を確かめられませんでした。SSH か Remote Control で直してください"
+    write_result broken ""
   fi
 else
   progress "🚨 \`$short\` の起動を確かめられず、戻せる前のリリースもありません。SSH か Remote Control で直してください"
+  write_result broken ""
 fi
 finish 1

@@ -13,6 +13,7 @@ import { APPROVE_ACTION_ID, DENY_ACTION_ID } from "./adapters/chat/render";
 import { isThreadInChannel, toMainMessage, toWorkerMessage, type IncomingChatMessage } from "./adapters/chat/translate";
 import { createDelegateHandler } from "./main/delegate";
 import { createDeployHandler } from "./main/deploy";
+import { DeployResultWatcher } from "./main/deploy-report";
 import { MainInbox } from "./main/inbox";
 import { MAIN_INSTRUCTIONS } from "./main/instructions";
 import type { MainMessage } from "./main/message";
@@ -31,6 +32,7 @@ import { WorkspacePreparer } from "./worker/workspace";
 // 承認待ちの手代は同時実行の枠を使い続けるので、主人が離れている間に枠が埋まりきらない長さにする
 const APPROVAL_TIMEOUT_MS = 60 * 60 * 1000;
 const MAIN_RESTART_DELAY_MS = 5_000;
+const DEPLOY_RESULT_POLL_MS = 5_000;
 // systemd の TimeoutStopSec より短くし、待ちきれなかった手代があっても自分で後始末して終われるようにする
 const SHUTDOWN_GRACE_MS = 10 * 60 * 1000;
 const run = promisify(execFile);
@@ -159,6 +161,7 @@ const mainSession = new MainSession({
   claudeExecutable: config.claudeExecutable,
 });
 const inbox = new MainInbox({ trustedAuthorIds, session: mainSession, state: mainState });
+const deployResults = new DeployResultWatcher({ path: config.deployResultPath, push: (text) => mainSession.push(text, mainChannelId) });
 
 function incoming(channelId: string, threadId: string, message: Message): IncomingChatMessage {
   return {
@@ -219,11 +222,17 @@ bot.onAction([APPROVE_ACTION_ID, DENY_ACTION_ID], async (event) => {
 });
 
 let stopping = false;
+let deployResultTimer: ReturnType<typeof setInterval> | undefined;
+
+function checkDeployResult(): void {
+  deployResults.check().catch((error: unknown) => console.error("deploy result check failed", { error }));
+}
 
 async function shutdown(signal: string): Promise<void> {
   if (stopping) return;
   stopping = true;
   console.log("banto stopping", { signal });
+  clearInterval(deployResultTimer);
   await rm(config.readyPath, { force: true });
   const drained = router.shutdown();
   // 承認待ちを取り消す理由: 主人がいないと承認は決まらず、待つと再起動が止まったままになるため。取り消した操作は実行しない
@@ -240,6 +249,10 @@ process.on("SIGINT", () => void shutdown("SIGINT"));
 await bot.initialize();
 caughtUp = catchUpMain().catch((error: unknown) => console.error("main catch-up failed", { error }));
 void keepMainRunning();
+// 起動時に一度読むだけにしない理由: 監督役が結果を書くのは本体が ready を書いて 30 秒様子を見たあとで、起動した時点ではまだ無いため。
+// fs.watch を使わない理由: まだ無いファイルは見張れず、state のディレクトリを見張ると番頭の状態ファイルの書き換えでも起きるため。5 秒おきに 1 回読むだけなら軽い
+checkDeployResult();
+deployResultTimer = setInterval(checkDeployResult, DEPLOY_RESULT_POLL_MS);
 await mkdir(dirname(config.readyPath), { recursive: true });
 await writeFile(config.readyPath, JSON.stringify({ pid: process.pid, cwd: process.cwd(), startedAt: new Date().toISOString() }));
 console.log("banto started");

@@ -1,5 +1,8 @@
 import { describe, expect, it } from "bun:test";
+import { formatDeployReport, type DeployOutcome } from "../../src/main/deploy-report";
 import { MAIN_INSTRUCTIONS } from "../../src/main/instructions";
+
+const OUTCOMES: DeployOutcome[] = ["deployed", "check-failed", "rolled-back", "broken"];
 
 describe("番頭の役割の文", () => {
   it("banto 自身の PR は、レビューしてから番頭がマージしてよいと伝える", () => {
@@ -14,5 +17,17 @@ describe("番頭の役割の文", () => {
 
   it("監督役を変えた PR は、マージのあと主人に install.sh を頼むと伝える", () => {
     expect(MAIN_INSTRUCTIONS).toContain("deploy/install.sh");
+  });
+
+  it("番頭に渡すデプロイの知らせの形と、同じ属性で受け取り方を書いている", () => {
+    const report = formatDeployReport({ sha: "a".repeat(40), outcome: "deployed", running: "a".repeat(40), finishedAt: "2026-12-19T00:00:00Z" });
+    const attributes = [...report.matchAll(/(\w+)="/g)].map((match) => match[1]);
+
+    expect(MAIN_INSTRUCTIONS).toContain("<deploy-report");
+    for (const attribute of attributes) expect(MAIN_INSTRUCTIONS).toContain(`${attribute}="`);
+  });
+
+  it("デプロイの結果のどれを受け取っても、何を意味するかを書いている", () => {
+    for (const outcome of OUTCOMES) expect(MAIN_INSTRUCTIONS).toContain(outcome);
   });
 });

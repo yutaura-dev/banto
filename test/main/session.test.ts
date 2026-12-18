@@ -142,6 +142,19 @@ describe("MainSession", () => {
     expect(saved).toEqual([]);
   });
 
+  it("セッションが動き出す前に届いた知らせも、動き出したら押し込む", async () => {
+    const { query, turns } = fakeQuery();
+    const { session } = setup(query);
+
+    session.push("<deploy-report />", "thread-1");
+    const running = session.run();
+    await until(() => turns.length === 1);
+    session.stop();
+    await running;
+
+    expect(turns).toEqual(["<deploy-report />"]);
+  });
+
   it("セッションが途中で終わったら、終わったことを返し、続けて動かせば再開する", async () => {
     let fail = true;
     const { query, calls } = fakeQuery(async () => {

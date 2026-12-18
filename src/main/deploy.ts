@@ -26,7 +26,14 @@ export function createDeployHandler({ mainHead, startDeploy, askOwner }: DeployD
     const outcome = await askOwner(sha);
     if (outcome.kind !== "allow") return failure(denialMessage(outcome));
     await startDeploy(sha);
-    return { content: [{ type: "text", text: `${sha} のデプロイを始めました。結果は監督役が #main に投稿します` }] };
+    return {
+      content: [
+        {
+          type: "text",
+          text: `${sha} のデプロイを始めました。結果は監督役が #main に投稿し、終わると <deploy-report> が届きます。主人の声かけを待たずに、届いたら続きを始めてください`,
+        },
+      ],
+    };
   };
 }
 
