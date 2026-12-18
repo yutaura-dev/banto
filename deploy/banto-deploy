@@ -38,9 +38,10 @@ slack() {
   shift
   local args=(--data-urlencode "channel=${BANTO_MAIN_SLACK_CHANNEL_ID:-}")
   for field in "$@"; do args+=(--data-urlencode "$field"); done
+  # トークンを -H の引数でなく標準入力から渡す理由: 引数は /proc/<pid>/cmdline から他のプロセスに読めるため。
+  # here-string は bash の組み込みで、引数には出ない
   curl -sS --connect-timeout 5 --max-time "$slack_max_seconds" -X POST "https://slack.com/api/$method" \
-    -H "Authorization: Bearer ${BANTO_SLACK_BOT_TOKEN:-}" \
-    "${args[@]}" 2>/dev/null || true
+    -H @- "${args[@]}" 2>/dev/null <<<"Authorization: Bearer ${BANTO_SLACK_BOT_TOKEN:-}" || true
 }
 
 progress() {

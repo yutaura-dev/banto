@@ -8,7 +8,7 @@ const NEW_SHA = "a".repeat(40);
 const OLD_SHA = "b".repeat(40);
 const PROGRESS_TS = "1700000000.000100";
 
-type SlackCall = { method: string; fields: Record<string, string>; returnedTs: string };
+type SlackCall = { method: string; args: string[]; fields: Record<string, string>; returnedTs: string; stdin: string };
 
 /**
  * 監督役が呼ぶ外のコマンド（curl / git / bun / systemctl / journalctl / sleep）を偽物に差し替えて、
@@ -21,7 +21,9 @@ const FAKES: Record<string, string> = {
   curl: `#!/usr/bin/env bash
 ts="${PROGRESS_TS}"
 for arg in "$@"; do [[ "$arg" == thread_ts=* ]] && ts="1700000001.$$"; done
-printf '%s\\0' "$@" "__ts=$ts" > "$FAKE_CALLS/$(date +%s%N)-$$"
+stdin=""
+for arg in "$@"; do [[ "$arg" == "@-" ]] && stdin="$(cat)"; done
+printf '%s\\0' "$@" "__ts=$ts" "__stdin=$stdin" > "$FAKE_CALLS/$(date +%s%N)-$$"
 args="$*"
 if [[ -n "\${FAKE_SLACK_STALLS:-}" && "$args" == *chat.update* && "$args" != *"ts=${PROGRESS_TS}"* ]]; then
   exec {fd}<> <(:)
@@ -132,7 +134,9 @@ function slackCalls(): SlackCall[] {
         fields[arg.slice(0, eq)] = arg.slice(eq + 1);
       });
       const returnedTs = args.find((arg) => arg.startsWith("__ts="))?.slice("__ts=".length) ?? "";
-      return { method: url.replace("https://slack.com/api/", ""), fields, returnedTs };
+      const stdin = args.find((arg) => arg.startsWith("__stdin="))?.slice("__stdin=".length) ?? "";
+      const curlArgs = args.filter((arg) => !arg.startsWith("__"));
+      return { method: url.replace("https://slack.com/api/", ""), args: curlArgs, fields, returnedTs, stdin };
     });
 }
 
@@ -338,6 +342,19 @@ describe("banto-deploy の最終のログの届け方", () => {
       .map((call) => call.fields.text ?? "");
     expect(posted).toContainEqual(expect.stringContaining("検査ログの末尾"));
     expect(posted).toContainEqual(expect.stringContaining("末尾 40 行"));
+  });
+});
+
+describe("banto-deploy の Slack への送り方", () => {
+  it("Bot トークンを curl の引数に載せず、標準入力からヘッダとして渡す", () => {
+    deploy();
+
+    const calls = slackCalls();
+    expect(calls.length).toBeGreaterThan(0);
+    for (const call of calls) {
+      expect(call.args.some((arg) => arg.includes("xoxb-test"))).toBe(false);
+      expect(call.stdin).toBe("Authorization: Bearer xoxb-test");
+    }
   });
 });
 
