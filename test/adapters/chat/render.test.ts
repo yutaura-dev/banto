@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { describeOutcome, toStreamChunk } from "../../../src/adapters/chat/render";
+import { approvalCard, describeOutcome, toStreamChunk } from "../../../src/adapters/chat/render";
 
 describe("toStreamChunk", () => {
   it("文章は段落として流す", () => {
@@ -24,6 +24,22 @@ describe("toStreamChunk", () => {
       status: "complete",
     });
     expect(toStreamChunk({ kind: "tool-finished", id: "t-1", name: "Read", ok: false })).toMatchObject({ status: "error" });
+  });
+});
+
+describe("approvalCard", () => {
+  it("入力が長くて全部を出せないときは、省いた文字数をカードに明記する", () => {
+    const request = { id: "a-1", toolName: "Write", input: { content: "x".repeat(5000) } };
+
+    const card = JSON.stringify(approvalCard(request, "U-owner"));
+
+    expect(card).toMatch(/⚠️ 入力が長いため、末尾の \d+ 文字を表示していません/);
+  });
+
+  it("入力を全部出せるときは、省いた旨を出さない", () => {
+    const request = { id: "a-1", toolName: "Write", input: { file_path: "a.txt" } };
+
+    expect(JSON.stringify(approvalCard(request, "U-owner"))).not.toContain("表示していません");
   });
 });
 

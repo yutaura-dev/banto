@@ -53,5 +53,9 @@ function approvalTitle(request: ApprovalRequest): string {
 }
 
 function inputPreview(request: ApprovalRequest): string {
-  return "```\n" + JSON.stringify(request.input, null, 2).slice(0, INPUT_PREVIEW_LIMIT) + "\n```";
+  const full = JSON.stringify(request.input, null, 2);
+  const shown = "```\n" + full.slice(0, INPUT_PREVIEW_LIMIT) + "\n```";
+  const omitted = full.length - INPUT_PREVIEW_LIMIT;
+  // 省いたことを明記する理由: 見えていない部分まで確かめたつもりで許可させないため
+  return omitted > 0 ? `${shown}\n⚠️ 入力が長いため、末尾の ${omitted} 文字を表示していません` : shown;
 }
