@@ -55,6 +55,9 @@ export type WorkerRouterDeps = {
   questions?: QuestionDesk;
 };
 
+/** run を始めたのが番頭の依頼か、主人の投稿か。 */
+type RunOrigin = "delegate" | "owner";
+
 const RESTARTING = "banto を再起動しています。少し待ってから、もう一度送ってください。";
 
 export class WorkerRouter {
@@ -84,9 +87,9 @@ export class WorkerRouter {
           reply.push({ kind: "text", text: refuseOrgMessage(plan.org) });
           return reply.finish();
         case "resume":
-          return this.runWorker(message.threadId, { kind: "resume", ...plan.session }, plan.prompt, reply);
+          return this.runWorker(message.threadId, { kind: "resume", ...plan.session }, plan.prompt, reply, "owner");
         case "start":
-          return this.start(message.threadId, plan.sessionId, plan.target, plan.prompt, reply);
+          return this.start(message.threadId, plan.sessionId, plan.target, plan.prompt, reply, "owner");
       }
     });
   }
@@ -104,12 +107,12 @@ export class WorkerRouter {
     if (!this.deps.allowedOrgs.has(target.org.toLowerCase())) return { ok: false, error: refuseOrgMessage(target.org) };
     const sessionId = this.deps.newSessionId();
     const done = this.deps.queue.run(threadId, () =>
-      this.start(threadId, sessionId, target, prompt, new LazyReply(this.deps.conversation, threadId)),
+      this.start(threadId, sessionId, target, prompt, new LazyReply(this.deps.conversation, threadId), "delegate"),
     );
     return { ok: true, done };
   }
 
-  private async start(threadId: string, sessionId: string, target: RepoTarget, prompt: string, reply: LazyReply): Promise<void> {
+  private async start(threadId: string, sessionId: string, target: RepoTarget, prompt: string, reply: LazyReply, origin: RunOrigin): Promise<void> {
     const workspace = await this.deps.workspaces.prepare(target, sessionId);
     if (!workspace.ok) {
       reply.push({ kind: "text", text: `手代を動かせませんでした: ${workspace.error}` });
@@ -119,10 +122,10 @@ export class WorkerRouter {
     const session = { sessionId, cwd: workspace.cwd };
     // 手代を動かす前に対応を保存する理由: 失敗しても、どこで失敗したかを同じスレッドで続けて尋ねられるようにするため
     await this.deps.sessions.set(threadId, session);
-    return this.runWorker(threadId, { kind: "start", ...session }, prompt, reply);
+    return this.runWorker(threadId, { kind: "start", ...session }, prompt, reply, origin);
   }
 
-  private async runWorker(threadId: string, run: WorkerRun, prompt: string, reply: LazyReply): Promise<void> {
+  private async runWorker(threadId: string, run: WorkerRun, prompt: string, reply: LazyReply, origin: RunOrigin): Promise<void> {
     const outcome = await this.deps
       .runWorker(run, prompt, {
         onEvent: (event) => reply.push(event),
@@ -132,7 +135,16 @@ export class WorkerRouter {
           this.deps.observer?.awaitingApproval(threadId, request);
           return this.askOwner(threadId, request, signal);
         },
-        askQuestion: async (request, signal) => this.deps.questions?.ask(threadId, request, { timeoutMs: this.deps.approvalTimeoutMs, signal }),
+        askQuestion: async (request, signal) => {
+          // スレッドではなく run の起点で決める理由: 番頭が頼んだスレッドでも、主人が直接返信して続けた run は主人が見ており、
+          // 主人の意図で動いている run の相談を番頭が引き取ると、主人の判断を番頭が代わることになるため
+          if (origin !== "delegate") return undefined;
+          const outcome = this.deps.questions?.ask(threadId, request, { timeoutMs: this.deps.approvalTimeoutMs, signal });
+          if (outcome === undefined) return undefined;
+          // 待つ前に返信を閉じる理由は承認と同じ: 答えのあとの報告が、相談より上の古い返信に書き足されて見落とされるため
+          await reply.finish();
+          return outcome;
+        },
       })
       .catch((error: unknown): WorkerOutcome => ({ ok: false, error: error instanceof Error ? error.message : String(error) }));
     if (!outcome.ok) reply.push({ kind: "text", text: `手代が失敗しました: ${outcome.error}` });
