@@ -6,3 +6,6 @@ Type=oneshot
 EnvironmentFile=%h/.config/banto/env
 Environment=PATH=%h/.local/state/banto/tools/bun/bin:/etc/profiles/per-user/%u/bin:/run/current-system/sw/bin
 ExecStart=%h/.local/state/banto/supervisor/banto-deploy %i
+# oneshot の既定（上限なし）にしない理由: 監督役がどこかで止まると、次のデプロイも始められないまま残るため。
+# 検査（数分）と、起動確認（ready 待ち 120 秒 + 様子見 30 秒）を新旧 2 回、それに Slack の待ちを足しても収まる長さにした
+TimeoutStartSec=20min
