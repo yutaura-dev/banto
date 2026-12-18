@@ -11,6 +11,7 @@ import { loadWorkerConfig } from "./config";
 import { WorkerRouter } from "./router";
 import { FileSessionStore } from "./session-store";
 import { WorkQueue } from "./work-queue";
+import { WorkspacePreparer } from "./workspace";
 
 // 承認待ちの手代は同時実行の枠を使い続けるので、主人が離れている間に枠が埋まりきらない長さにする
 const APPROVAL_TIMEOUT_MS = 60 * 60 * 1000;
@@ -34,7 +35,8 @@ const router = new WorkerRouter({
   trustedAuthorIds: new Set([config.ownerId]),
   sessions,
   newSessionId: () => crypto.randomUUID(),
-  runWorker: createAgentRunner({ cwd: config.workerCwd, env: process.env, query }),
+  workspaces: new WorkspacePreparer({ reposRoot: config.reposRoot, worktreesRoot: config.worktreesRoot }),
+  runWorker: createAgentRunner({ env: process.env, query, claudeExecutable: config.claudeExecutable }),
   conversation: new ChatConversation((threadId) => bot.thread(threadId), config.ownerId),
   queue: new WorkQueue(config.maxConcurrency),
   approvals,

@@ -6,7 +6,7 @@ const REQUIRED = {
   BANTO_WORKER_SLACK_BOT_TOKEN: "bot-token",
   BANTO_WORKER_SLACK_APP_TOKEN: "app-token",
   BANTO_WORKER_SLACK_CHANNEL_ID: "C-worker",
-  BANTO_WORKER_CWD: "/work",
+  BANTO_WORKER_REPOS_ROOT: "/home/someone/work/github.com",
   HOME: "/home/someone",
 };
 
@@ -15,16 +15,17 @@ describe("loadWorkerConfig", () => {
     expect(loadWorkerConfig(REQUIRED)).toEqual({
       ownerId: "U-owner",
       slack: { botToken: "bot-token", appToken: "app-token", channelId: "C-worker" },
-      workerCwd: "/work",
+      reposRoot: "/home/someone/work/github.com",
       maxConcurrency: 3,
       sessionStorePath: "/home/someone/.local/state/banto/worker-sessions.json",
+      worktreesRoot: "/home/someone/.local/state/banto/worktrees",
     });
   });
 
   it("欠けている必須の値を、すべて名前を挙げてエラーにする", () => {
-    const { BANTO_WORKER_SLACK_BOT_TOKEN, BANTO_WORKER_CWD, ...rest } = REQUIRED;
+    const { BANTO_WORKER_SLACK_BOT_TOKEN, BANTO_WORKER_REPOS_ROOT, ...rest } = REQUIRED;
 
-    expect(() => loadWorkerConfig(rest)).toThrow(/BANTO_WORKER_SLACK_BOT_TOKEN.*BANTO_WORKER_CWD/);
+    expect(() => loadWorkerConfig(rest)).toThrow(/BANTO_WORKER_SLACK_BOT_TOKEN.*BANTO_WORKER_REPOS_ROOT/);
   });
 
   it("空文字の値は欠けているものとして扱う", () => {
@@ -45,5 +46,9 @@ describe("loadWorkerConfig", () => {
   it("同時に動く手代の数が正の整数でなければエラーにする", () => {
     expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_MAX_CONCURRENCY: "0" })).toThrow(/BANTO_WORKER_MAX_CONCURRENCY/);
     expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_MAX_CONCURRENCY: "abc" })).toThrow(/BANTO_WORKER_MAX_CONCURRENCY/);
+  });
+
+  it("claude の実行ファイルを指定できる", () => {
+    expect(loadWorkerConfig({ ...REQUIRED, BANTO_CLAUDE_EXECUTABLE: "/nix/store/x/bin/claude" }).claudeExecutable).toBe("/nix/store/x/bin/claude");
   });
 });

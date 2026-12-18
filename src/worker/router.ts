@@ -2,11 +2,19 @@ import { acceptsMessage } from "./accept";
 import type { ApprovalRequest, RunHooks, WorkerOutcome } from "./agent";
 import type { ApprovalBook, ApprovalOutcome } from "./approval";
 import type { WorkerMessage } from "./message";
-import { planRun, type RunnablePlan, type SessionLookup } from "./plan";
+import { planRun, type SessionLookup, type WorkerRun, type WorkerSession } from "./plan";
 import type { WorkerEvent } from "./progress";
+import type { RepoTarget } from "./target";
 import type { WorkQueue } from "./work-queue";
+import type { WorkspaceResult } from "./workspace";
 
-export type SessionStore = SessionLookup & { set(threadId: string, sessionId: string): Promise<void> };
+export type SessionStore = SessionLookup & { set(threadId: string, session: WorkerSession): Promise<void> };
+
+export type Workspaces = { prepare(target: RepoTarget, id: string): Promise<WorkspaceResult> };
+
+const TARGET_USAGE =
+  "どのリポジトリで動くかを、最初の行の先頭に `[<org>/<repo>]` の形で書いてください（例: `[<org>/<repo>] README を直して`）。" +
+  "base のブランチを変えたいときは `[<org>/<repo>@<branch>]` と書けます。";
 
 export type ReplyStream = { push(event: WorkerEvent): void; finish(): Promise<void> };
 
@@ -22,7 +30,8 @@ export type WorkerRouterDeps = {
   trustedAuthorIds: ReadonlySet<string>;
   sessions: SessionStore;
   newSessionId: () => string;
-  runWorker: (plan: RunnablePlan, prompt: string, hooks: RunHooks) => Promise<WorkerOutcome>;
+  workspaces: Workspaces;
+  runWorker: (run: WorkerRun, prompt: string, hooks: RunHooks) => Promise<WorkerOutcome>;
   conversation: Conversation;
   queue: WorkQueue;
   approvals: ApprovalBook;
@@ -34,27 +43,47 @@ export class WorkerRouter {
 
   async handle(message: WorkerMessage): Promise<void> {
     if (!acceptsMessage(message, this.deps.trustedAuthorIds)) return;
-    const plan = planRun(message, this.deps.sessions, this.deps.newSessionId);
-    if (plan.kind === "ignore") return;
-    // 手代を動かす前に対応を保存する理由: 実行中に届いた返信を、同じセッションの続きとして並べるため。
-    // 失敗しても残すのは、どこで失敗したかを同じスレッドで続けて尋ねられるようにするため。
-    if (plan.kind === "start") await this.deps.sessions.set(message.threadId, plan.sessionId);
-
+    // 始めるか続けるかをキューの中で決める理由: worktree を用意している間に届いた返信も、
+    // 対応を保存したあとに同じスレッドの続きとして扱えるようにするため
     await this.deps.queue.run(message.threadId, async () => {
+      const plan = planRun(message, this.deps.sessions, this.deps.newSessionId);
       const reply = new LazyReply(this.deps.conversation, message.threadId);
-      const outcome = await this.deps
-        .runWorker(plan, message.text, {
-          onEvent: (event) => reply.push(event),
-          askApproval: async (request, signal) => {
-            // カードの前で返信を閉じる理由: 開いたままだと、判断のあとの報告がカードより上の古い返信に書き足され、見落とされるため
-            await reply.finish();
-            return this.askOwner(message.threadId, request, signal);
-          },
-        })
-        .catch((error: unknown): WorkerOutcome => ({ ok: false, error: error instanceof Error ? error.message : String(error) }));
-      if (!outcome.ok) reply.push({ kind: "text", text: `手代が失敗しました: ${outcome.error}` });
-      await reply.finish();
+      switch (plan.kind) {
+        case "ignore":
+          return;
+        case "ask-target":
+          reply.push({ kind: "text", text: TARGET_USAGE });
+          return reply.finish();
+        case "resume":
+          return this.runWorker(message.threadId, { kind: "resume", ...plan.session }, plan.prompt, reply);
+        case "start": {
+          const workspace = await this.deps.workspaces.prepare(plan.target, plan.sessionId);
+          if (!workspace.ok) {
+            reply.push({ kind: "text", text: `手代を動かせませんでした: ${workspace.error}` });
+            return reply.finish();
+          }
+          const session = { sessionId: plan.sessionId, cwd: workspace.cwd };
+          // 手代を動かす前に対応を保存する理由: 失敗しても、どこで失敗したかを同じスレッドで続けて尋ねられるようにするため
+          await this.deps.sessions.set(message.threadId, session);
+          return this.runWorker(message.threadId, { kind: "start", ...session }, plan.prompt, reply);
+        }
+      }
     });
+  }
+
+  private async runWorker(threadId: string, run: WorkerRun, prompt: string, reply: LazyReply): Promise<void> {
+    const outcome = await this.deps
+      .runWorker(run, prompt, {
+        onEvent: (event) => reply.push(event),
+        askApproval: async (request, signal) => {
+          // カードの前で返信を閉じる理由: 開いたままだと、判断のあとの報告がカードより上の古い返信に書き足され、見落とされるため
+          await reply.finish();
+          return this.askOwner(threadId, request, signal);
+        },
+      })
+      .catch((error: unknown): WorkerOutcome => ({ ok: false, error: error instanceof Error ? error.message : String(error) }));
+    if (!outcome.ok) reply.push({ kind: "text", text: `手代が失敗しました: ${outcome.error}` });
+    await reply.finish();
   }
 
   private async askOwner(threadId: string, request: ApprovalRequest, signal: AbortSignal): Promise<ApprovalOutcome> {

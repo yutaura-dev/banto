@@ -38,9 +38,9 @@ async function* finishes() {
 describe("createAgentRunner", () => {
   it("新しいセッションは、指定した ID で始める", async () => {
     const { query, calls } = fakeQuery(finishes);
-    const run = createAgentRunner({ cwd: "/work", env: {}, query });
+    const run = createAgentRunner({ env: {}, query });
 
-    await run({ kind: "start", sessionId: "s-1" }, "調べて", recordingHooks().hooks);
+    await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
 
     expect(calls[0]?.prompt).toBe("調べて");
     expect(calls[0]?.options.sessionId).toBe("s-1");
@@ -49,9 +49,9 @@ describe("createAgentRunner", () => {
 
   it("続きは、指定した ID のセッションを再開する", async () => {
     const { query, calls } = fakeQuery(finishes);
-    const run = createAgentRunner({ cwd: "/work", env: {}, query });
+    const run = createAgentRunner({ env: {}, query });
 
-    await run({ kind: "resume", sessionId: "s-1" }, "続けて", recordingHooks().hooks);
+    await run({ kind: "resume", sessionId: "s-1", cwd: "/work" }, "続けて", recordingHooks().hooks);
 
     expect(calls[0]?.options.resume).toBe("s-1");
     expect(calls[0]?.options.sessionId).toBeUndefined();
@@ -59,21 +59,39 @@ describe("createAgentRunner", () => {
 
   it("確認が要る操作で必ず承認を求め、読む設定はプロジェクトのものだけにする", async () => {
     const { query, calls } = fakeQuery(finishes);
-    const run = createAgentRunner({ cwd: "/work", env: {}, query });
+    const run = createAgentRunner({ env: {}, query });
 
-    await run({ kind: "start", sessionId: "s-1" }, "調べて", recordingHooks().hooks);
+    await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
 
     expect(calls[0]?.options.permissionMode).toBe("default");
     expect(calls[0]?.options.settingSources).toEqual(["project"]);
     expect(calls[0]?.options.cwd).toBe("/work");
   });
 
+  it("実行ごとに渡された作業ディレクトリで動く", async () => {
+    const { query, calls } = fakeQuery(finishes);
+    const run = createAgentRunner({ env: {}, query });
+
+    await run({ kind: "resume", sessionId: "s-1", cwd: "/worktrees/some-org/some-repo/s-1" }, "続けて", recordingHooks().hooks);
+
+    expect(calls[0]?.options.cwd).toBe("/worktrees/some-org/some-repo/s-1");
+  });
+
+  it("claude の実行ファイルを指定したときは、それで動かす", async () => {
+    const { query, calls } = fakeQuery(finishes);
+    const run = createAgentRunner({ env: {}, query, claudeExecutable: "/nix/store/x-claude-code/bin/claude" });
+
+    await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
+
+    expect(calls[0]?.options.pathToClaudeCodeExecutable).toBe("/nix/store/x-claude-code/bin/claude");
+  });
+
   it("banto の設定、Slack のトークン、API の認証情報は手代の環境に渡さない", async () => {
     const { query, calls } = fakeQuery(finishes);
     const env = { HOME: "/home/someone", BANTO_X: "x", SLACK_BOT_TOKEN: "x", ANTHROPIC_API_KEY: "x", ANTHROPIC_AUTH_TOKEN: "x", ANTHROPIC_MODEL: "m" };
-    const run = createAgentRunner({ cwd: "/work", env, query });
+    const run = createAgentRunner({ env, query });
 
-    await run({ kind: "start", sessionId: "s-1" }, "調べて", recordingHooks().hooks);
+    await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
 
     expect(calls[0]?.options.env).toEqual({ HOME: "/home/someone", ANTHROPIC_MODEL: "m" });
   });
@@ -86,9 +104,9 @@ describe("createAgentRunner", () => {
       yield SUCCESS;
     });
     const { hooks, approvals } = recordingHooks({ kind: "allow", by: "owner-1" });
-    const run = createAgentRunner({ cwd: "/work", env: {}, query });
+    const run = createAgentRunner({ env: {}, query });
 
-    await run({ kind: "start", sessionId: "s-1" }, "書いて", hooks);
+    await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "書いて", hooks);
 
     expect(approvals).toEqual([{ toolName: "Write", input: { file_path: "a.txt" } }]);
     expect(decisions).toEqual([{ behavior: "allow" }]);
@@ -102,9 +120,9 @@ describe("createAgentRunner", () => {
         decisions.push(await options.canUseTool("Bash", { command: "rm -rf x" }, { signal: new AbortController().signal }));
         yield SUCCESS;
       });
-      const run = createAgentRunner({ cwd: "/work", env: {}, query });
+      const run = createAgentRunner({ env: {}, query });
 
-      await run({ kind: "start", sessionId: "s-1" }, "消して", recordingHooks(outcome).hooks);
+      await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "消して", recordingHooks(outcome).hooks);
 
       expect(decisions[0]?.behavior).toBe("deny");
     }
@@ -118,18 +136,18 @@ describe("createAgentRunner", () => {
       yield SUCCESS;
     });
     const { hooks, events } = recordingHooks();
-    const run = createAgentRunner({ cwd: "/work", env: {}, query });
+    const run = createAgentRunner({ env: {}, query });
 
-    await run({ kind: "start", sessionId: "s-1" }, "読んで", hooks);
+    await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "読んで", hooks);
 
     expect(events.map((event) => event.kind)).toEqual(["text", "tool-started", "tool-finished"]);
   });
 
   it("最後まで動いたら成功を返す", async () => {
     const { query } = fakeQuery(finishes);
-    const run = createAgentRunner({ cwd: "/work", env: {}, query });
+    const run = createAgentRunner({ env: {}, query });
 
-    expect(await run({ kind: "start", sessionId: "s-1" }, "調べて", recordingHooks().hooks)).toEqual({ ok: true });
+    expect(await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks)).toEqual({ ok: true });
   });
 
   it("結果がエラーなら失敗を返す", async () => {
@@ -137,9 +155,9 @@ describe("createAgentRunner", () => {
       yield INIT;
       yield { type: "result", subtype: "error_during_execution", is_error: true, result: "API error" };
     });
-    const run = createAgentRunner({ cwd: "/work", env: {}, query });
+    const run = createAgentRunner({ env: {}, query });
 
-    expect(await run({ kind: "start", sessionId: "s-1" }, "調べて", recordingHooks().hooks)).toEqual({ ok: false, error: "API error" });
+    expect(await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks)).toEqual({ ok: false, error: "API error" });
   });
 
   it("サブスクリプションのログイン以外で動き始めたら、すぐに止めて失敗を返す", async () => {
@@ -151,9 +169,9 @@ describe("createAgentRunner", () => {
       yield SUCCESS;
     });
     const { hooks, events } = recordingHooks();
-    const run = createAgentRunner({ cwd: "/work", env: {}, query });
+    const run = createAgentRunner({ env: {}, query });
 
-    const outcome = await run({ kind: "start", sessionId: "s-1" }, "調べて", hooks);
+    const outcome = await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", hooks);
 
     expect(outcome.ok).toBe(false);
     expect(aborted).toBe(true);
@@ -164,8 +182,8 @@ describe("createAgentRunner", () => {
     const { query } = fakeQuery(async function* () {
       throw new Error("spawn failed");
     });
-    const run = createAgentRunner({ cwd: "/work", env: {}, query });
+    const run = createAgentRunner({ env: {}, query });
 
-    expect(await run({ kind: "start", sessionId: "s-1" }, "調べて", recordingHooks().hooks)).toEqual({ ok: false, error: "spawn failed" });
+    expect(await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks)).toEqual({ ok: false, error: "spawn failed" });
   });
 });

@@ -1,20 +1,27 @@
 import type { WorkerMessage } from "./message";
+import { parseTarget, type RepoTarget } from "./target";
+
+export type WorkerSession = { sessionId: string; cwd: string };
 
 export type RunPlan =
-  | { kind: "start"; sessionId: string }
-  | { kind: "resume"; sessionId: string }
+  | { kind: "start"; sessionId: string; target: RepoTarget; prompt: string }
+  | { kind: "resume"; session: WorkerSession; prompt: string }
+  | { kind: "ask-target"; reason: "missing" | "invalid" }
   | { kind: "ignore"; reason: "unknown-thread" };
 
-export type RunnablePlan = Exclude<RunPlan, { kind: "ignore" }>;
+/** 手代を動かすときに渡す、どのセッションをどこで動かすか。 */
+export type WorkerRun = { kind: "start" | "resume"; sessionId: string; cwd: string };
 
-export type SessionLookup = { get(threadId: string): string | undefined };
+export type SessionLookup = { get(threadId: string): WorkerSession | undefined };
 
 export function planRun(message: WorkerMessage, sessions: SessionLookup, newSessionId: () => string): RunPlan {
   if (message.startsThread) {
-    return { kind: "start", sessionId: newSessionId() };
+    const parsed = parseTarget(message.text);
+    if (parsed.kind !== "target") return { kind: "ask-target", reason: parsed.kind };
+    return { kind: "start", sessionId: newSessionId(), target: parsed.target, prompt: parsed.prompt };
   }
-  const sessionId = sessions.get(message.threadId);
+  const session = sessions.get(message.threadId);
   // 対応の無いスレッドで新しいセッションを始めない理由: banto を通さず始まったスレッドの途中から
   // 文脈の無いセッションが動き出すと、主人の意図と違う仕事を進めてしまうため。
-  return sessionId === undefined ? { kind: "ignore", reason: "unknown-thread" } : { kind: "resume", sessionId };
+  return session === undefined ? { kind: "ignore", reason: "unknown-thread" } : { kind: "resume", session, prompt: message.text };
 }

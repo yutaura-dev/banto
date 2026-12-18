@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FileSessionStore } from "../../src/worker/session-store";
 
+const SESSION = { sessionId: "session-1", cwd: "/worktrees/some-org/some-repo/session-1" };
+
 let dir: string;
 
 beforeEach(async () => {
@@ -25,10 +27,10 @@ describe("FileSessionStore", () => {
     const path = join(dir, "sessions.json");
     const first = await FileSessionStore.open(path);
 
-    await first.set("thread-1", "session-1");
+    await first.set("thread-1", SESSION);
     const reopened = await FileSessionStore.open(path);
 
-    expect(reopened.get("thread-1")).toBe("session-1");
+    expect(reopened.get("thread-1")).toEqual(SESSION);
   });
 
   it("壊れたファイルは空として扱わず、開くときにエラーにする", async () => {
@@ -41,8 +43,18 @@ describe("FileSessionStore", () => {
   it("保存先のディレクトリが無ければ作る", async () => {
     const store = await FileSessionStore.open(join(dir, "nested", "sessions.json"));
 
-    await store.set("thread-1", "session-1");
+    await store.set("thread-1", SESSION);
 
-    expect((await FileSessionStore.open(join(dir, "nested", "sessions.json"))).get("thread-1")).toBe("session-1");
+    expect((await FileSessionStore.open(join(dir, "nested", "sessions.json"))).get("thread-1")).toEqual(SESSION);
+  });
+
+  it("作業ディレクトリを持たない古い形式の対応は、無いものとして扱う", async () => {
+    const path = join(dir, "sessions.json");
+    await writeFile(path, JSON.stringify({ "thread-old": "session-old", "thread-1": SESSION }));
+
+    const store = await FileSessionStore.open(path);
+
+    expect(store.get("thread-old")).toBeUndefined();
+    expect(store.get("thread-1")).toEqual(SESSION);
   });
 });

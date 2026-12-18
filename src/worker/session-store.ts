@@ -1,23 +1,23 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import type { SessionLookup } from "./plan";
+import type { SessionLookup, WorkerSession } from "./plan";
 
 export class FileSessionStore implements SessionLookup {
   private constructor(
     private readonly path: string,
-    private readonly sessions: Map<string, string>,
+    private readonly sessions: Map<string, WorkerSession>,
   ) {}
 
   static async open(path: string): Promise<FileSessionStore> {
     return new FileSessionStore(path, await readSessions(path));
   }
 
-  get(threadId: string): string | undefined {
+  get(threadId: string): WorkerSession | undefined {
     return this.sessions.get(threadId);
   }
 
-  async set(threadId: string, sessionId: string): Promise<void> {
-    this.sessions.set(threadId, sessionId);
+  async set(threadId: string, session: WorkerSession): Promise<void> {
+    this.sessions.set(threadId, session);
     await mkdir(dirname(this.path), { recursive: true });
     // 一時ファイルに書いてから rename する理由: 書き込み途中で落ちても、
     // 対応表が半端な JSON になって全スレッドの続きを失うことがないようにするため。
@@ -27,7 +27,7 @@ export class FileSessionStore implements SessionLookup {
   }
 }
 
-async function readSessions(path: string): Promise<Map<string, string>> {
+async function readSessions(path: string): Promise<Map<string, WorkerSession>> {
   let content: string;
   try {
     content = await readFile(path, "utf8");
@@ -40,5 +40,11 @@ async function readSessions(path: string): Promise<Map<string, string>> {
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new Error(`session store is not an object: ${path}`);
   }
-  return new Map(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+  // 作業ディレクトリの無い古い形式を捨てる理由: セッションは作業ディレクトリごとに保存され、違う場所では再開できないため
+  return new Map(Object.entries(parsed).filter((entry): entry is [string, WorkerSession] => isWorkerSession(entry[1])));
+}
+
+function isWorkerSession(value: unknown): value is WorkerSession {
+  const { sessionId, cwd } = (value ?? {}) as Record<string, unknown>;
+  return typeof value === "object" && typeof sessionId === "string" && typeof cwd === "string";
 }

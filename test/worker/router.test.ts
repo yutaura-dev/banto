@@ -2,22 +2,26 @@ import { describe, expect, it } from "bun:test";
 import type { ApprovalRequest, RunHooks, WorkerOutcome } from "../../src/worker/agent";
 import { ApprovalBook, type ApprovalOutcome } from "../../src/worker/approval";
 import type { WorkerMessage } from "../../src/worker/message";
-import type { RunnablePlan } from "../../src/worker/plan";
+import type { WorkerRun, WorkerSession } from "../../src/worker/plan";
+import type { RepoTarget } from "../../src/worker/target";
 import type { WorkerEvent } from "../../src/worker/progress";
 import { WorkerRouter } from "../../src/worker/router";
 import { WorkQueue } from "../../src/worker/work-queue";
 
 const OWNER = "owner-1";
 
+const WORKTREE = "/worktrees/some-org/some-repo/session-new";
+
 function message(overrides: Partial<WorkerMessage> = {}): WorkerMessage {
-  return { threadId: "thread-1", authorId: OWNER, text: "調べて", startsThread: true, ...overrides };
+  return { threadId: "thread-1", authorId: OWNER, text: "[some-org/some-repo] 調べて", startsThread: true, ...overrides };
 }
 
 type Behavior = (hooks: RunHooks) => Promise<WorkerOutcome>;
 
 function setup(behavior: Behavior = async () => ({ ok: true }), approvalTimeoutMs = 1_000) {
-  const sessions = new Map<string, string>();
-  const runs: { plan: RunnablePlan; prompt: string }[] = [];
+  const sessions = new Map<string, WorkerSession>();
+  const runs: { run: WorkerRun; prompt: string }[] = [];
+  const prepared: { target: RepoTarget; id: string }[] = [];
   const replies: { threadId: string; events: WorkerEvent[]; finished: boolean }[] = [];
   const cards: { threadId: string; request: ApprovalRequest; settled?: ApprovalOutcome }[] = [];
   const timeline: string[] = [];
@@ -26,8 +30,14 @@ function setup(behavior: Behavior = async () => ({ ok: true }), approvalTimeoutM
     trustedAuthorIds: new Set([OWNER]),
     sessions: { get: (id) => sessions.get(id), set: async (id, s) => void sessions.set(id, s) },
     newSessionId: () => "session-new",
-    runWorker: async (plan, prompt, hooks) => {
-      runs.push({ plan, prompt });
+    workspaces: {
+      prepare: async (target, id) => {
+        prepared.push({ target, id });
+        return target.repo === "missing" ? { ok: false, error: "some-org/missing が見つかりません" } : { ok: true, cwd: WORKTREE };
+      },
+    },
+    runWorker: async (run, prompt, hooks) => {
+      runs.push({ run, prompt });
       return behavior(hooks);
     },
     conversation: {
@@ -48,7 +58,7 @@ function setup(behavior: Behavior = async () => ({ ok: true }), approvalTimeoutM
     approvals,
     approvalTimeoutMs,
   });
-  return { router, sessions, runs, replies, cards, approvals, timeline };
+  return { router, sessions, runs, replies, cards, approvals, timeline, prepared };
 }
 
 // 承認待ちが登録されるまでの非同期の段数に、テストを依存させない
@@ -63,29 +73,59 @@ async function decideWhenAsked(approvals: ApprovalBook, id: string, userId: stri
 const ask = (hooks: RunHooks) => hooks.askApproval({ id: "a-1", toolName: "Write", input: { file_path: "a.txt" } }, new AbortController().signal);
 
 describe("WorkerRouter", () => {
-  it("主人がスレッドを始めると、新しいセッションで手代が動く", async () => {
-    const { router, runs } = setup();
+  it("主人がリポジトリを指定してスレッドを始めると、その worktree を用意して新しいセッションで手代が動く", async () => {
+    const { router, runs, prepared } = setup();
 
-    await router.handle(message({ text: "README を読んで" }));
+    await router.handle(message({ text: "[some-org/some-repo@develop] README を読んで" }));
 
-    expect(runs).toEqual([{ plan: { kind: "start", sessionId: "session-new" }, prompt: "README を読んで" }]);
+    expect(prepared).toEqual([{ target: { org: "some-org", repo: "some-repo", base: "develop" }, id: "session-new" }]);
+    expect(runs).toEqual([{ run: { kind: "start", sessionId: "session-new", cwd: WORKTREE }, prompt: "README を読んで" }]);
   });
 
-  it("始めたスレッドとセッションの対応を覚える", async () => {
+  it("始めたスレッドと、セッションと worktree の組の対応を覚える", async () => {
     const { router, sessions } = setup();
 
     await router.handle(message());
 
-    expect(sessions.get("thread-1")).toBe("session-new");
+    expect(sessions.get("thread-1")).toEqual({ sessionId: "session-new", cwd: WORKTREE });
   });
 
-  it("スレッドへの返信では、そのスレッドのセッションを再開する", async () => {
-    const { router, sessions, runs } = setup();
-    sessions.set("thread-1", "session-1");
+  it("スレッドへの返信では、そのスレッドのセッションを同じ worktree で再開する", async () => {
+    const { router, sessions, runs, prepared } = setup();
+    sessions.set("thread-1", { sessionId: "session-1", cwd: "/worktrees/x" });
 
     await router.handle(message({ startsThread: false, text: "続けて" }));
 
-    expect(runs).toEqual([{ plan: { kind: "resume", sessionId: "session-1" }, prompt: "続けて" }]);
+    expect(prepared).toEqual([]);
+    expect(runs).toEqual([{ run: { kind: "resume", sessionId: "session-1", cwd: "/worktrees/x" }, prompt: "続けて" }]);
+  });
+
+  it("スレッドを始めた直後の返信も、同じセッションの続きとして扱う", async () => {
+    const { router, runs } = setup();
+
+    await Promise.all([router.handle(message()), router.handle(message({ startsThread: false, text: "続けて" }))]);
+
+    expect(runs.map(({ run }) => run.kind)).toEqual(["start", "resume"]);
+  });
+
+  it("リポジトリの指定が無ければ、手代を動かさず、書き方をスレッドに返す", async () => {
+    const { router, runs, replies } = setup();
+
+    await router.handle(message({ text: "調べて" }));
+
+    expect(runs).toEqual([]);
+    expect(replies[0]?.events[0]).toMatchObject({ kind: "text" });
+    expect(JSON.stringify(replies[0]?.events)).toContain("[<org>/<repo>]");
+  });
+
+  it("worktree を用意できなければ、手代を動かさず、理由をスレッドに返して対応も残さない", async () => {
+    const { router, runs, replies, sessions } = setup();
+
+    await router.handle(message({ text: "[some-org/missing] 調べて" }));
+
+    expect(runs).toEqual([]);
+    expect(sessions.size).toBe(0);
+    expect(JSON.stringify(replies[0]?.events)).toContain("some-org/missing が見つかりません");
   });
 
   it("主人以外の投稿や、対応の無いスレッドへの返信では手代を動かさない", async () => {
@@ -216,6 +256,6 @@ describe("WorkerRouter", () => {
 
     await router.handle(message());
 
-    expect(sessions.get("thread-1")).toBe("session-new");
+    expect(sessions.get("thread-1")).toEqual({ sessionId: "session-new", cwd: WORKTREE });
   });
 });

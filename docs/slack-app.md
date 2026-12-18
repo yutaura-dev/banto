@@ -11,7 +11,7 @@ Slack CLI が開発用の app を作ってワークスペースに入れ、ト�
 2. 手代用のチャンネルを作り、`.env.local` に次を書く（公開リポジトリには置かない）
    - `BANTO_OWNER_SLACK_USER_ID` — 自分のユーザー ID（`slack auth list` の User ID）
    - `BANTO_WORKER_SLACK_CHANNEL_ID` — 手代用チャンネルの ID
-   - `BANTO_WORKER_CWD` — 手代（claude）を動かすディレクトリ
+   - `BANTO_WORKER_REPOS_ROOT` — 手代が動くリポジトリの置き場所（この下の `<org>/<repo>` を投稿の先頭で指定する）
 3. `cd slack-apps/worker && slack run`
 4. 手代用チャンネルに bot（`banto-worker (local)`）を招待する
 

@@ -18,8 +18,9 @@
      ▼
 #worker（1 スレッド = 1 セッション）
   router（systemd で常駐）
-     新しい投稿          → Agent SDK で新しいセッション（sessionId）
-     スレッドへの返信    → Agent SDK で再開（resume）
+     新しい投稿          → 先頭の [<org>/<repo>] のリポジトリで origin を fetch し、スレッド用の worktree を切って
+                            Agent SDK で新しいセッション（sessionId）（ADR-0005）
+     スレッドへの返信    → 同じ worktree で Agent SDK を再開（resume）
      途中経過            → ツールの進み具合をスレッドにタスクとして流す
      承認                → スレッドにボタンを出し、主人が押したときだけ許可（canUseTool）
      │  手代の「完了」「相談」だけを番頭に届ける
@@ -36,7 +37,7 @@
 | 言語 / ランタイム | TypeScript on Bun | [ADR-0003](decisions/0003-typescript-on-bun.md) |
 | 会話の場 | Slack（Socket Mode）を Chat SDK（`chat`、`@chat-adapter/slack`）越しに使う | 外向きの接続だけで受け取れ、マシンにポートを開けなくてよい。会話の場の固有の扱いを adapter に任せられる（[ADR-0004](decisions/0004-agent-sdk-and-chat-sdk-for-worker.md)） |
 | 頭脳と手足 | Claude Code（手代は Claude Agent SDK、番頭は Channels） | サブスクリプションの枠で動く。agent 実行基盤は自作しない（charter）。手代には主人のユーザー設定を読ませず、プロジェクトの設定だけを読ませる |
-| データストア | JSON ファイル（スレッドとセッションの対応表のみ。`$XDG_STATE_HOME/banto/worker-sessions.json`） | 件数が少なく、検索も要らないため。一時ファイルへ書いて rename し、途中で落ちても壊れないようにしている |
+| データストア | JSON ファイル（スレッドと、セッションと worktree の組の対応表のみ。`$XDG_STATE_HOME/banto/worker-sessions.json`）。worktree は `$XDG_STATE_HOME/banto/worktrees/<org>/<repo>/<セッション ID>` | 件数が少なく、検索も要らないため。一時ファイルへ書いて rename し、途中で落ちても壊れないようにしている |
 | ホスティング | 作者の NixOS マシン（systemd） | |
 | 開発環境 | nix flake + direnv | 版を `flake.lock` で固定し、手元・worktree を揃える |
 
@@ -57,6 +58,7 @@
 - [ADR-0002: 番頭は Channels、手代はスレッドごとのセッションにする](decisions/0002-main-and-worker-architecture.md)
 - [ADR-0003: TypeScript on Bun で実装する](decisions/0003-typescript-on-bun.md)
 - [ADR-0004: 手代の実行を Agent SDK、会話の場を Chat SDK にする](decisions/0004-agent-sdk-and-chat-sdk-for-worker.md)
+- [ADR-0005: 手代はスレッドごとに、指定したリポジトリの worktree で動く](decisions/0005-worker-runs-in-per-thread-worktree.md)
 ## 外部依存
 
 | 依存先 | 用途 | リスク |

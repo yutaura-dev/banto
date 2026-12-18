@@ -3,9 +3,11 @@ import { join } from "node:path";
 export type WorkerConfig = {
   ownerId: string;
   slack: { botToken: string; appToken: string; channelId: string };
-  workerCwd: string;
+  reposRoot: string;
   maxConcurrency: number;
   sessionStorePath: string;
+  worktreesRoot: string;
+  claudeExecutable?: string;
 };
 
 type Env = Record<string, string | undefined>;
@@ -15,7 +17,7 @@ const REQUIRED_KEYS = [
   "BANTO_WORKER_SLACK_BOT_TOKEN",
   "BANTO_WORKER_SLACK_APP_TOKEN",
   "BANTO_WORKER_SLACK_CHANNEL_ID",
-  "BANTO_WORKER_CWD",
+  "BANTO_WORKER_REPOS_ROOT",
 ] as const;
 
 const DEFAULT_MAX_CONCURRENCY = 3;
@@ -32,9 +34,11 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
       appToken: required("BANTO_WORKER_SLACK_APP_TOKEN"),
       channelId: required("BANTO_WORKER_SLACK_CHANNEL_ID"),
     },
-    workerCwd: required("BANTO_WORKER_CWD"),
+    reposRoot: required("BANTO_WORKER_REPOS_ROOT"),
     maxConcurrency: parseMaxConcurrency(env.BANTO_WORKER_MAX_CONCURRENCY),
     sessionStorePath: join(stateDir(env), "worker-sessions.json"),
+    worktreesRoot: join(stateDir(env), "worktrees"),
+    ...(env.BANTO_CLAUDE_EXECUTABLE ? { claudeExecutable: env.BANTO_CLAUDE_EXECUTABLE } : {}),
   };
 }
 

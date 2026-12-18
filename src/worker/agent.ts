@@ -1,6 +1,6 @@
 import type { ApprovalOutcome } from "./approval";
 import { workerEnv } from "./env";
-import type { RunnablePlan } from "./plan";
+import type { WorkerRun } from "./plan";
 import { ProgressTracker, type WorkerEvent } from "./progress";
 
 export type ApprovalRequest = { id: string; toolName: string; input: Record<string, unknown> };
@@ -22,6 +22,7 @@ export type AgentQueryOptions = {
   settingSources: "project"[];
   sessionId?: string;
   resume?: string;
+  pathToClaudeCodeExecutable?: string;
   abortController: AbortController;
   canUseTool: (toolName: string, input: Record<string, unknown>, options: { signal: AbortSignal }) => Promise<PermissionDecision>;
 };
@@ -29,9 +30,9 @@ export type AgentQueryOptions = {
 export type AgentQuery = (params: { prompt: string; options: AgentQueryOptions }) => AsyncIterable<unknown>;
 
 export type AgentRunnerOptions = {
-  cwd: string;
   env: Record<string, string | undefined>;
   query: AgentQuery;
+  claudeExecutable?: string;
 };
 
 // claude.ai のログインで動いているときの apiKeySource の値
@@ -40,19 +41,20 @@ const SUBSCRIPTION_KEY_SOURCE = "none";
 export function createAgentRunner(options: AgentRunnerOptions) {
   const env = workerEnv(options.env);
 
-  return async (plan: RunnablePlan, prompt: string, hooks: RunHooks): Promise<WorkerOutcome> => {
+  return async (run: WorkerRun, prompt: string, hooks: RunHooks): Promise<WorkerOutcome> => {
     const abortController = new AbortController();
     const tracker = new ProgressTracker();
     const messages = options.query({
       prompt,
       options: {
-        cwd: options.cwd,
+        cwd: run.cwd,
         env,
         // default を明示する理由: 省くと auto になりえ、主人に尋ねずに分類器が承認してしまうため。
         permissionMode: "default",
         // 主人の手元のユーザー設定（hook や出力スタイル）に手代の振る舞いを左右させないため。
         settingSources: ["project"],
-        ...(plan.kind === "start" ? { sessionId: plan.sessionId } : { resume: plan.sessionId }),
+        ...(run.kind === "start" ? { sessionId: run.sessionId } : { resume: run.sessionId }),
+        ...(options.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: options.claudeExecutable }),
         abortController,
         canUseTool: async (toolName, input, { signal }) => {
           const outcome = await hooks.askApproval({ id: crypto.randomUUID(), toolName, input }, signal);
