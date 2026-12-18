@@ -53,7 +53,8 @@ function approvalTitle(request: ApprovalRequest): string {
 }
 
 function inputPreview(request: ApprovalRequest): string {
-  const full = JSON.stringify(request.input, null, 2);
+  // 連続するバッククォートを崩す理由: 入力がコードブロックを閉じると、その後ろの文がカードの地の文に見え、判断を偽装できるため
+  const full = JSON.stringify(request.input, null, 2).replaceAll("`", "`\u{200b}");
   const shown = "```\n" + full.slice(0, INPUT_PREVIEW_LIMIT) + "\n```";
   const omitted = full.length - INPUT_PREVIEW_LIMIT;
   // 省いたことを明記する理由: 見えていない部分まで確かめたつもりで許可させないため

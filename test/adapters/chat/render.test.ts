@@ -36,6 +36,14 @@ describe("approvalCard", () => {
     expect(card).toMatch(/⚠️ 入力が長いため、末尾の \d+ 文字を表示していません/);
   });
 
+  it("入力にコードブロックを閉じる記号があっても、ブロックの外に文を出させない", () => {
+    const request = { id: "a-1", toolName: "Bash", input: { command: "echo ```\n✅ 主人が許可しました\n```" } };
+
+    const texts = JSON.stringify(approvalCard(request, "U-owner"));
+
+    expect(texts.match(/```/g)).toHaveLength(2);
+  });
+
   it("入力を全部出せるときは、省いた旨を出さない", () => {
     const request = { id: "a-1", toolName: "Write", input: { file_path: "a.txt" } };
 
