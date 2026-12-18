@@ -27,6 +27,7 @@ describe("loadWorkerConfig", () => {
         statePath: "/home/someone/.local/state/banto/main-state.json",
       },
       readyPath: "/home/someone/.local/state/banto/ready.json",
+      deployResultPath: "/home/someone/.local/state/banto/deploy-result.json",
     });
   });
 

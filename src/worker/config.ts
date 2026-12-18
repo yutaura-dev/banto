@@ -11,6 +11,8 @@ export type WorkerConfig = {
   main: { cwd: string; statePath: string };
   /** 起動して接続できたことを監督役に知らせるファイル（ADR-0009） */
   readyPath: string;
+  /** 監督役がデプロイの結果を残すファイル。deploy/banto-deploy の result_file と同じ場所（ADR-0012） */
+  deployResultPath: string;
   deployRepo?: string;
   claudeExecutable?: string;
 };
@@ -50,6 +52,7 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
     // 番頭の作業ディレクトリをリポジトリの外の動かない場所に置く理由: セッションの記録は作業ディレクトリごとに保存され、同じ場所でないと再開できないため
     main: { cwd: join(stateDir(env), "main"), statePath: join(stateDir(env), "main-state.json") },
     readyPath: join(stateDir(env), "ready.json"),
+    deployResultPath: join(stateDir(env), "deploy-result.json"),
     ...(env.BANTO_DEPLOY_REPO ? { deployRepo: env.BANTO_DEPLOY_REPO } : {}),
     ...(env.BANTO_CLAUDE_EXECUTABLE ? { claudeExecutable: env.BANTO_CLAUDE_EXECUTABLE } : {}),
   };

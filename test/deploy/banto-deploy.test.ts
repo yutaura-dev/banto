@@ -411,6 +411,58 @@ describe("banto-deploy の秘匿値の伏せ方", () => {
   });
 });
 
+function deployResult(): Record<string, unknown> | undefined {
+  try {
+    return JSON.parse(readFileSync(join(state, "deploy-result.json"), "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+describe("banto-deploy が本体に残す結果", () => {
+  it("入れ替えて起動を確かめられたら、deployed と、いま動いている sha を残す", () => {
+    deploy();
+
+    expect(deployResult()).toMatchObject({ sha: NEW_SHA, outcome: "deployed", running: NEW_SHA });
+  });
+
+  it("検査に失敗したら、check-failed と、入れ替えなかった今のリリースの sha を残す", () => {
+    givenPreviousRelease();
+
+    deploy({ FAKE_TEST_FAIL: "1" });
+
+    expect(deployResult()).toMatchObject({ sha: NEW_SHA, outcome: "check-failed", running: OLD_SHA });
+  });
+
+  it("新しいリリースが起動せず前に戻したら、rolled-back と、戻した先の sha を残す", () => {
+    givenPreviousRelease();
+
+    deploy({ FAKE_BROKEN_SHA: NEW_SHA });
+
+    expect(deployResult()).toMatchObject({ sha: NEW_SHA, outcome: "rolled-back", running: OLD_SHA });
+  });
+
+  it("新しいリリースも前のリリースも起動しなければ、broken を残し、動いている sha は空にする", () => {
+    deploy({ FAKE_BROKEN_SHA: NEW_SHA });
+
+    expect(deployResult()).toMatchObject({ sha: NEW_SHA, outcome: "broken", running: "" });
+  });
+
+  it("結果には終わった時刻を ISO 8601 で残す", () => {
+    deploy();
+
+    expect(String(deployResult()?.finishedAt)).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+  });
+
+  it("前のデプロイの結果が残っていても、始めるときに消す", () => {
+    writeFileSync(join(state, "deploy-result.json"), JSON.stringify({ sha: OLD_SHA, outcome: "deployed", running: OLD_SHA }));
+
+    deploy({ FAKE_TERM_DEPLOY: "1" });
+
+    expect(deployResult()).toBeUndefined();
+  });
+});
+
 describe("banto-deploy@.service", () => {
   it("監督役がどこかで止まっても終わらせるよう、起動にかける時間に上限がある", () => {
     const unit = readFileSync(resolve(import.meta.dir, "../../deploy/systemd/banto-deploy@.service"), "utf8");

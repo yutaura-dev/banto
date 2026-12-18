@@ -29,6 +29,14 @@ describe("createDeployHandler", () => {
     expect(result.isError).toBeUndefined();
   });
 
+  it("デプロイを頼んだら、終わると <deploy-report> が届くので主人の声かけを待たなくてよいと番頭に返す", async () => {
+    const { deploy } = setup();
+
+    const result = await deploy({ sha: HEAD });
+
+    expect(JSON.stringify(result.content)).toContain("<deploy-report>");
+  });
+
   it("主人が断ったら、デプロイせずに断られたことを返す", async () => {
     const { deploy, started } = setup({ outcome: { kind: "deny", by: "owner-1" } });
 

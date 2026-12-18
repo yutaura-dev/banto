@@ -63,6 +63,9 @@
 - [ADR-0007: 番頭と手代の受け渡しはプロセスの中で行い、会話の場には記録として残す](decisions/0007-in-process-handoff-between-main-and-worker.md)
 - [ADR-0008: Slack app は番頭と手代で 1 つにする](decisions/0008-single-slack-app.md)
 - [ADR-0009: banto は監督役を通して自分をデプロイし、壊れたら前のリリースに戻す](decisions/0009-self-deploy-with-rollback.md)
+- [ADR-0010: 番頭と手代の承認を auto モードにし、デプロイだけは道具の中で主人に尋ねる](decisions/0010-auto-permission-mode.md)
+- [ADR-0011: 手代の報告に仕込まれた指示への備えは、いまは仕組みを足さない](decisions/0011-no-extra-guard-against-injected-worker-reports.md)
+- [ADR-0012: 番頭は止まらずに次へ進み、デプロイが終わったら自分から動き出す](decisions/0012-main-keeps-going.md)
 
 ## 外部依存
 
