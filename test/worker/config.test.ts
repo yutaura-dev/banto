@@ -18,7 +18,6 @@ describe("loadWorkerConfig", () => {
       workerCwd: "/work",
       maxConcurrency: 3,
       sessionStorePath: "/home/someone/.local/state/banto/worker-sessions.json",
-      claudeCommand: "claude",
     });
   });
 

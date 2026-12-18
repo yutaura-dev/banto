@@ -1,21 +1,32 @@
 import { acceptsMessage } from "./accept";
-import type { ClaudeOutcome, RunnablePlan } from "./claude";
+import type { ApprovalRequest, RunHooks, WorkerOutcome } from "./agent";
+import type { ApprovalBook, ApprovalOutcome } from "./approval";
 import type { WorkerMessage } from "./message";
-import { planRun, type SessionLookup } from "./plan";
+import { planRun, type RunnablePlan, type SessionLookup } from "./plan";
+import type { WorkerEvent } from "./progress";
 import type { WorkQueue } from "./work-queue";
 
 export type SessionStore = SessionLookup & { set(threadId: string, sessionId: string): Promise<void> };
 
+export type ReplyStream = { push(event: WorkerEvent): void; finish(): Promise<void> };
+
+export type ApprovalCard = { settle(outcome: ApprovalOutcome): Promise<void> };
+
 /** 会話の場への出口。Slack などの固有の API は adapter 側に置く。 */
-export type Conversation = { reply(threadId: string, text: string): Promise<void> };
+export type Conversation = {
+  openReply(threadId: string): ReplyStream;
+  postApprovalRequest(threadId: string, request: ApprovalRequest): Promise<ApprovalCard>;
+};
 
 export type WorkerRouterDeps = {
   trustedAuthorIds: ReadonlySet<string>;
   sessions: SessionStore;
   newSessionId: () => string;
-  runClaude: (plan: RunnablePlan, prompt: string) => Promise<ClaudeOutcome>;
+  runWorker: (plan: RunnablePlan, prompt: string, hooks: RunHooks) => Promise<WorkerOutcome>;
   conversation: Conversation;
   queue: WorkQueue;
+  approvals: ApprovalBook;
+  approvalTimeoutMs: number;
 };
 
 export class WorkerRouter {
@@ -30,16 +41,23 @@ export class WorkerRouter {
     if (plan.kind === "start") await this.deps.sessions.set(message.threadId, plan.sessionId);
 
     await this.deps.queue.run(message.threadId, async () => {
-      const outcome = await this.deps.runClaude(plan, message.text).catch(
-        (error: unknown): ClaudeOutcome => ({ ok: false, error: error instanceof Error ? error.message : String(error) }),
-      );
-      await this.deps.conversation.reply(message.threadId, formatOutcome(outcome));
+      const reply = this.deps.conversation.openReply(message.threadId);
+      const outcome = await this.deps
+        .runWorker(plan, message.text, {
+          onEvent: (event) => reply.push(event),
+          askApproval: (request, signal) => this.askOwner(message.threadId, request, signal),
+        })
+        .catch((error: unknown): WorkerOutcome => ({ ok: false, error: error instanceof Error ? error.message : String(error) }));
+      if (!outcome.ok) reply.push({ kind: "text", text: `手代が失敗しました: ${outcome.error}` });
+      await reply.finish();
     });
   }
-}
 
-function formatOutcome(outcome: ClaudeOutcome): string {
-  if (!outcome.ok) return `手代が失敗しました: ${outcome.error}`;
-  if (outcome.deniedTools.length === 0) return outcome.text;
-  return `${outcome.text}\n\n（承認が要るため実行されなかった操作: ${outcome.deniedTools.join(", ")}）`;
+  private async askOwner(threadId: string, request: ApprovalRequest, signal: AbortSignal): Promise<ApprovalOutcome> {
+    const card = await this.deps.conversation.postApprovalRequest(threadId, request);
+    const outcome = await this.deps.approvals.wait(request.id, { timeoutMs: this.deps.approvalTimeoutMs, signal });
+    // 判断をカードに残す理由: 押せるボタンが残ると二重の操作を招き、誰がどう判断したかの記録も残らないため。
+    await card.settle(outcome);
+    return outcome;
+  }
 }

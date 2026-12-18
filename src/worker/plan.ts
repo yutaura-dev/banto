@@ -5,6 +5,8 @@ export type RunPlan =
   | { kind: "resume"; sessionId: string }
   | { kind: "ignore"; reason: "unknown-thread" };
 
+export type RunnablePlan = Exclude<RunPlan, { kind: "ignore" }>;
+
 export type SessionLookup = { get(threadId: string): string | undefined };
 
 export function planRun(message: WorkerMessage, sessions: SessionLookup, newSessionId: () => string): RunPlan {

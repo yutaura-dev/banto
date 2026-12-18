@@ -6,7 +6,6 @@ export type WorkerConfig = {
   workerCwd: string;
   maxConcurrency: number;
   sessionStorePath: string;
-  claudeCommand: string;
 };
 
 type Env = Record<string, string | undefined>;
@@ -36,7 +35,6 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
     workerCwd: required("BANTO_WORKER_CWD"),
     maxConcurrency: parseMaxConcurrency(env.BANTO_WORKER_MAX_CONCURRENCY),
     sessionStorePath: join(stateDir(env), "worker-sessions.json"),
-    claudeCommand: env.BANTO_CLAUDE_COMMAND || "claude",
   };
 }
 

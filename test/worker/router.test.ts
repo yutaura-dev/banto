@@ -1,6 +1,9 @@
 import { describe, expect, it } from "bun:test";
-import type { ClaudeOutcome, RunnablePlan } from "../../src/worker/claude";
+import type { ApprovalRequest, RunHooks, WorkerOutcome } from "../../src/worker/agent";
+import { ApprovalBook, type ApprovalOutcome } from "../../src/worker/approval";
 import type { WorkerMessage } from "../../src/worker/message";
+import type { RunnablePlan } from "../../src/worker/plan";
+import type { WorkerEvent } from "../../src/worker/progress";
 import { WorkerRouter } from "../../src/worker/router";
 import { WorkQueue } from "../../src/worker/work-queue";
 
@@ -10,33 +13,50 @@ function message(overrides: Partial<WorkerMessage> = {}): WorkerMessage {
   return { threadId: "thread-1", authorId: OWNER, text: "調べて", startsThread: true, ...overrides };
 }
 
-function setup(outcome: ClaudeOutcome | Error = { ok: true, text: "終わりました", deniedTools: [] }) {
+type Behavior = (hooks: RunHooks) => Promise<WorkerOutcome>;
+
+function setup(behavior: Behavior = async () => ({ ok: true }), approvalTimeoutMs = 1_000) {
   const sessions = new Map<string, string>();
   const runs: { plan: RunnablePlan; prompt: string }[] = [];
-  const replies: { threadId: string; text: string }[] = [];
+  const replies: { threadId: string; events: WorkerEvent[]; finished: boolean }[] = [];
+  const cards: { threadId: string; request: ApprovalRequest; settled?: ApprovalOutcome }[] = [];
+  const approvals = new ApprovalBook(new Set([OWNER]));
   const router = new WorkerRouter({
     trustedAuthorIds: new Set([OWNER]),
     sessions: { get: (id) => sessions.get(id), set: async (id, s) => void sessions.set(id, s) },
     newSessionId: () => "session-new",
-    runClaude: async (plan, prompt) => {
+    runWorker: async (plan, prompt, hooks) => {
       runs.push({ plan, prompt });
-      if (outcome instanceof Error) throw outcome;
-      return outcome;
+      return behavior(hooks);
     },
-    conversation: { reply: async (threadId, text) => void replies.push({ threadId, text }) },
+    conversation: {
+      openReply: (threadId) => {
+        const reply = { threadId, events: [] as WorkerEvent[], finished: false };
+        replies.push(reply);
+        return { push: (event) => void reply.events.push(event), finish: async () => void (reply.finished = true) };
+      },
+      postApprovalRequest: async (threadId, request) => {
+        const card: (typeof cards)[number] = { threadId, request };
+        cards.push(card);
+        return { settle: async (outcome) => void (card.settled = outcome) };
+      },
+    },
     queue: new WorkQueue(3),
+    approvals,
+    approvalTimeoutMs,
   });
-  return { router, sessions, runs, replies };
+  return { router, sessions, runs, replies, cards, approvals };
 }
 
+const ask = (hooks: RunHooks) => hooks.askApproval({ id: "a-1", toolName: "Write", input: { file_path: "a.txt" } }, new AbortController().signal);
+
 describe("WorkerRouter", () => {
-  it("主人がスレッドを始めると、新しいセッションで手代が動き、結果がそのスレッドに返る", async () => {
-    const { router, runs, replies } = setup();
+  it("主人がスレッドを始めると、新しいセッションで手代が動く", async () => {
+    const { router, runs } = setup();
 
     await router.handle(message({ text: "README を読んで" }));
 
     expect(runs).toEqual([{ plan: { kind: "start", sessionId: "session-new" }, prompt: "README を読んで" }]);
-    expect(replies).toEqual([{ threadId: "thread-1", text: "終わりました" }]);
   });
 
   it("始めたスレッドとセッションの対応を覚える", async () => {
@@ -56,52 +76,103 @@ describe("WorkerRouter", () => {
     expect(runs).toEqual([{ plan: { kind: "resume", sessionId: "session-1" }, prompt: "続けて" }]);
   });
 
-  it("主人以外の投稿では手代を動かさず、返信もしない", async () => {
+  it("主人以外の投稿や、対応の無いスレッドへの返信では手代を動かさない", async () => {
     const { router, runs, replies } = setup();
 
     await router.handle(message({ authorId: "someone-else" }));
+    await router.handle(message({ startsThread: false }));
 
     expect(runs).toEqual([]);
     expect(replies).toEqual([]);
   });
 
-  it("対応の無いスレッドへの返信では手代を動かさない", async () => {
-    const { router, runs } = setup();
-
-    await router.handle(message({ startsThread: false }));
-
-    expect(runs).toEqual([]);
-  });
-
-  it("拒否された操作があれば、そのツール名を結果に添える", async () => {
-    const { router, replies } = setup({ ok: true, text: "書けませんでした", deniedTools: ["Write", "Bash"] });
+  it("手代の途中経過を、そのスレッドの返信に流して最後に閉じる", async () => {
+    const { router, replies } = setup(async (hooks) => {
+      hooks.onEvent({ kind: "text", text: "読みます" });
+      hooks.onEvent({ kind: "tool-started", id: "t-1", name: "Read", summary: "{}" });
+      return { ok: true };
+    });
 
     await router.handle(message());
 
-    expect(replies[0]?.text).toContain("書けませんでした");
-    expect(replies[0]?.text).toContain("Write, Bash");
+    expect(replies).toEqual([
+      {
+        threadId: "thread-1",
+        events: [
+          { kind: "text", text: "読みます" },
+          { kind: "tool-started", id: "t-1", name: "Read", summary: "{}" },
+        ],
+        finished: true,
+      },
+    ]);
   });
 
-  it("手代が失敗したら、失敗したことをスレッドに返す", async () => {
-    const { router, replies } = setup({ ok: false, error: "API error" });
+  it("確認が要る操作では、そのスレッドに承認のカードを出し、主人の判断を手代に返す", async () => {
+    const decisions: ApprovalOutcome[] = [];
+    const { router, cards, approvals } = setup(async (hooks) => {
+      const pending = ask(hooks);
+      await Promise.resolve();
+      await Promise.resolve();
+      approvals.decide("a-1", OWNER, "allow");
+      decisions.push(await pending);
+      return { ok: true };
+    });
 
     await router.handle(message());
 
-    expect(replies).toHaveLength(1);
-    expect(replies[0]?.text).toContain("API error");
+    expect(cards.map((card) => [card.threadId, card.request.toolName])).toEqual([["thread-1", "Write"]]);
+    expect(decisions).toEqual([{ kind: "allow", by: OWNER }]);
   });
 
-  it("手代を起動できなかったときも、失敗したことをスレッドに返す", async () => {
-    const { router, replies } = setup(new Error("spawn ENOENT"));
+  it("判断が決まったら、承認のカードにその結果を残す", async () => {
+    const { router, cards, approvals } = setup(async (hooks) => {
+      const pending = ask(hooks);
+      await Promise.resolve();
+      await Promise.resolve();
+      approvals.decide("a-1", OWNER, "deny");
+      await pending;
+      return { ok: true };
+    });
 
     await router.handle(message());
 
-    expect(replies).toHaveLength(1);
-    expect(replies[0]?.text).toContain("spawn ENOENT");
+    expect(cards[0]?.settled).toEqual({ kind: "deny", by: OWNER });
+  });
+
+  it("主人が判断しないまま期限が来たら、期限切れとして手代に返し、カードにも残す", async () => {
+    const decisions: ApprovalOutcome[] = [];
+    const { router, cards } = setup(async (hooks) => {
+      decisions.push(await ask(hooks));
+      return { ok: true };
+    }, 5);
+
+    await router.handle(message());
+
+    expect(decisions).toEqual([{ kind: "expired" }]);
+    expect(cards[0]?.settled).toEqual({ kind: "expired" });
+  });
+
+  it("手代が失敗したら、失敗したことを返信に流す", async () => {
+    const { router, replies } = setup(async () => ({ ok: false, error: "API error" }));
+
+    await router.handle(message());
+
+    expect(replies[0]?.events).toEqual([{ kind: "text", text: "手代が失敗しました: API error" }]);
+    expect(replies[0]?.finished).toBe(true);
+  });
+
+  it("手代を起動できなかったときも、失敗したことを返信に流す", async () => {
+    const { router, replies } = setup(async () => {
+      throw new Error("spawn failed");
+    });
+
+    await router.handle(message());
+
+    expect(replies[0]?.events).toEqual([{ kind: "text", text: "手代が失敗しました: spawn failed" }]);
   });
 
   it("手代が失敗しても、スレッドとセッションの対応は残す", async () => {
-    const { router, sessions } = setup({ ok: false, error: "API error" });
+    const { router, sessions } = setup(async () => ({ ok: false, error: "API error" }));
 
     await router.handle(message());
 

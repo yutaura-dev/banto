@@ -18,9 +18,10 @@
      ▼
 #worker（1 スレッド = 1 セッション）
   router（systemd で常駐）
-     新しい投稿          → claude -p --session-id <新しい ID>
-     スレッドへの返信    → claude -p --resume <ID>
-     承認                → スレッドにボタンを出し、主人が押したときだけ許可
+     新しい投稿          → Agent SDK で新しいセッション（sessionId）
+     スレッドへの返信    → Agent SDK で再開（resume）
+     途中経過            → ツールの進み具合をスレッドにタスクとして流す
+     承認                → スレッドにボタンを出し、主人が押したときだけ許可（canUseTool）
      │  手代の「完了」「相談」だけを番頭に届ける
      ▼
   番頭が自分で返すか、#main で主人に相談する
@@ -33,8 +34,8 @@
 | 領域 | 採用技術 | 採用理由 / 関連 ADR |
 |------|----------|---------------------|
 | 言語 / ランタイム | TypeScript on Bun | [ADR-0003](decisions/0003-typescript-on-bun.md) |
-| 会話の場 | Slack（Socket Mode） | 外向きの接続だけで受け取れ、マシンにポートを開けなくてよい |
-| 頭脳と手足 | Claude Code（`claude -p`、Channels） | サブスクリプションの枠で動く。agent 実行基盤は自作しない（charter） |
+| 会話の場 | Slack（Socket Mode）を Chat SDK（`chat`、`@chat-adapter/slack`）越しに使う | 外向きの接続だけで受け取れ、マシンにポートを開けなくてよい。会話の場の固有の扱いを adapter に任せられる（[ADR-0004](decisions/0004-agent-sdk-and-chat-sdk-for-worker.md)） |
+| 頭脳と手足 | Claude Code（手代は Claude Agent SDK、番頭は Channels） | サブスクリプションの枠で動く。agent 実行基盤は自作しない（charter）。手代には主人のユーザー設定を読ませず、プロジェクトの設定だけを読ませる |
 | データストア | JSON ファイル（スレッドとセッションの対応表のみ。`$XDG_STATE_HOME/banto/worker-sessions.json`） | 件数が少なく、検索も要らないため。一時ファイルへ書いて rename し、途中で落ちても壊れないようにしている |
 | ホスティング | 作者の NixOS マシン（systemd） | |
 | 開発環境 | nix flake + direnv | 版を `flake.lock` で固定し、手元・worktree を揃える |
@@ -60,8 +61,9 @@
 
 | 依存先 | 用途 | リスク |
 |--------|------|--------|
-| Slack（Socket Mode、Web API） | 会話の場 | 仕様変更。Slack 依存は adapter に閉じ込める |
-| Claude Code（`claude -p` / `--resume`） | 手代の実行 | CLI の出力形式やフラグの変更 |
+| Slack（Socket Mode、Web API） | 会話の場 | 仕様変更。Slack 依存は Chat SDK の adapter と起動時の設定に閉じ込める |
+| Chat SDK | 会話の場との接続、途中経過の表示、承認のカード | 変化が速い。banto 側は `Conversation` の型の裏に隠す |
+| Claude Agent SDK | 手代の実行と承認 | 変化が速い。サブスクリプションの扱いが変わると見直しが要る（起動時に `apiKeySource` を確かめ、ログイン以外なら止める） |
 | Claude Code Channels | 番頭への出来事の押し込み | research preview。自作 channel は許可リスト外なので開発用フラグで起動する必要がある |
 
 ## 非機能要件
