@@ -58,13 +58,17 @@ min_secret_length=8
 
 # 形での当てはめより先に、env にある実際の値を伏せる。形だけでは、決まった接頭辞のない秘匿値を取りこぼすため
 redact_env_values() {
-  local text="$1" name value
+  local text="$1" name value length
   # compgen -e を使わない理由: nix の bash は programmable completion なしで作られていて、compgen が無い
   while read -r name; do
     [[ "$name" =~ (TOKEN|KEY|SECRET|PASSWORD) ]] || continue
     value="${!name:-}"
     ((${#value} >= min_secret_length)) || continue
-    text="${text//"$value"/$redacted_mark}"
+    # 前半だけでも伏せる理由: ログの行が値の途中で切れていると、値そのものとは一致せず前半が出てしまうため。
+    # 長い順に置き換えるのは、短い前半を先に伏せて、続きの部分だけが残らないようにするため
+    for ((length = ${#value}; length >= min_secret_length; length--)); do
+      text="${text//"${value:0:length}"/$redacted_mark}"
+    done
   done < <(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p')
   printf '%s' "$text"
 }
@@ -231,6 +235,14 @@ check_log() {
   tail -n "$build_log_lines" "$release.build.log" 2>/dev/null || true
 }
 
+# 書いている途中の検査ログは、改行で終わった行だけを出す。最後の行が秘匿値の途中で切れていると、伏せきれないため
+check_log_so_far() {
+  local line
+  tail -n "$((build_log_lines + 1))" "$release.build.log" 2>/dev/null |
+    while IFS= read -r line; do printf '%s\n' "$line"; done |
+    tail -n "$build_log_lines"
+}
+
 boot_journal() {
   journalctl --user -u "$unit" --since "@$1" --no-pager -o cat 2>/dev/null | tail -n "$journal_lines" || true
 }
@@ -250,7 +262,7 @@ watch_boot() {
 
 progress "🚀 \`$short\` のデプロイを始めました。検査中です（install / 型検査 / テスト）。ログはスレッドに出します"
 mkdir -p "$releases"
-live_start "検査ログ" check_log
+live_start "検査ログ" check_log_so_far
 build_status=0
 build || build_status=$?
 live_finish "$(log_message "検査ログの末尾（全体は $release.build.log）" "$(check_log)")"

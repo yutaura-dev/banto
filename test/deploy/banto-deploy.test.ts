@@ -38,8 +38,10 @@ case "$*" in
 esac
 `,
   bun: `#!/usr/bin/env bash
-if [[ "$1" == "test" && -n "\${FAKE_TEST_OUTPUT:-}" ]]; then printf '%s\\n' "$FAKE_TEST_OUTPUT"; fi
+# FAKE_TEST_PARTIAL は改行なしで同じ printf に続け、書いている途中の行をまねる
+if [[ "$1" == "test" && -n "\${FAKE_TEST_OUTPUT:-}" ]]; then printf '%s\\n%s' "$FAKE_TEST_OUTPUT" "\${FAKE_TEST_PARTIAL:-}"; fi
 if [[ "$1" == "test" && -n "\${FAKE_WAIT_FOR_CHECK_LOG:-}" ]]; then wait-for-live-update "$FAKE_WAIT_FOR_CHECK_LOG" || exit 1; fi
+if [[ "$1" == "test" && -n "\${FAKE_TEST_PARTIAL:-}" ]]; then printf '%s\\n' "\${FAKE_TEST_PARTIAL_REST:-}"; fi
 if [[ "$1" == "test" && -n "\${FAKE_TEST_FAIL:-}" ]]; then echo "(fail) テストが 1 件落ちました"; exit 1; fi
 echo "bun $*"
 `,
@@ -302,6 +304,45 @@ describe("banto-deploy のログの途中経過", () => {
     expect(allTexts).toContain("テスト実行中 token=[伏せました] [伏せました]");
     expect(allTexts).not.toContain("xoxb-1234");
     expect(allTexts).not.toContain("plain-looking-app-secret");
+  });
+
+  it("書いている途中の最後の行は、途中の書き換えに出さない", () => {
+    const result = deploy({
+      BANTO_SLACK_APP_TOKEN: "plain-looking-app-secret",
+      FAKE_TEST_OUTPUT: "テスト実行中",
+      FAKE_TEST_PARTIAL: "接続します plain-l",
+      FAKE_TEST_PARTIAL_REST: "ooking-app-secret",
+      FAKE_WAIT_FOR_CHECK_LOG: "テスト実行中",
+    });
+
+    expect(result.exitCode).toBe(0);
+    const checkLog = threadMessages().find((history) => history.some((text) => text.includes("テスト実行中")));
+    const midway = checkLog?.filter((text) => text.includes("途中")) ?? [];
+    expect(midway.some((text) => text.includes("テスト実行中"))).toBe(true);
+    expect(midway.join("\n")).not.toContain("plain-l");
+    expect(checkLog?.at(-1)).toContain("接続します [伏せました]");
+  });
+});
+
+describe("banto-deploy の秘匿値の伏せ方", () => {
+  it("環境変数の秘匿値は、先頭 8 文字以上が一致する部分も伏せる", () => {
+    deploy({
+      BANTO_SLACK_APP_TOKEN: "plain-looking-app-secret",
+      FAKE_JOURNAL: "途中で切れた値 plain-looking-ap\n",
+    });
+
+    const detail = threadText();
+    expect(detail).not.toContain("plain-looking");
+    expect(detail).toContain("途中で切れた値 [伏せました]");
+  });
+
+  it("先頭 7 文字までしか一致しない部分は伏せない", () => {
+    deploy({
+      BANTO_SLACK_APP_TOKEN: "plain-looking-app-secret",
+      FAKE_JOURNAL: "plain-l だけなら伏せない\n",
+    });
+
+    expect(threadText()).toContain("plain-l だけなら伏せない");
   });
 });
 
