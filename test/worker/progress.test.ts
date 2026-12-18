@@ -28,14 +28,37 @@ describe("ProgressTracker", () => {
     const tracker = new ProgressTracker();
     tracker.read(assistant([{ type: "tool_use", id: "t-1", name: "Read", input: {} }]));
 
-    expect(tracker.read(toolResult("t-1"))).toEqual([{ kind: "tool-finished", id: "t-1", name: "Read", ok: true }]);
-    expect(tracker.read(toolResult("t-1", true))).toEqual([{ kind: "tool-finished", id: "t-1", name: "Read", ok: false }]);
+    expect(tracker.read(toolResult("t-1"))).toContainEqual({ kind: "tool-finished", id: "t-1", name: "Read", ok: true });
+    expect(tracker.read(toolResult("t-1", true))).toContainEqual({ kind: "tool-finished", id: "t-1", name: "Read", ok: false });
   });
 
-  it("推論（thinking）は会話の場に出さない", () => {
+  it("推論（thinking）の中身は会話の場に出さない", () => {
     const tracker = new ProgressTracker();
 
-    expect(tracker.read(assistant([{ type: "thinking", thinking: "..." }]))).toEqual([]);
+    expect(JSON.stringify(tracker.read(assistant([{ type: "thinking", thinking: "秘密の推論" }])))).not.toContain("秘密の推論");
+  });
+
+  it("動き始めたときは、考え中として出す", () => {
+    const tracker = new ProgressTracker();
+
+    expect(tracker.read({ type: "system", subtype: "init" })).toEqual([{ kind: "thinking" }]);
+  });
+
+  it("推論のブロックが届いたら、考え中として出す", () => {
+    const tracker = new ProgressTracker();
+
+    expect(tracker.read(assistant([{ type: "thinking", thinking: "..." }]))).toEqual([{ kind: "thinking" }]);
+  });
+
+  it("呼んだツールの結果がすべてそろったら、次を考え始めたとして考え中を出す", () => {
+    const tracker = new ProgressTracker();
+    tracker.read(assistant([
+      { type: "tool_use", id: "t-1", name: "Read", input: {} },
+      { type: "tool_use", id: "t-2", name: "Grep", input: {} },
+    ]));
+
+    expect(tracker.read(toolResult("t-1"))).toEqual([{ kind: "tool-finished", id: "t-1", name: "Read", ok: true }]);
+    expect(tracker.read(toolResult("t-2"))).toEqual([{ kind: "tool-finished", id: "t-2", name: "Grep", ok: true }, { kind: "thinking" }]);
   });
 
   it("長い入力の要約は切り詰める", () => {
@@ -49,7 +72,7 @@ describe("ProgressTracker", () => {
   it("関係ないメッセージからは何も出さない", () => {
     const tracker = new ProgressTracker();
 
-    expect(tracker.read({ type: "system", subtype: "init" })).toEqual([]);
+    expect(tracker.read({ type: "system", subtype: "status" })).toEqual([]);
     expect(tracker.read({ type: "rate_limit_event" })).toEqual([]);
   });
 });

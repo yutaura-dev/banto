@@ -25,7 +25,7 @@ function fakeQuery(behavior: (turn: Turn) => Promise<unknown[]> = async () => [{
   return { query, calls, turns };
 }
 
-function setup(query: MainSessionDeps["query"], sessionId?: string) {
+function setup(query: MainSessionDeps["query"], sessionId?: string, status?: MainSessionDeps["status"]) {
   const saved: string[] = [];
   const approvals: { toolName: string; threadId: string | undefined }[] = [];
   const session = new MainSession({
@@ -41,6 +41,7 @@ function setup(query: MainSessionDeps["query"], sessionId?: string) {
       approvals.push({ toolName: request.toolName, threadId });
       return { kind: "allow", by: "owner-1" };
     },
+    status,
   });
   return { session, saved, approvals };
 }
@@ -213,6 +214,48 @@ describe("MainSession", () => {
       await first;
 
       expect(session.isRunning()).toBe(false);
+    });
+  });
+
+  describe("動いている様子の表示", () => {
+    function recordingStatus() {
+      const seen: unknown[] = [];
+      return {
+        seen,
+        status: {
+          inputSent: () => void seen.push("input"),
+          observe: (message: unknown) => void seen.push((message as { type: string }).type),
+          ended: () => void seen.push("ended"),
+        },
+      };
+    }
+
+    it("入力を渡したことと、セッションから届いたメッセージを、届いた順に知らせる", async () => {
+      const { query } = fakeQuery(async () => [{ type: "assistant", message: { content: [] } }, { type: "result", subtype: "success" }]);
+      const { seen, status } = recordingStatus();
+      const { session } = setup(query, undefined, status);
+
+      const running = session.run();
+      session.push("調べて", "thread-1");
+      await until(() => seen.includes("result"));
+      session.stop();
+      await running;
+
+      expect(seen).toEqual(["system", "input", "assistant", "result", "ended"]);
+    });
+
+    it("セッションが途中で終わったときも、終わったことを知らせる", async () => {
+      const { query } = fakeQuery(async () => {
+        throw new Error("crashed");
+      });
+      const { seen, status } = recordingStatus();
+      const { session } = setup(query, undefined, status);
+
+      const running = session.run();
+      session.push("一つ目", "thread-1");
+      await running;
+
+      expect(seen.at(-1)).toBe("ended");
     });
   });
 });
