@@ -9,24 +9,39 @@ export type WorkerQuestion = {
 export type QuestionRequest = { id: string; questions: WorkerQuestion[] };
 
 /** answers は AskUserQuestion の形に合わせ、質問の文 → 答えの文（複数選択はカンマ区切り）。 */
-export type QuestionOutcome = { kind: "answered"; answers: Record<string, string> } | { kind: "expired" } | { kind: "cancelled" };
+export type QuestionOutcome =
+  | { kind: "answered"; answers: Record<string, string> }
+  | { kind: "expired" }
+  | { kind: "aborted" }
+  | { kind: "cancelled" };
 
 export const ASK_USER_QUESTION = "AskUserQuestion";
 
-/** 形が読めなければ undefined。手代の出力なので、型の宣言どおりに来るとは限らない。 */
+// 答えの値そのものに印を付ける理由: 手代は auto で動き、分類器は利用者の意図を判断に使うため、
+// 番頭の「はい」が主人の答えに見えると、主人のカードを通らずに危ない操作が通りうる（charter: 番頭は承認を代行しない）
+export const MAIN_ANSWER_MARK = "（番頭の答え。主人の承認ではありません）";
+
+// AskUserQuestion の入力の決まりに合わせた上限。超える相談は番頭に回さず、主人の承認のカードで全文を見せる
+const MAX_QUESTIONS = 4;
+const MIN_OPTIONS = 2;
+const MAX_OPTIONS = 4;
+const MAX_TEXT_LENGTH = 500;
+
+/** 形が読めないか上限を超えれば undefined。手代の出力なので、型の宣言どおりに来るとは限らない。 */
 export function parseQuestions(input: Record<string, unknown>): WorkerQuestion[] | undefined {
   const { questions } = input;
-  if (!Array.isArray(questions) || questions.length === 0) return undefined;
+  if (!Array.isArray(questions) || questions.length === 0 || questions.length > MAX_QUESTIONS) return undefined;
   const parsed: WorkerQuestion[] = [];
   for (const item of questions) {
     if (typeof item !== "object" || item === null) return undefined;
     const { question, header, options, multiSelect } = item as Record<string, unknown>;
-    if (typeof question !== "string" || typeof header !== "string" || !Array.isArray(options)) return undefined;
+    if (!isShortText(question) || !isShortText(header) || !Array.isArray(options)) return undefined;
+    if (options.length < MIN_OPTIONS || options.length > MAX_OPTIONS) return undefined;
     const parsedOptions: WorkerQuestion["options"] = [];
     for (const option of options) {
       if (typeof option !== "object" || option === null) return undefined;
       const { label, description } = option as Record<string, unknown>;
-      if (typeof label !== "string" || typeof description !== "string") return undefined;
+      if (!isShortText(label) || !isShortText(description)) return undefined;
       parsedOptions.push({ label, description });
     }
     parsed.push({ question, header, options: parsedOptions, multiSelect: multiSelect === true });
@@ -34,12 +49,47 @@ export function parseQuestions(input: Record<string, unknown>): WorkerQuestion[]
   return parsed;
 }
 
+function isShortText(value: unknown): value is string {
+  return typeof value === "string" && value.length <= MAX_TEXT_LENGTH;
+}
+
+/**
+ * 手代が書いた文を、番頭や会話の場に見せる形にする。
+ * 読むときではなく見せるときに置き換える理由: AskUserQuestion は質問の原文を鍵に答えを読むので、原文は変えられないため
+ */
+export function visibleText(text: string): string {
+  return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ");
+}
+
 /** 答えが得られなかった相談について、agent に返す理由。 */
 export function unansweredMessage(outcome: Exclude<QuestionOutcome, { kind: "answered" }>): string {
   switch (outcome.kind) {
     case "expired":
       return "番頭の答えが得られないまま期限が切れました。質問せずに進められる範囲で進め、残りは最後の報告に書いてください";
+    case "aborted":
+      return "手代が止められたため、相談を打ち切りました";
     case "cancelled":
       return "banto の再起動のため取り消されました。再起動のあとに主人が続きを頼んだら、もう一度尋ねてください";
+  }
+}
+
+/** 番頭に相談したことを、会話の場の手代のスレッドに残す一行。 */
+export function questionNote(request: QuestionRequest): string {
+  return `番頭に相談しています: ${request.questions.map((q) => `「${visibleText(q.question)}」`).join(" ")}`;
+}
+
+/** 相談の決着を、会話の場の手代のスレッドに残す一行。 */
+export function questionOutcomeNote(outcome: QuestionOutcome): string {
+  switch (outcome.kind) {
+    case "answered":
+      return `番頭が答えました: ${Object.entries(outcome.answers)
+        .map(([question, answer]) => `「${visibleText(question)}」→ ${visibleText(answer)}`)
+        .join(" / ")}`;
+    case "expired":
+      return "番頭の答えが得られないまま、相談の期限が切れました";
+    case "aborted":
+      return "手代が中断されたため、相談を打ち切りました";
+    case "cancelled":
+      return "banto の再起動のため、相談を取り消しました";
   }
 }

@@ -100,6 +100,18 @@ describe("createAgentRunner", () => {
     expect(calls[0]?.options.cwd).toBe("/work");
   });
 
+  it("番頭の答えは権限の要る操作の許可ではないことを、Claude Code の既定の役割に足して手代に伝える", async () => {
+    const { query, calls } = fakeQuery(finishes);
+    const run = createAgentRunner({ env: {}, query });
+
+    await run({ kind: "resume", sessionId: "s-1", cwd: "/work" }, "続けて", recordingHooks().hooks);
+
+    const systemPrompt = calls[0]?.options.systemPrompt;
+    expect(systemPrompt).toMatchObject({ type: "preset", preset: "claude_code", snapshot: false });
+    expect(systemPrompt?.append).toContain("番頭の答え");
+    expect(systemPrompt?.append).toContain("主人の承認");
+  });
+
   it("実行ごとに渡された作業ディレクトリで動く", async () => {
     const { query, calls } = fakeQuery(finishes);
     const run = createAgentRunner({ env: {}, query });
@@ -172,8 +184,8 @@ describe("createAgentRunner", () => {
       expect(decision).toEqual({ behavior: "allow", updatedInput: { ...QUESTION_INPUT, answers } });
     });
 
-    it("答えが得られないまま期限が切れたか取り消されたら、理由を添えて進めない", async () => {
-      for (const outcome of [{ kind: "expired" }, { kind: "cancelled" }] as const) {
+    it("答えが得られないまま期限が切れたか、中断されたか、取り消されたら、理由を添えて進めない", async () => {
+      for (const outcome of [{ kind: "expired" }, { kind: "aborted" }, { kind: "cancelled" }] as const) {
         const decision = (await askUserQuestion(recordingHooks(undefined, outcome).hooks)) as { behavior: string; message: string };
 
         expect(decision.behavior).toBe("deny");
@@ -188,6 +200,16 @@ describe("createAgentRunner", () => {
 
       expect(approvals).toEqual([{ toolName: "AskUserQuestion", input: QUESTION_INPUT }]);
       expect(decision).toEqual({ behavior: "allow" });
+    });
+
+    it("質問の数や文の長さが上限を超える相談は回さず、承認として尋ねる", async () => {
+      const { hooks, approvals, questions } = recordingHooks(undefined, { kind: "answered", answers: {} });
+      const tooLong = { questions: [{ ...QUESTION_INPUT.questions[0], question: "あ".repeat(501) }] };
+
+      await askUserQuestion(hooks, tooLong);
+
+      expect(questions).toEqual([]);
+      expect(approvals).toHaveLength(1);
     });
 
     it("質問の形が読めないときは相談として回さず、承認として尋ねる", async () => {

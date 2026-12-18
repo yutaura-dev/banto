@@ -8,7 +8,7 @@
 
 ## 現在のフェーズ
 
-**M3（番頭から手代へ）** — 自己デプロイ（[ADR-0009](decisions/0009-self-deploy-with-rollback.md)）を入れたので M3 に戻った。番頭が `delegate` で手代に頼み、完了・承認待ち・相談（`AskUserQuestion`）が番頭に届き、番頭が `answer` で相談に答えられるところまでできた。主人が #worker で直接始めた手代の相談は、まだ承認のカードとして出る。
+**M3（番頭から手代へ）** — 自己デプロイ（[ADR-0009](decisions/0009-self-deploy-with-rollback.md)）を入れたので M3 に戻った。番頭が `delegate` で手代に頼み、完了・承認待ち・相談（`AskUserQuestion`）が番頭に届き、番頭が `answer` で相談に答えられるところまでできた。主人が #worker で直接始めたか直接返信して続けた手代の相談と、番頭のセッションが止まっているあいだの相談は、承認のカードとして出る。
 
 ## MVP 定義
 

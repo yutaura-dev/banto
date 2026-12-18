@@ -62,7 +62,10 @@ async function askOwner(where: ChatConversation, threadId: string, request: Appr
 
 const mainChannelId = `slack:${config.slack.mainChannelId}`;
 const workerChannelId = `slack:${config.slack.channelId}`;
-const delegatedWorkers = new DelegatedWorkers((text) => mainSession.push(text, mainChannelId));
+const delegatedWorkers = new DelegatedWorkers({
+  push: (text) => mainSession.push(text, mainChannelId),
+  isMainRunning: () => mainSession.isRunning(),
+});
 
 const router = new WorkerRouter({
   trustedAuthorIds,
@@ -128,8 +131,8 @@ const bantoTools = createSdkMcpServer({
     ),
     tool(
       "answer",
-      "<worker-question> で届いた手代の相談に答える。question_id はその相談の ID、answers は質問の番号の順に並べた答え（選択肢のラベルか、自由な文。複数選べる質問はカンマ区切り）",
-      { question_id: z.string(), answers: z.array(z.string()) },
+      "<worker-question> で届いた手代の相談に答える。thread_id と question_id はその相談の囲みにあるもの、answers は質問の番号の順に並べた答え（選択肢のラベルか、自由な文。複数選べる質問はカンマ区切り）",
+      { thread_id: z.string(), question_id: z.string(), answers: z.array(z.string()) },
       delegatedWorkers.answer,
     ),
     ...(deploy === undefined
@@ -147,7 +150,9 @@ const mainSession = new MainSession({
   mcpServers: { banto: bantoTools },
   // deploy も入れる理由: deploy は道具の中で主人に尋ねるので、SDK の側でも尋ねるとカードが 2 枚出て、分類器に断られることもあるため
   // delegate を入れる理由: 依頼そのものは手代を始めるだけで、手代の操作はそれぞれ手代のスレッドで承認を通るため
-  // answer を入れる理由: 相談への答えは手代の操作を許すものではなく（ADR-0007）、答えを受けた手代の操作も手代のスレッドで承認を通るため
+  // answer を入れる理由: 相談への答えは手代の操作を許すものではないため（ADR-0007）。
+  // 手代は auto で動き、分類器が通した操作は主人のカードを通らないので、答えの値と手代の役割の文で「主人の承認ではない」と示している
+  // （MAIN_ANSWER_MARK、WORKER_INSTRUCTIONS）
   allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__deploy", "mcp__banto__delegate", "mcp__banto__answer"],
   appendSystemPrompt: MAIN_INSTRUCTIONS,
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),

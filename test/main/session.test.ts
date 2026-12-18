@@ -164,4 +164,42 @@ describe("MainSession", () => {
     expect(outcome).toEqual({ kind: "failed", error: "crashed" });
     expect(calls[1]?.resume).toBe("session-new");
   });
+
+  describe("動いているか", () => {
+    it("サブスクリプションのログインで動き始めてから止まるまでのあいだだけ、動いていると答える", async () => {
+      const { query } = fakeQuery();
+      const { session, saved } = setup(query);
+      expect(session.isRunning()).toBe(false);
+
+      const running = session.run();
+      await until(() => saved.length > 0);
+      expect(session.isRunning()).toBe(true);
+      session.stop();
+      await running;
+
+      expect(session.isRunning()).toBe(false);
+    });
+
+    it("サブスクリプションのログイン以外で断ったセッションは、動いていると答えない", async () => {
+      const { query } = fakeQuery(undefined, INIT("session-new", "ANTHROPIC_API_KEY"));
+      const { session } = setup(query);
+
+      await session.run();
+
+      expect(session.isRunning()).toBe(false);
+    });
+
+    it("セッションが途中で終わり、再開を待っているあいだは、動いていると答えない", async () => {
+      const { query } = fakeQuery(async () => {
+        throw new Error("crashed");
+      });
+      const { session } = setup(query);
+
+      const first = session.run();
+      session.push("一つ目", "thread-1");
+      await first;
+
+      expect(session.isRunning()).toBe(false);
+    });
+  });
 });

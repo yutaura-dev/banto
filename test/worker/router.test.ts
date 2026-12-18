@@ -350,10 +350,16 @@ describe("WorkerRouter", () => {
 
   describe("相談", () => {
     const request: QuestionRequest = { id: "q-1", questions: [{ question: "どちら？", header: "Which", options: [], multiSelect: false }] };
+    const answered: QuestionOutcome = { kind: "answered", answers: { "どちら？": "A" } };
 
-    it("手代の相談は、そのスレッドと承認と同じ期限を添えて回し、答えを手代に返す", async () => {
+    async function delegated(router: WorkerRouter, threadId = "thread-9"): Promise<void> {
+      const accepted = router.delegate(threadId, { org: "some-org", repo: "some-repo" }, "調べて");
+      if (!accepted.ok) throw new Error(accepted.error);
+      await accepted.done;
+    }
+
+    it("番頭が頼んだ run の相談は、そのスレッドと承認と同じ期限を添えて回し、答えを手代に返す", async () => {
       const outcomes: (QuestionOutcome | undefined)[] = [];
-      const answered: QuestionOutcome = { kind: "answered", answers: { "どちら？": "A" } };
       const { router, cards, questionCalls } = setup(
         async (hooks) => {
           outcomes.push(await hooks.askQuestion(request, new AbortController().signal));
@@ -363,10 +369,10 @@ describe("WorkerRouter", () => {
         async () => answered,
       );
 
-      await router.handle(message());
+      await delegated(router);
 
       expect(questionCalls.map(({ threadId, request, timeoutMs }) => ({ threadId, request, timeoutMs }))).toEqual([
-        { threadId: "thread-1", request, timeoutMs: 1_234 },
+        { threadId: "thread-9", request, timeoutMs: 1_234 },
       ]);
       expect(outcomes).toEqual([answered]);
       expect(cards).toEqual([]);
@@ -379,9 +385,106 @@ describe("WorkerRouter", () => {
         return { ok: true, result: "" };
       });
 
-      await router.handle(message());
+      await delegated(router);
 
       expect(outcomes).toStrictEqual([undefined]);
+    });
+
+    it("主人が #worker で始めた run の相談は、回す先に渡さず、承認のカードになる", async () => {
+      const { router, cards, questionCalls } = setup(
+        async (hooks) => {
+          if ((await hooks.askQuestion(request, new AbortController().signal)) === undefined) await ask(hooks);
+          return { ok: true, result: "" };
+        },
+        5,
+        async () => answered,
+      );
+
+      await router.handle(message());
+
+      expect(questionCalls).toEqual([]);
+      expect(cards).toHaveLength(1);
+    });
+
+    it("番頭が頼んだスレッドでも、主人が直接続けた run の相談はカードになる", async () => {
+      const { router, cards, questionCalls } = setup(
+        async (hooks) => {
+          if ((await hooks.askQuestion(request, new AbortController().signal)) === undefined) await ask(hooks);
+          return { ok: true, result: "" };
+        },
+        5,
+        async () => answered,
+      );
+      await delegated(router, "thread-9");
+
+      await router.handle(message({ threadId: "thread-9", startsThread: false, text: "続けて" }));
+
+      expect(questionCalls.map(({ threadId }) => threadId)).toEqual(["thread-9"]);
+      expect(cards).toHaveLength(1);
+    });
+
+    it("番頭に回した相談は、来たこと・番頭の答えの中身・決着を、スレッドに一行ずつ残す", async () => {
+      const { router, replies } = setup(
+        async (hooks) => {
+          await hooks.askQuestion(request, new AbortController().signal);
+          return { ok: true, result: "" };
+        },
+        1_000,
+        async () => answered,
+      );
+
+      await delegated(router);
+
+      const notes = replies.map((reply) => reply.events.map((event) => (event.kind === "text" ? event.text : "")).join(""));
+      expect(notes).toHaveLength(2);
+      expect(notes[0]).toContain("番頭に相談");
+      expect(notes[0]).toContain("どちら？");
+      expect(notes[1]).toContain("番頭が答えました");
+      expect(notes[1]).toContain("A");
+      for (const note of notes) expect(note).not.toContain("\n");
+    });
+
+    it("答えが得られずに閉じた相談は、その決着をスレッドに残す", async () => {
+      for (const [outcome, phrase] of [
+        [{ kind: "expired" }, "期限"],
+        [{ kind: "aborted" }, "中断"],
+        [{ kind: "cancelled" }, "再起動"],
+      ] as const) {
+        const { router, replies } = setup(
+          async (hooks) => {
+            await hooks.askQuestion(request, new AbortController().signal);
+            return { ok: true, result: "" };
+          },
+          1_000,
+          async () => outcome,
+        );
+
+        await delegated(router);
+
+        expect(JSON.stringify(replies[1]?.events)).toContain(phrase);
+      }
+    });
+
+    it("相談を待つ前に、開いていた返信を閉じる", async () => {
+      let answer: (outcome: QuestionOutcome) => void = () => {};
+      const { router, replies, questionCalls } = setup(
+        async (hooks) => {
+          hooks.onEvent({ kind: "text", text: "迷っています" });
+          await hooks.askQuestion(request, new AbortController().signal);
+          return { ok: true, result: "" };
+        },
+        1_000,
+        () => new Promise((resolve) => (answer = resolve)),
+      );
+
+      const running = delegated(router);
+      for (let attempt = 0; attempt < 100 && questionCalls.length === 0; attempt++) await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      const finishedWhileWaiting = replies[0]?.finished;
+      answer(answered);
+      await running;
+
+      expect(finishedWhileWaiting).toBe(true);
     });
   });
 
