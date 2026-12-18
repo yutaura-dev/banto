@@ -62,7 +62,10 @@ async function askOwner(where: ChatConversation, threadId: string, request: Appr
 
 const mainChannelId = `slack:${config.slack.mainChannelId}`;
 const workerChannelId = `slack:${config.slack.channelId}`;
-const delegatedWorkers = new DelegatedWorkers((text) => mainSession.push(text, mainChannelId));
+const delegatedWorkers = new DelegatedWorkers({
+  push: (text) => mainSession.push(text, mainChannelId),
+  isMainRunning: () => mainSession.isRunning(),
+});
 
 const router = new WorkerRouter({
   trustedAuthorIds,

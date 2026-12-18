@@ -3,6 +3,12 @@ import type { QuestionDesk, WorkerObserver } from "../worker/router";
 import { escape } from "./prompt";
 import type { ToolResult } from "./tools";
 
+export type DelegatedWorkersDeps = {
+  push: (text: string) => void;
+  /** 番頭のセッションが動いているか。止まっているあいだに届いた相談は、番頭に回さない */
+  isMainRunning: () => boolean;
+};
+
 type PendingQuestion = { questions: WorkerQuestion[]; finish: (outcome: QuestionOutcome) => void };
 
 /**
@@ -14,7 +20,14 @@ export class DelegatedWorkers {
   // 番頭に渡した相談だけをここに置く理由: answer の道具で答えられるのを、番頭が受け取った相談に限るため
   private readonly pending = new Map<string, PendingQuestion>();
 
-  constructor(private readonly push: (text: string) => void) {}
+  private readonly push: (text: string) => void;
+  private readonly isMainRunning: () => boolean;
+  private cancelled = false;
+
+  constructor(deps: DelegatedWorkersDeps) {
+    this.push = deps.push;
+    this.isMainRunning = deps.isMainRunning;
+  }
 
   track(threadId: string): void {
     this.delegated.add(threadId);
@@ -35,6 +48,10 @@ export class DelegatedWorkers {
   readonly questions: QuestionDesk = {
     ask: (threadId, request, { timeoutMs, signal }) => {
       if (!this.delegated.has(threadId)) return undefined;
+      // 取り消しを先に見る理由: 再起動の途中に番頭へ回すと、答えられない相談が番頭のセッションに残るため
+      if (this.cancelled) return Promise.resolve({ kind: "cancelled" });
+      // 止まっている番頭に回さない理由: 番頭は答えられず、手代は期限まで黙って止まるため。主人のカードなら主人が答えられる
+      if (!this.isMainRunning()) return undefined;
       const outcome = this.wait(request, timeoutMs, signal);
       this.push(formatQuestion(threadId, request));
       return outcome;
@@ -57,6 +74,7 @@ export class DelegatedWorkers {
 
   /** banto を止めるときに、待っている相談をすべて取り消す。 */
   cancelQuestions(): void {
+    this.cancelled = true;
     for (const { finish } of [...this.pending.values()]) finish({ kind: "cancelled" });
   }
 

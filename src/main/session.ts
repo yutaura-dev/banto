@@ -55,6 +55,7 @@ export class MainSession {
   private sessionId: string | undefined;
   private currentThreadId: string | undefined;
   private current: { closed: boolean; abortController: AbortController } | undefined;
+  private running = false;
 
   constructor(private readonly deps: MainSessionDeps) {
     this.sessionId = deps.state.sessionId;
@@ -63,6 +64,11 @@ export class MainSession {
   push(text: string, threadId: string): void {
     this.queue.push({ text, threadId });
     this.wake?.();
+  }
+
+  /** ログインを確かめて動き始めてから、終わるまでのあいだだけ真。断ったときと、再開を待っているあいだは偽。 */
+  isRunning(): boolean {
+    return this.running;
   }
 
   stop(): void {
@@ -85,6 +91,7 @@ export class MainSession {
           run.abortController.abort();
           return { kind: "refused", error: `サブスクリプションのログイン以外で動き始めたため止めました（apiKeySource: ${String(apiKeySource)}）` };
         }
+        this.running = true;
         if (typeof session_id === "string" && session_id !== this.sessionId) {
           this.sessionId = session_id;
           await this.deps.state.saveSessionId(session_id);
@@ -94,6 +101,7 @@ export class MainSession {
     } catch (error) {
       return { kind: "failed", error: error instanceof Error ? error.message : String(error) };
     } finally {
+      this.running = false;
       run.closed = true;
       this.wake?.();
       if (this.current === run) this.current = undefined;

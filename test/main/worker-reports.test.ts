@@ -5,9 +5,9 @@ import { MAIN_ANSWER_MARK, type QuestionRequest } from "../../src/worker/questio
 const DELEGATED = "slack:C-worker:1.0";
 const OWNER_STARTED = "slack:C-worker:2.0";
 
-function setup() {
+function setup({ mainRunning = true }: { mainRunning?: boolean } = {}) {
   const pushed: string[] = [];
-  const workers = new DelegatedWorkers((text) => void pushed.push(text));
+  const workers = new DelegatedWorkers({ push: (text) => void pushed.push(text), isMainRunning: () => mainRunning });
   workers.track(DELEGATED);
   return { workers, pushed };
 }
@@ -109,6 +109,24 @@ describe("DelegatedWorkers", () => {
       expect(pushed).toEqual([]);
     });
 
+    it("番頭のセッションが止まっていれば、相談は受け取らずカードに回し、番頭にも渡さない", () => {
+      const { workers, pushed } = setup({ mainRunning: false });
+
+      expect(workers.questions.ask(DELEGATED, request, waitLong())).toBeUndefined();
+      expect(pushed).toEqual([]);
+    });
+
+    it("cancelQuestions のあとの ask はすぐ取り消しを返し、番頭には渡さない", async () => {
+      const { workers, pushed } = setup();
+      workers.cancelQuestions();
+
+      const outcome = await workers.questions.ask(DELEGATED, request, waitLong());
+
+      expect(outcome).toEqual({ kind: "cancelled" });
+      expect(pushed).toEqual([]);
+      expect((await workers.answer({ question_id: "q-1", answers: ["B", "テスト"] })).isError).toBe(true);
+    });
+
     it("番頭が質問の順に答えると、質問の文ごとの答えとして手代に返す", async () => {
       const { workers } = setup();
       const pending = workers.questions.ask(DELEGATED, request, waitLong());
@@ -126,7 +144,7 @@ describe("DelegatedWorkers", () => {
       await workers.answer({ question_id: "q-1", answers: ["B", "テスト"] });
 
       const outcome = await pending;
-      if (outcome.kind !== "answered") throw new Error("答えが返っていません");
+      if (outcome?.kind !== "answered") throw new Error("答えが返っていません");
       for (const value of Object.values(outcome.answers)) expect(value).toContain("主人の承認ではありません");
     });
 
