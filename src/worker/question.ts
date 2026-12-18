@@ -1,0 +1,45 @@
+/** 手代の相談のうち、答える側に見せる 1 問。Agent SDK の AskUserQuestion の入力から読む。 */
+export type WorkerQuestion = {
+  question: string;
+  header: string;
+  options: { label: string; description: string }[];
+  multiSelect: boolean;
+};
+
+export type QuestionRequest = { id: string; questions: WorkerQuestion[] };
+
+/** answers は AskUserQuestion の形に合わせ、質問の文 → 答えの文（複数選択はカンマ区切り）。 */
+export type QuestionOutcome = { kind: "answered"; answers: Record<string, string> } | { kind: "expired" } | { kind: "cancelled" };
+
+export const ASK_USER_QUESTION = "AskUserQuestion";
+
+/** 形が読めなければ undefined。手代の出力なので、型の宣言どおりに来るとは限らない。 */
+export function parseQuestions(input: Record<string, unknown>): WorkerQuestion[] | undefined {
+  const { questions } = input;
+  if (!Array.isArray(questions) || questions.length === 0) return undefined;
+  const parsed: WorkerQuestion[] = [];
+  for (const item of questions) {
+    if (typeof item !== "object" || item === null) return undefined;
+    const { question, header, options, multiSelect } = item as Record<string, unknown>;
+    if (typeof question !== "string" || typeof header !== "string" || !Array.isArray(options)) return undefined;
+    const parsedOptions: WorkerQuestion["options"] = [];
+    for (const option of options) {
+      if (typeof option !== "object" || option === null) return undefined;
+      const { label, description } = option as Record<string, unknown>;
+      if (typeof label !== "string" || typeof description !== "string") return undefined;
+      parsedOptions.push({ label, description });
+    }
+    parsed.push({ question, header, options: parsedOptions, multiSelect: multiSelect === true });
+  }
+  return parsed;
+}
+
+/** 答えが得られなかった相談について、agent に返す理由。 */
+export function unansweredMessage(outcome: Exclude<QuestionOutcome, { kind: "answered" }>): string {
+  switch (outcome.kind) {
+    case "expired":
+      return "番頭の答えが得られないまま期限が切れました。質問せずに進められる範囲で進め、残りは最後の報告に書いてください";
+    case "cancelled":
+      return "banto の再起動のため取り消されました。再起動のあとに主人が続きを頼んだら、もう一度尋ねてください";
+  }
+}

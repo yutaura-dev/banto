@@ -2,17 +2,20 @@ import { denialMessage, type ApprovalOutcome } from "./approval";
 import { workerEnv } from "./env";
 import type { WorkerRun } from "./plan";
 import { ProgressTracker, type WorkerEvent } from "./progress";
+import { ASK_USER_QUESTION, parseQuestions, unansweredMessage, type QuestionOutcome, type QuestionRequest } from "./question";
 
 export type ApprovalRequest = { id: string; toolName: string; input: Record<string, unknown> };
 
 export type RunHooks = {
   onEvent: (event: WorkerEvent) => void;
   askApproval: (request: ApprovalRequest, signal: AbortSignal) => Promise<ApprovalOutcome>;
+  /** 相談を答える側に回す。回す先が無ければ undefined を返し、承認として尋ねる。 */
+  askQuestion: (request: QuestionRequest, signal: AbortSignal) => Promise<QuestionOutcome | undefined>;
 };
 
 export type WorkerOutcome = { ok: true; result: string } | { ok: false; error: string };
 
-type PermissionDecision = { behavior: "allow" } | { behavior: "deny"; message: string };
+type PermissionDecision = { behavior: "allow"; updatedInput?: Record<string, unknown> } | { behavior: "deny"; message: string };
 
 /** Agent SDK の query に渡す設定のうち、banto が使うもの。 */
 export type AgentQueryOptions = {
@@ -57,6 +60,12 @@ export function createAgentRunner(options: AgentRunnerOptions) {
         ...(options.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: options.claudeExecutable }),
         abortController,
         canUseTool: async (toolName, input, { signal }) => {
+          const questions = toolName === ASK_USER_QUESTION ? parseQuestions(input) : undefined;
+          if (questions !== undefined) {
+            const answer = await hooks.askQuestion({ id: crypto.randomUUID(), questions }, signal);
+            if (answer?.kind === "answered") return { behavior: "allow", updatedInput: { ...input, answers: answer.answers } };
+            if (answer !== undefined) return { behavior: "deny", message: unansweredMessage(answer) };
+          }
           const outcome = await hooks.askApproval({ id: crypto.randomUUID(), toolName, input }, signal);
           return outcome.kind === "allow" ? { behavior: "allow" } : { behavior: "deny", message: denialMessage(outcome) };
         },

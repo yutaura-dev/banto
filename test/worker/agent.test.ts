@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { createAgentRunner, type AgentQueryOptions, type RunHooks } from "../../src/worker/agent";
 import type { ApprovalOutcome } from "../../src/worker/approval";
 import type { WorkerEvent } from "../../src/worker/progress";
+import type { QuestionOutcome, QuestionRequest } from "../../src/worker/question";
 
 const INIT = { type: "system", subtype: "init", apiKeySource: "none", session_id: "s-1" };
 const SUCCESS = { type: "result", subtype: "success", is_error: false, result: "できました" };
@@ -17,17 +18,47 @@ function fakeQuery(script: Script) {
   return { query, calls };
 }
 
-function recordingHooks(outcome: ApprovalOutcome = { kind: "allow", by: "owner-1" }) {
+function recordingHooks(outcome: ApprovalOutcome = { kind: "allow", by: "owner-1" }, answer?: QuestionOutcome) {
   const events: WorkerEvent[] = [];
   const approvals: { toolName: string; input: unknown }[] = [];
+  const questions: QuestionRequest[] = [];
   const hooks: RunHooks = {
     onEvent: (event) => void events.push(event),
     askApproval: async (request) => {
       approvals.push({ toolName: request.toolName, input: request.input });
       return outcome;
     },
+    askQuestion: async (request) => {
+      questions.push(request);
+      return answer;
+    },
   };
-  return { hooks, events, approvals };
+  return { hooks, events, approvals, questions };
+}
+
+const QUESTION_INPUT = {
+  questions: [
+    {
+      question: "どちらのライブラリを使いますか？",
+      header: "Library",
+      options: [
+        { label: "A", description: "軽い" },
+        { label: "B", description: "速い" },
+      ],
+      multiSelect: false,
+    },
+  ],
+};
+
+async function askUserQuestion(hooks: RunHooks, input: Record<string, unknown> = QUESTION_INPUT) {
+  const decisions: unknown[] = [];
+  const { query } = fakeQuery(async function* (options) {
+    yield INIT;
+    decisions.push(await options.canUseTool("AskUserQuestion", input, { signal: new AbortController().signal }));
+    yield SUCCESS;
+  });
+  await createAgentRunner({ env: {}, query })({ kind: "start", sessionId: "s-1", cwd: "/work" }, "決めて", hooks);
+  return decisions[0];
 }
 
 async function* finishes() {
@@ -127,6 +158,46 @@ describe("createAgentRunner", () => {
 
       expect(decisions[0]?.behavior).toBe("deny");
     }
+  });
+
+  describe("相談（AskUserQuestion）", () => {
+    it("承認ではなく相談として回し、答えを質問の入力に添えて許可する", async () => {
+      const answers = { "どちらのライブラリを使いますか？": "B" };
+      const { hooks, approvals, questions } = recordingHooks(undefined, { kind: "answered", answers });
+
+      const decision = await askUserQuestion(hooks);
+
+      expect(approvals).toEqual([]);
+      expect(questions).toEqual([{ id: expect.any(String), questions: QUESTION_INPUT.questions }]);
+      expect(decision).toEqual({ behavior: "allow", updatedInput: { ...QUESTION_INPUT, answers } });
+    });
+
+    it("答えが得られないまま期限が切れたか取り消されたら、理由を添えて進めない", async () => {
+      for (const outcome of [{ kind: "expired" }, { kind: "cancelled" }] as const) {
+        const decision = (await askUserQuestion(recordingHooks(undefined, outcome).hooks)) as { behavior: string; message: string };
+
+        expect(decision.behavior).toBe("deny");
+        expect(decision.message).not.toBe("");
+      }
+    });
+
+    it("相談を回す先が無いときは、これまでどおり承認として尋ねる", async () => {
+      const { hooks, approvals } = recordingHooks({ kind: "allow", by: "owner-1" }, undefined);
+
+      const decision = await askUserQuestion(hooks);
+
+      expect(approvals).toEqual([{ toolName: "AskUserQuestion", input: QUESTION_INPUT }]);
+      expect(decision).toEqual({ behavior: "allow" });
+    });
+
+    it("質問の形が読めないときは相談として回さず、承認として尋ねる", async () => {
+      const { hooks, approvals, questions } = recordingHooks(undefined, { kind: "answered", answers: {} });
+
+      await askUserQuestion(hooks, { questions: "どうしますか" });
+
+      expect(questions).toEqual([]);
+      expect(approvals).toHaveLength(1);
+    });
   });
 
   it("手代の文章とツールの進み具合を途中経過として渡す", async () => {
