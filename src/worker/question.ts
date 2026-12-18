@@ -13,6 +13,10 @@ export type QuestionOutcome = { kind: "answered"; answers: Record<string, string
 
 export const ASK_USER_QUESTION = "AskUserQuestion";
 
+// 答えの値そのものに印を付ける理由: 手代は auto で動き、分類器は利用者の意図を判断に使うため、
+// 番頭の「はい」が主人の答えに見えると、主人のカードを通らずに危ない操作が通りうる（charter: 番頭は承認を代行しない）
+export const MAIN_ANSWER_MARK = "（番頭の答え。主人の承認ではありません）";
+
 /** 形が読めなければ undefined。手代の出力なので、型の宣言どおりに来るとは限らない。 */
 export function parseQuestions(input: Record<string, unknown>): WorkerQuestion[] | undefined {
   const { questions } = input;

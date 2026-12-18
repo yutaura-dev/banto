@@ -147,7 +147,9 @@ const mainSession = new MainSession({
   mcpServers: { banto: bantoTools },
   // deploy も入れる理由: deploy は道具の中で主人に尋ねるので、SDK の側でも尋ねるとカードが 2 枚出て、分類器に断られることもあるため
   // delegate を入れる理由: 依頼そのものは手代を始めるだけで、手代の操作はそれぞれ手代のスレッドで承認を通るため
-  // answer を入れる理由: 相談への答えは手代の操作を許すものではなく（ADR-0007）、答えを受けた手代の操作も手代のスレッドで承認を通るため
+  // answer を入れる理由: 相談への答えは手代の操作を許すものではないため（ADR-0007）。
+  // 手代は auto で動き、分類器が通した操作は主人のカードを通らないので、答えの値と手代の役割の文で「主人の承認ではない」と示している
+  // （MAIN_ANSWER_MARK、WORKER_INSTRUCTIONS）
   allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__deploy", "mcp__banto__delegate", "mcp__banto__answer"],
   appendSystemPrompt: MAIN_INSTRUCTIONS,
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),

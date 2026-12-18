@@ -100,6 +100,18 @@ describe("createAgentRunner", () => {
     expect(calls[0]?.options.cwd).toBe("/work");
   });
 
+  it("番頭の答えは権限の要る操作の許可ではないことを、Claude Code の既定の役割に足して手代に伝える", async () => {
+    const { query, calls } = fakeQuery(finishes);
+    const run = createAgentRunner({ env: {}, query });
+
+    await run({ kind: "resume", sessionId: "s-1", cwd: "/work" }, "続けて", recordingHooks().hooks);
+
+    const systemPrompt = calls[0]?.options.systemPrompt;
+    expect(systemPrompt).toMatchObject({ type: "preset", preset: "claude_code", snapshot: false });
+    expect(systemPrompt?.append).toContain("番頭の答え");
+    expect(systemPrompt?.append).toContain("主人の承認");
+  });
+
   it("実行ごとに渡された作業ディレクトリで動く", async () => {
     const { query, calls } = fakeQuery(finishes);
     const run = createAgentRunner({ env: {}, query });

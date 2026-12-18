@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { DelegatedWorkers } from "../../src/main/worker-reports";
-import type { QuestionRequest } from "../../src/worker/question";
+import { MAIN_ANSWER_MARK, type QuestionRequest } from "../../src/worker/question";
 
 const DELEGATED = "slack:C-worker:1.0";
 const OWNER_STARTED = "slack:C-worker:2.0";
@@ -116,7 +116,18 @@ describe("DelegatedWorkers", () => {
       const result = await workers.answer({ question_id: "q-1", answers: ["B", "テスト"] });
 
       expect(result.isError).toBeUndefined();
-      expect(await pending).toEqual({ kind: "answered", answers: { [LIBRARY]: "B", [SCOPE]: "テスト" } });
+      expect(await pending).toEqual({ kind: "answered", answers: { [LIBRARY]: `B${MAIN_ANSWER_MARK}`, [SCOPE]: `テスト${MAIN_ANSWER_MARK}` } });
+    });
+
+    it("番頭の答えには、主人の承認ではないことを示す印を付けて手代に返す", async () => {
+      const { workers } = setup();
+      const pending = workers.questions.ask(DELEGATED, request, waitLong());
+
+      await workers.answer({ question_id: "q-1", answers: ["B", "テスト"] });
+
+      const outcome = await pending;
+      if (outcome.kind !== "answered") throw new Error("答えが返っていません");
+      for (const value of Object.values(outcome.answers)) expect(value).toContain("主人の承認ではありません");
     });
 
     it("番頭が受け取っていない question_id には答えられない", async () => {

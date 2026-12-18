@@ -1,6 +1,7 @@
 import { denialMessage, type ApprovalOutcome } from "./approval";
 import { workerEnv } from "./env";
 import type { WorkerRun } from "./plan";
+import { WORKER_INSTRUCTIONS } from "./instructions";
 import { ProgressTracker, type WorkerEvent } from "./progress";
 import { ASK_USER_QUESTION, parseQuestions, unansweredMessage, type QuestionOutcome, type QuestionRequest } from "./question";
 
@@ -26,6 +27,7 @@ export type AgentQueryOptions = {
   sessionId?: string;
   resume?: string;
   pathToClaudeCodeExecutable?: string;
+  systemPrompt: { type: "preset"; preset: "claude_code"; append: string; snapshot: false };
   abortController: AbortController;
   canUseTool: (toolName: string, input: Record<string, unknown>, options: { signal: AbortSignal }) => Promise<PermissionDecision>;
 };
@@ -58,6 +60,8 @@ export function createAgentRunner(options: AgentRunnerOptions) {
         settingSources: ["user", "project"],
         ...(run.kind === "start" ? { sessionId: run.sessionId } : { resume: run.sessionId }),
         ...(options.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: options.claudeExecutable }),
+        // 記録を使い回さない理由: 記録すると、この注意を足す前に始まったスレッドを続けたとき、注意が届かないため
+        systemPrompt: { type: "preset", preset: "claude_code", append: WORKER_INSTRUCTIONS, snapshot: false },
         abortController,
         canUseTool: async (toolName, input, { signal }) => {
           const questions = toolName === ASK_USER_QUESTION ? parseQuestions(input) : undefined;
