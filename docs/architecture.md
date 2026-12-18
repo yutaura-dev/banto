@@ -1,6 +1,6 @@
 > **Stability**: 🌊 living
 > **最終更新**: 2026-12-19
-> **直近の変更 ADR**: [ADR-0006](decisions/0006-main-runs-as-long-lived-agent-sdk-session.md)
+> **直近の変更 ADR**: [ADR-0013](decisions/0013-show-progress-while-working.md)
 
 # Architecture — banto
 
@@ -23,7 +23,7 @@
      スレッドへの返信    → 同じ worktree で Agent SDK を再開（resume）
      途中経過            → 考え中・使っている道具を、スレッドの返信にカードとして流す（ADR-0013）
      承認                → スレッドにボタンを出し、主人が押したときだけ許可（canUseTool）
-     │  手代の「完了」「相談」だけを、プロセスの中で番頭に届ける（承認は主人のボタンだけ）
+     │  番頭が頼んだ手代の「完了」「承認待ちの知らせ」「相談」だけを、プロセスの中で番頭に届ける（承認は主人のボタンだけ）
      ▼
   番頭が自分で返すか、#main で主人に相談する
 ```
@@ -37,8 +37,8 @@
 | 言語 / ランタイム | TypeScript on Bun | [ADR-0003](decisions/0003-typescript-on-bun.md) |
 | 会話の場 | Slack（Socket Mode）を Chat SDK（`chat`、`@chat-adapter/slack`）越しに使う | 外向きの接続だけで受け取れ、マシンにポートを開けなくてよい。会話の場の固有の扱いを adapter に任せられる（[ADR-0004](decisions/0004-agent-sdk-and-chat-sdk-for-worker.md)） |
 | 頭脳と手足 | Claude Code（番頭も手代も Claude Agent SDK） | サブスクリプションの枠で動く。agent 実行基盤は自作しない（charter）。番頭も手代も、主人の user の設定（`~/.claude`）とプロジェクトの設定を読む。`permissionMode` は `auto` を明示し、分類器が決めきれない操作だけを主人にカードで尋ねる。デプロイだけは道具の中で毎回主人に尋ねる（[ADR-0010](decisions/0010-auto-permission-mode.md)） |
-| データストア | JSON ファイル。手代はスレッドと、セッションと worktree の組の対応表（`$XDG_STATE_HOME/banto/worker-sessions.json`）、番頭はセッション ID と #main で最後に受け取った投稿の位置（`$XDG_STATE_HOME/banto/main-state.json`。作業ディレクトリは `$XDG_STATE_HOME/banto/main`）。worktree は `$XDG_STATE_HOME/banto/worktrees/<org>/<repo>/<セッション ID>` | 件数が少なく、検索も要らないため。一時ファイルへ書いて rename し、途中で落ちても壊れないようにしている |
-| ホスティング | 作者の NixOS マシン（systemd） | |
+| データストア | JSON ファイル。手代はスレッドと、セッションと worktree の組の対応表（`$XDG_STATE_HOME/banto/worker-sessions.json`）、番頭はセッション ID と #main で最後に受け取った投稿の位置（`$XDG_STATE_HOME/banto/main-state.json`。作業ディレクトリは `$XDG_STATE_HOME/banto/main`）。worktree は `$XDG_STATE_HOME/banto/worktrees/<org>/<repo>/<セッション ID>`。監督役とのやりとりは、起動できたことを知らせる `ready.json` と、デプロイの結果の `deploy-result.json`（どちらも `$XDG_STATE_HOME/banto/`） | 件数が少なく、検索も要らないため。一時ファイルへ書いて rename し、途中で落ちても壊れないようにしている |
+| ホスティング | 作者の NixOS マシン（systemd のユーザー unit。M4 で NixOS module に移す） | [ADR-0009](decisions/0009-self-deploy-with-rollback.md) |
 | 開発環境 | nix flake + direnv | 版を `flake.lock` で固定し、手元・worktree を揃える |
 
 ## 開発環境
@@ -82,9 +82,9 @@
   - 会話の場から受け付けるのは主人の投稿だけ（ユーザー ID で判定）。番頭からの依頼は会話の場を経由せず、プロセスの中で受け渡す
   - 承認は主人だけが出せる。番頭が手代の承認を代行する経路を作らない
   - 承認の要求と、そこに含まれるツールの入力は、決められた場所（そのスレッド）以外に投稿しない
-  - 常駐プロセスは systemd の sandbox（`ProtectSystem`、`InaccessiblePaths` など）で動かし、その定義は banto の NixOS module が持つ
-- **可用性**: 常駐プロセスは落ちても自動で再起動する。再起動しても、スレッドとセッションの対応は失わない
-- **コスト**: 同時に動く手代の数に上限を設ける（初期値 3 の想定）
+  - 常駐プロセス（`deploy/systemd/` の `banto.service` と `banto-deploy@.service`）には、今は systemd の sandbox の設定（`ProtectSystem`、`InaccessiblePaths`、`NoNewPrivileges` など）を入れていない。どちらも主人のユーザー unit として主人の権限で動き、手代は主人のリポジトリ・worktree・`~/.claude` を読み書きする。守りは、会話の場で受け付ける送り手の判定、手代に任せる org の許可リスト（`BANTO_WORKER_ALLOWED_ORGS`）、auto モードの分類器と主人の承認（ADR-0010）に頼っている。sandbox をどこまで掛けるかは、M4 で NixOS module に移すときに決める
+- **可用性**: 常駐プロセスは落ちても自動で再起動する（`Restart=always`）。止めるときは動いている手代を最大 10 分待つ（`SHUTDOWN_GRACE_MS`。unit の `TimeoutStopSec` はそれより長い 15 分）。再起動しても、スレッドとセッションの対応は失わない
+- **コスト**: 同時に動く手代の数に上限を設ける（`BANTO_WORKER_MAX_CONCURRENCY`。既定 3）
 
 ## テスト戦略
 

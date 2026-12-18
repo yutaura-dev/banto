@@ -32,7 +32,9 @@ bun test
 - [docs/charter.md](docs/charter.md) — 存在意義・スコープ・撤退条件 🪨
 - [docs/plan.md](docs/plan.md) — フェーズ・マイルストーン 🌀
 - [docs/architecture.md](docs/architecture.md) — 技術スタック・設計判断 🌊
-- [docs/decisions/](docs/decisions/) — Architecture Decision Records
+- [docs/decisions/](docs/decisions/) — Architecture Decision Records（一覧は architecture.md の「主要な設計判断」）
+- [docs/slack-app.md](docs/slack-app.md) — Slack app の用意
+- [deploy/README.md](deploy/README.md) — 常駐と自己デプロイの手順
 
 ## 貢献
 

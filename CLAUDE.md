@@ -55,3 +55,7 @@
 
 - 番頭は Agent SDK の長いセッションに出来事を押し込む形（[ADR-0006](docs/decisions/0006-main-runs-as-long-lived-agent-sdk-session.md)）、手代は router が 1 スレッドごとに Agent SDK のセッションを始め・再開する形（[ADR-0002](docs/decisions/0002-main-and-worker-architecture.md)、[ADR-0004](docs/decisions/0004-agent-sdk-and-chat-sdk-for-worker.md)）
 - 実装は TypeScript on Bun（[ADR-0003](docs/decisions/0003-typescript-on-bun.md)）
+- 番頭と手代の受け渡し（依頼・完了・承認待ちの知らせ・相談）はプロセスの中で行い、会話の場には記録として残す（[ADR-0007](docs/decisions/0007-in-process-handoff-between-main-and-worker.md)）
+- 番頭も手代も `permissionMode: "auto"` で動き、分類器が決めきれない操作だけを主人にカードで尋ねる。デプロイは道具の中で毎回尋ねる（[ADR-0010](docs/decisions/0010-auto-permission-mode.md)）
+
+ADR の一覧は [docs/architecture.md](docs/architecture.md) の「主要な設計判断」。
