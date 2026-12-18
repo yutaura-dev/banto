@@ -14,7 +14,7 @@ export type MainUserMessage = {
 export type MainQueryOptions = {
   cwd: string;
   env: Record<string, string>;
-  permissionMode: "default";
+  permissionMode: "auto";
   settingSources: ("user" | "project")[];
   sessionId?: string;
   resume?: string;
@@ -104,8 +104,10 @@ export class MainSession {
     return {
       cwd: this.deps.cwd,
       env: workerEnv(this.deps.env),
-      // default を明示する理由: 主人の user の設定に defaultMode: auto があっても、番頭の操作を主人に尋ねずに通さないため
-      permissionMode: "default",
+      // auto を明示する理由: 主人が普段使う auto と同じく、分類器が決めきれない操作だけを尋ねるため。
+      // default にすると読むだけの操作までカードになり、主人が承認に追われる（ADR-0010）。
+      // 省かない理由: user の設定の defaultMode が変わると、番頭の承認の仕方まで黙って変わるため
+      permissionMode: "auto",
       settingSources: ["user", "project"],
       ...(resuming === undefined ? { sessionId: this.deps.newSessionId() } : { resume: resuming }),
       ...(this.deps.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: this.deps.claudeExecutable }),

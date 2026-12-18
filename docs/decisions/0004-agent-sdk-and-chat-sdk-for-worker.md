@@ -1,6 +1,6 @@
 # ADR-0004: 手代の実行を Agent SDK、会話の場を Chat SDK にする
 
-- **Status**: Accepted
+- **Status**: Accepted（`permissionMode` の決定は [ADR-0010](0010-auto-permission-mode.md) で置き換え）
 - **Date**: 2026-12-19
 - **Deciders**: 作者
 
