@@ -1,6 +1,6 @@
 > **Stability**: 🌊 living
 > **最終更新**: 2026-12-19
-> **直近の変更 ADR**: なし（初版）
+> **直近の変更 ADR**: [ADR-0006](decisions/0006-main-runs-as-long-lived-agent-sdk-session.md)
 
 # Architecture — banto
 
@@ -12,8 +12,8 @@
 
 ```
 #main（主人と番頭の会話）
-  主人 ⇄ 番頭: claude --channels（端末多重化ソフトの中で常駐）
-     │  会話の場の出来事を channel で番頭のセッションに押し込む
+  主人 ⇄ 番頭: Agent SDK の長いセッション（streaming input。再起動したら resume）（ADR-0006）
+     │  会話の場の出来事を、送り手を確かめて user メッセージとして押し込む
      │  仕事を投げる = #worker に投稿する
      ▼
 #worker（1 スレッド = 1 セッション）
@@ -28,7 +28,7 @@
   番頭が自分で返すか、#main で主人に相談する
 ```
 
-詳しい理由は [ADR-0002](decisions/0002-main-and-worker-architecture.md)。
+詳しい理由は [ADR-0002](decisions/0002-main-and-worker-architecture.md) と [ADR-0006](decisions/0006-main-runs-as-long-lived-agent-sdk-session.md)。
 
 ## 技術スタック
 
@@ -36,7 +36,7 @@
 |------|----------|---------------------|
 | 言語 / ランタイム | TypeScript on Bun | [ADR-0003](decisions/0003-typescript-on-bun.md) |
 | 会話の場 | Slack（Socket Mode）を Chat SDK（`chat`、`@chat-adapter/slack`）越しに使う | 外向きの接続だけで受け取れ、マシンにポートを開けなくてよい。会話の場の固有の扱いを adapter に任せられる（[ADR-0004](decisions/0004-agent-sdk-and-chat-sdk-for-worker.md)） |
-| 頭脳と手足 | Claude Code（手代は Claude Agent SDK、番頭は Channels） | サブスクリプションの枠で動く。agent 実行基盤は自作しない（charter）。手代には主人のユーザー設定を読ませず、プロジェクトの設定だけを読ませる |
+| 頭脳と手足 | Claude Code（番頭も手代も Claude Agent SDK） | サブスクリプションの枠で動く。agent 実行基盤は自作しない（charter）。手代には主人のユーザー設定を読ませず、プロジェクトの設定だけを読ませる |
 | データストア | JSON ファイル（スレッドと、セッションと worktree の組の対応表のみ。`$XDG_STATE_HOME/banto/worker-sessions.json`）。worktree は `$XDG_STATE_HOME/banto/worktrees/<org>/<repo>/<セッション ID>` | 件数が少なく、検索も要らないため。一時ファイルへ書いて rename し、途中で落ちても壊れないようにしている |
 | ホスティング | 作者の NixOS マシン（systemd） | |
 | 開発環境 | nix flake + direnv | 版を `flake.lock` で固定し、手元・worktree を揃える |
@@ -59,14 +59,15 @@
 - [ADR-0003: TypeScript on Bun で実装する](decisions/0003-typescript-on-bun.md)
 - [ADR-0004: 手代の実行を Agent SDK、会話の場を Chat SDK にする](decisions/0004-agent-sdk-and-chat-sdk-for-worker.md)
 - [ADR-0005: 手代はスレッドごとに、指定したリポジトリの worktree で動く](decisions/0005-worker-runs-in-per-thread-worktree.md)
+- [ADR-0006: 番頭も Agent SDK で、1 つの長いセッションとして動かす](decisions/0006-main-runs-as-long-lived-agent-sdk-session.md)
+
 ## 外部依存
 
 | 依存先 | 用途 | リスク |
 |--------|------|--------|
 | Slack（Socket Mode、Web API） | 会話の場 | 仕様変更。Slack 依存は Chat SDK の adapter と起動時の設定に閉じ込める |
 | Chat SDK | 会話の場との接続、途中経過の表示、承認のカード | 変化が速い。banto 側は `Conversation` の型の裏に隠す |
-| Claude Agent SDK | 手代の実行と承認 | 変化が速い。サブスクリプションの扱いが変わると見直しが要る（起動時に `apiKeySource` を確かめ、ログイン以外なら止める） |
-| Claude Code Channels | 番頭への出来事の押し込み | research preview。自作 channel は許可リスト外なので開発用フラグで起動する必要がある |
+| Claude Agent SDK | 番頭と手代の実行と承認 | 変化が速い。サブスクリプションの扱いが変わると見直しが要る（起動時に `apiKeySource` を確かめ、ログイン以外なら止める） |
 
 ## 非機能要件
 

@@ -48,5 +48,5 @@
 
 ## 主要な設計判断（要点のみ）
 
-- 番頭は Claude Code の Channels で常駐セッションに出来事を押し込む形、手代は router が 1 スレッドごとに `claude -p` を起動・再開する形（[ADR-0002](docs/decisions/0002-main-and-worker-architecture.md)）
+- 番頭は Agent SDK の長いセッションに出来事を押し込む形（[ADR-0006](docs/decisions/0006-main-runs-as-long-lived-agent-sdk-session.md)）、手代は router が 1 スレッドごとに Agent SDK のセッションを始め・再開する形（[ADR-0002](docs/decisions/0002-main-and-worker-architecture.md)、[ADR-0004](docs/decisions/0004-agent-sdk-and-chat-sdk-for-worker.md)）
 - 実装は TypeScript on Bun（[ADR-0003](docs/decisions/0003-typescript-on-bun.md)）
