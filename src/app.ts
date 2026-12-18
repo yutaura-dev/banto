@@ -75,8 +75,8 @@ const mainTools = createMainToolHandlers({
 const bantoTools = createSdkMcpServer({
   name: "banto",
   tools: [
-    tool("reply", "#main のスレッドに返信する。主人の投稿への返事はこれで書く", { thread_id: z.string(), text: z.string() }, mainTools.reply),
-    tool("post", "#main のトップレベルに新しく投稿する。自分から話を切り出すときに使う", { text: z.string() }, mainTools.post),
+    tool("reply", "#main のスレッドに返信する。主人がスレッドの中で話しているときだけ使う", { thread_id: z.string(), text: z.string() }, mainTools.reply),
+    tool("post", "#main のトップレベルに投稿する。主人のトップレベルの投稿への返事と、自分から話を切り出すときに使う", { text: z.string() }, mainTools.post),
   ],
 });
 const mainSession = new MainSession({

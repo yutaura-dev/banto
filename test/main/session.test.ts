@@ -109,7 +109,7 @@ describe("MainSession", () => {
     expect(calls[0]?.settingSources).toEqual(["user", "project"]);
     expect(calls[0]?.mcpServers).toEqual({ banto: { type: "sdk" } });
     expect(calls[0]?.allowedTools).toEqual(["mcp__banto__reply"]);
-    expect(calls[0]?.systemPrompt).toEqual({ type: "preset", preset: "claude_code", append: "あなたは番頭です" });
+    expect(calls[0]?.systemPrompt).toEqual({ type: "preset", preset: "claude_code", append: "あなたは番頭です", snapshot: false });
     expect(calls[0]?.env.ANTHROPIC_API_KEY).toBeUndefined();
     expect(calls[0]?.env.HOME).toBe("/home/someone");
   });

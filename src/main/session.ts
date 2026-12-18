@@ -21,7 +21,7 @@ export type MainQueryOptions = {
   pathToClaudeCodeExecutable?: string;
   mcpServers: Record<string, unknown>;
   allowedTools: string[];
-  systemPrompt: { type: "preset"; preset: "claude_code"; append: string };
+  systemPrompt: { type: "preset"; preset: "claude_code"; append: string; snapshot: false };
   abortController: AbortController;
   canUseTool: (toolName: string, input: Record<string, unknown>, options: { signal: AbortSignal }) => Promise<PermissionDecision>;
 };
@@ -111,7 +111,8 @@ export class MainSession {
       ...(this.deps.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: this.deps.claudeExecutable }),
       mcpServers: this.deps.mcpServers,
       allowedTools: this.deps.allowedTools,
-      systemPrompt: { type: "preset", preset: "claude_code", append: this.deps.appendSystemPrompt },
+      // 記録を使い回さない理由: 既定では最初の会話のときの役割の文が compaction まで使われ続け、番頭の役割を直しても長いセッションに届かないため
+      systemPrompt: { type: "preset", preset: "claude_code", append: this.deps.appendSystemPrompt, snapshot: false },
       abortController,
       canUseTool: async (toolName, input, { signal }) => {
         const outcome = await this.deps.askApproval({ id: crypto.randomUUID(), toolName, input }, signal, this.currentThreadId);
