@@ -9,6 +9,6 @@ function formatOne(message: MainMessage): string {
   return `<message thread_id="${escape(message.threadId)}" message_id="${escape(message.messageId)}" kind="${kind}">\n${escape(message.text)}\n</message>`;
 }
 
-function escape(text: string): string {
+export function escape(text: string): string {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
