@@ -84,13 +84,13 @@ export class WorkerRouter {
     });
   }
 
-  /** 番頭の依頼で、記録の投稿をしたスレッドに手代を始める。会話の場の投稿を経由しない（ADR-0007）。 */
   /** 新しい仕事を断り始め、動いている手代がすべて終わったら解決する。 */
   shutdown(): Promise<void> {
     this.stopping = true;
     return this.deps.queue.idle();
   }
 
+  /** 番頭の依頼で、記録の投稿をしたスレッドに手代を始める。会話の場の投稿を経由しない（ADR-0007）。 */
   delegate(threadId: string, target: RepoTarget, prompt: string): DelegateResult {
     if (this.stopping) return { ok: false, error: RESTARTING };
     // 依頼でも許可リストを確かめる理由: 番頭は会話の場の文を読んで動くので、番頭を通して他人が push できる org で手代を動かされないようにするため

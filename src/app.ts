@@ -11,6 +11,7 @@ import { ChatConversation } from "./adapters/chat/conversation";
 import { fetchMessagesSince } from "./adapters/chat/history";
 import { APPROVE_ACTION_ID, DENY_ACTION_ID } from "./adapters/chat/render";
 import { isThreadInChannel, toMainMessage, toWorkerMessage, type IncomingChatMessage } from "./adapters/chat/translate";
+import { createDelegateHandler } from "./main/delegate";
 import { createDeployHandler } from "./main/deploy";
 import { MainInbox } from "./main/inbox";
 import { MAIN_INSTRUCTIONS } from "./main/instructions";
@@ -18,6 +19,7 @@ import type { MainMessage } from "./main/message";
 import { MainSession, type MainQuery } from "./main/session";
 import { FileMainState } from "./main/state-store";
 import { createMainToolHandlers } from "./main/tools";
+import { DelegatedWorkers } from "./main/worker-reports";
 import { createAgentRunner, type ApprovalRequest } from "./worker/agent";
 import { ApprovalBook, type ApprovalOutcome } from "./worker/approval";
 import { loadWorkerConfig } from "./worker/config";
@@ -58,6 +60,10 @@ async function askOwner(where: ChatConversation, threadId: string, request: Appr
   return outcome;
 }
 
+const mainChannelId = `slack:${config.slack.mainChannelId}`;
+const workerChannelId = `slack:${config.slack.channelId}`;
+const delegatedWorkers = new DelegatedWorkers((text) => mainSession.push(text, mainChannelId));
+
 const router = new WorkerRouter({
   trustedAuthorIds,
   allowedOrgs: config.allowedOrgs,
@@ -69,9 +75,9 @@ const router = new WorkerRouter({
   queue: new WorkQueue(config.maxConcurrency),
   approvals,
   approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
+  observer: delegatedWorkers.observer,
 });
 
-const mainChannelId = `slack:${config.slack.mainChannelId}`;
 // 番頭の承認カードをチャンネルに出す理由: 主人は #main をチャンネルのまま読むので、スレッドの中のカードは見落とされるため
 const mainChannelConversation = new ChatConversation(() => bot.channel(mainChannelId), config.ownerId);
 const mainTools = createMainToolHandlers({
@@ -97,11 +103,28 @@ const deploy =
             new AbortController().signal,
           ),
       });
+const delegate = createDelegateHandler({
+  postRequest: async (text) => {
+    const sent = await bot.channel(workerChannelId).post({ markdown: text });
+    // スレッドの ID が取れないと、手代を記録の投稿と別の場所で動かすことになるので、始めずに止める
+    if (!isThreadInChannel(sent.threadId, workerChannelId)) throw new Error(`#worker の投稿からスレッドを特定できませんでした: ${sent.threadId}`);
+    return sent.threadId;
+  },
+  noteInThread: async (threadId, text) => void (await bot.thread(threadId).post({ markdown: text })),
+  delegate: (threadId, target, prompt) => router.delegate(threadId, target, prompt),
+  track: (threadId) => delegatedWorkers.track(threadId),
+});
 const bantoTools = createSdkMcpServer({
   name: "banto",
   tools: [
     tool("reply", "#main のスレッドに返信する。主人がスレッドの中で話しているときだけ使う", { thread_id: z.string(), text: z.string() }, mainTools.reply),
     tool("post", "#main のトップレベルに投稿する。主人のトップレベルの投稿への返事と、自分から話を切り出すときに使う", { text: z.string() }, mainTools.post),
+    tool(
+      "delegate",
+      "手代に仕事を頼む。#worker に依頼を投稿し、そのスレッドで手代が動く。repo は <org>/<repo>（base を変えるなら <org>/<repo>@<branch>）。終わると <worker-report> が届く",
+      { repo: z.string(), prompt: z.string() },
+      delegate,
+    ),
     ...(deploy === undefined
       ? []
       : [tool("deploy", "origin/main の先頭のコミットを banto にデプロイする。sha は 40 桁で、git ls-remote で確かめた main の先頭を渡す。主人の承認が要る", { sha: z.string() }, deploy)]),
@@ -116,7 +139,8 @@ const mainSession = new MainSession({
   newSessionId: () => crypto.randomUUID(),
   mcpServers: { banto: bantoTools },
   // deploy も入れる理由: deploy は道具の中で主人に尋ねるので、SDK の側でも尋ねるとカードが 2 枚出て、分類器に断られることもあるため
-  allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__deploy"],
+  // delegate を入れる理由: 依頼そのものは手代を始めるだけで、手代の操作はそれぞれ手代のスレッドで承認を通るため
+  allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__deploy", "mcp__banto__delegate"],
   appendSystemPrompt: MAIN_INSTRUCTIONS,
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),
   claudeExecutable: config.claudeExecutable,
@@ -147,8 +171,6 @@ async function catchUpMain(): Promise<void> {
 }
 
 let caughtUp: Promise<void> = Promise.resolve();
-
-const workerChannelId = `slack:${config.slack.channelId}`;
 
 function onMessage(thread: Thread, message: Message): void {
   const chatMessage = incoming(thread.channelId, thread.id, message);
