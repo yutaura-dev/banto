@@ -4,6 +4,7 @@ import type { ApprovalBook, ApprovalOutcome } from "./approval";
 import type { WorkerMessage } from "./message";
 import { planRun, type SessionLookup, type WorkerRun, type WorkerSession } from "./plan";
 import type { WorkerEvent } from "./progress";
+import type { QuestionOutcome, QuestionRequest } from "./question";
 import type { RepoTarget } from "./target";
 import type { WorkQueue } from "./work-queue";
 import type { WorkspaceResult } from "./workspace";
@@ -26,6 +27,11 @@ export type WorkerObserver = {
   awaitingApproval(threadId: string, request: ApprovalRequest): void;
 };
 
+/** 手代の相談の行き先。受け取らないスレッドの相談には undefined を返す。 */
+export type QuestionDesk = {
+  ask(threadId: string, request: QuestionRequest, options: { timeoutMs: number; signal: AbortSignal }): Promise<QuestionOutcome> | undefined;
+};
+
 export type DelegateResult = { ok: true; done: Promise<void> } | { ok: false; error: string };
 
 /** 会話の場への出口。Slack などの固有の API は adapter 側に置く。 */
@@ -46,6 +52,7 @@ export type WorkerRouterDeps = {
   approvals: ApprovalBook;
   approvalTimeoutMs: number;
   observer?: WorkerObserver;
+  questions?: QuestionDesk;
 };
 
 const RESTARTING = "banto を再起動しています。少し待ってから、もう一度送ってください。";
@@ -125,6 +132,7 @@ export class WorkerRouter {
           this.deps.observer?.awaitingApproval(threadId, request);
           return this.askOwner(threadId, request, signal);
         },
+        askQuestion: async (request, signal) => this.deps.questions?.ask(threadId, request, { timeoutMs: this.deps.approvalTimeoutMs, signal }),
       })
       .catch((error: unknown): WorkerOutcome => ({ ok: false, error: error instanceof Error ? error.message : String(error) }));
     if (!outcome.ok) reply.push({ kind: "text", text: `手代が失敗しました: ${outcome.error}` });

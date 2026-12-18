@@ -76,6 +76,7 @@ const router = new WorkerRouter({
   approvals,
   approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
   observer: delegatedWorkers.observer,
+  questions: delegatedWorkers.questions,
 });
 
 // 番頭の承認カードをチャンネルに出す理由: 主人は #main をチャンネルのまま読むので、スレッドの中のカードは見落とされるため
@@ -125,6 +126,12 @@ const bantoTools = createSdkMcpServer({
       { repo: z.string(), prompt: z.string() },
       delegate,
     ),
+    tool(
+      "answer",
+      "<worker-question> で届いた手代の相談に答える。question_id はその相談の ID、answers は質問の番号の順に並べた答え（選択肢のラベルか、自由な文。複数選べる質問はカンマ区切り）",
+      { question_id: z.string(), answers: z.array(z.string()) },
+      delegatedWorkers.answer,
+    ),
     ...(deploy === undefined
       ? []
       : [tool("deploy", "origin/main の先頭のコミットを banto にデプロイする。sha は 40 桁で、git ls-remote で確かめた main の先頭を渡す。主人の承認が要る", { sha: z.string() }, deploy)]),
@@ -140,7 +147,8 @@ const mainSession = new MainSession({
   mcpServers: { banto: bantoTools },
   // deploy も入れる理由: deploy は道具の中で主人に尋ねるので、SDK の側でも尋ねるとカードが 2 枚出て、分類器に断られることもあるため
   // delegate を入れる理由: 依頼そのものは手代を始めるだけで、手代の操作はそれぞれ手代のスレッドで承認を通るため
-  allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__deploy", "mcp__banto__delegate"],
+  // answer を入れる理由: 相談への答えは手代の操作を許すものではなく（ADR-0007）、答えを受けた手代の操作も手代のスレッドで承認を通るため
+  allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__deploy", "mcp__banto__delegate", "mcp__banto__answer"],
   appendSystemPrompt: MAIN_INSTRUCTIONS,
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),
   claudeExecutable: config.claudeExecutable,
@@ -215,6 +223,7 @@ async function shutdown(signal: string): Promise<void> {
   const drained = router.shutdown();
   // 承認待ちを取り消す理由: 主人がいないと承認は決まらず、待つと再起動が止まったままになるため。取り消した操作は実行しない
   approvals.cancelAll();
+  delegatedWorkers.cancelQuestions();
   mainSession.stop();
   await Promise.race([drained, new Promise((resolve) => setTimeout(resolve, SHUTDOWN_GRACE_MS))]);
   process.exit(0);

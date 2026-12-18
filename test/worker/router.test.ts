@@ -7,6 +7,7 @@ import type { RepoTarget } from "../../src/worker/target";
 import type { WorkerEvent } from "../../src/worker/progress";
 import { WorkerRouter } from "../../src/worker/router";
 import { WorkQueue } from "../../src/worker/work-queue";
+import type { QuestionOutcome, QuestionRequest } from "../../src/worker/question";
 
 const OWNER = "owner-1";
 
@@ -18,7 +19,14 @@ function message(overrides: Partial<WorkerMessage> = {}): WorkerMessage {
 
 type Behavior = (hooks: RunHooks) => Promise<WorkerOutcome>;
 
-function setup(behavior: Behavior = async () => ({ ok: true, result: "" }), approvalTimeoutMs = 1_000) {
+type QuestionDeskCall = { threadId: string; request: QuestionRequest; timeoutMs: number; signal: AbortSignal };
+
+function setup(
+  behavior: Behavior = async () => ({ ok: true, result: "" }),
+  approvalTimeoutMs = 1_000,
+  questionDesk: (call: QuestionDeskCall) => Promise<QuestionOutcome> | undefined = () => undefined,
+) {
+  const questionCalls: QuestionDeskCall[] = [];
   const sessions = new Map<string, WorkerSession>();
   const runs: { run: WorkerRun; prompt: string }[] = [];
   const prepared: { target: RepoTarget; id: string }[] = [];
@@ -63,8 +71,15 @@ function setup(behavior: Behavior = async () => ({ ok: true, result: "" }), appr
       finished: (threadId, outcome) => void observed.push({ event: "finished", threadId, detail: outcome }),
       awaitingApproval: (threadId, request) => void observed.push({ event: "awaiting-approval", threadId, detail: request.toolName }),
     },
+    questions: {
+      ask: (threadId, request, { timeoutMs, signal }) => {
+        const call = { threadId, request, timeoutMs, signal };
+        questionCalls.push(call);
+        return questionDesk(call);
+      },
+    },
   });
-  return { router, sessions, runs, replies, cards, approvals, timeline, prepared, observed };
+  return { router, sessions, runs, replies, cards, approvals, timeline, prepared, observed, questionCalls };
 }
 
 // 承認待ちが登録されるまでの非同期の段数に、テストを依存させない
@@ -330,6 +345,43 @@ describe("WorkerRouter", () => {
       await handling;
 
       expect(observed[0]).toEqual({ event: "awaiting-approval", threadId: "thread-1", detail: "Write" });
+    });
+  });
+
+  describe("相談", () => {
+    const request: QuestionRequest = { id: "q-1", questions: [{ question: "どちら？", header: "Which", options: [], multiSelect: false }] };
+
+    it("手代の相談は、そのスレッドと承認と同じ期限を添えて回し、答えを手代に返す", async () => {
+      const outcomes: (QuestionOutcome | undefined)[] = [];
+      const answered: QuestionOutcome = { kind: "answered", answers: { "どちら？": "A" } };
+      const { router, cards, questionCalls } = setup(
+        async (hooks) => {
+          outcomes.push(await hooks.askQuestion(request, new AbortController().signal));
+          return { ok: true, result: "" };
+        },
+        1_234,
+        async () => answered,
+      );
+
+      await router.handle(message());
+
+      expect(questionCalls.map(({ threadId, request, timeoutMs }) => ({ threadId, request, timeoutMs }))).toEqual([
+        { threadId: "thread-1", request, timeoutMs: 1_234 },
+      ]);
+      expect(outcomes).toEqual([answered]);
+      expect(cards).toEqual([]);
+    });
+
+    it("回す先が受け取らない相談は、回す先が無いとして手代に返す", async () => {
+      const outcomes: (QuestionOutcome | undefined)[] = [];
+      const { router } = setup(async (hooks) => {
+        outcomes.push(await hooks.askQuestion(request, new AbortController().signal));
+        return { ok: true, result: "" };
+      });
+
+      await router.handle(message());
+
+      expect(outcomes).toStrictEqual([undefined]);
     });
   });
 
