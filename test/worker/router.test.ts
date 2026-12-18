@@ -423,6 +423,48 @@ describe("WorkerRouter", () => {
       expect(cards).toHaveLength(1);
     });
 
+    it("番頭に回した相談は、来たこと・番頭の答えの中身・決着を、スレッドに一行ずつ残す", async () => {
+      const { router, replies } = setup(
+        async (hooks) => {
+          await hooks.askQuestion(request, new AbortController().signal);
+          return { ok: true, result: "" };
+        },
+        1_000,
+        async () => answered,
+      );
+
+      await delegated(router);
+
+      const notes = replies.map((reply) => reply.events.map((event) => (event.kind === "text" ? event.text : "")).join(""));
+      expect(notes).toHaveLength(2);
+      expect(notes[0]).toContain("番頭に相談");
+      expect(notes[0]).toContain("どちら？");
+      expect(notes[1]).toContain("番頭が答えました");
+      expect(notes[1]).toContain("A");
+      for (const note of notes) expect(note).not.toContain("\n");
+    });
+
+    it("答えが得られずに閉じた相談は、その決着をスレッドに残す", async () => {
+      for (const [outcome, phrase] of [
+        [{ kind: "expired" }, "期限"],
+        [{ kind: "aborted" }, "中断"],
+        [{ kind: "cancelled" }, "再起動"],
+      ] as const) {
+        const { router, replies } = setup(
+          async (hooks) => {
+            await hooks.askQuestion(request, new AbortController().signal);
+            return { ok: true, result: "" };
+          },
+          1_000,
+          async () => outcome,
+        );
+
+        await delegated(router);
+
+        expect(JSON.stringify(replies[1]?.events)).toContain(phrase);
+      }
+    });
+
     it("相談を待つ前に、開いていた返信を閉じる", async () => {
       let answer: (outcome: QuestionOutcome) => void = () => {};
       const { router, replies, questionCalls } = setup(

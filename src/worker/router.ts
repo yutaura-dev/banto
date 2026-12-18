@@ -4,7 +4,7 @@ import type { ApprovalBook, ApprovalOutcome } from "./approval";
 import type { WorkerMessage } from "./message";
 import { planRun, type SessionLookup, type WorkerRun, type WorkerSession } from "./plan";
 import type { WorkerEvent } from "./progress";
-import type { QuestionOutcome, QuestionRequest } from "./question";
+import { questionNote, questionOutcomeNote, type QuestionOutcome, type QuestionRequest } from "./question";
 import type { RepoTarget } from "./target";
 import type { WorkQueue } from "./work-queue";
 import type { WorkspaceResult } from "./workspace";
@@ -143,13 +143,22 @@ export class WorkerRouter {
           if (outcome === undefined) return undefined;
           // 待つ前に返信を閉じる理由は承認と同じ: 答えのあとの報告が、相談より上の古い返信に書き足されて見落とされるため
           await reply.finish();
-          return outcome;
+          // スレッドにも残す理由: 主人がスレッドを見て、番頭が何を答えたかを確かめ、割り込めるようにするため（ADR-0007）
+          await this.note(reply, questionNote(request));
+          const settled = await outcome;
+          await this.note(reply, questionOutcomeNote(settled));
+          return settled;
         },
       })
       .catch((error: unknown): WorkerOutcome => ({ ok: false, error: error instanceof Error ? error.message : String(error) }));
     if (!outcome.ok) reply.push({ kind: "text", text: `手代が失敗しました: ${outcome.error}` });
     await reply.finish();
     this.deps.observer?.finished(threadId, outcome);
+  }
+
+  private async note(reply: LazyReply, text: string): Promise<void> {
+    reply.push({ kind: "text", text });
+    await reply.finish();
   }
 
   private async askOwner(threadId: string, request: ApprovalRequest, signal: AbortSignal): Promise<ApprovalOutcome> {

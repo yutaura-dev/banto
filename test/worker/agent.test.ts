@@ -184,8 +184,8 @@ describe("createAgentRunner", () => {
       expect(decision).toEqual({ behavior: "allow", updatedInput: { ...QUESTION_INPUT, answers } });
     });
 
-    it("答えが得られないまま期限が切れたか取り消されたら、理由を添えて進めない", async () => {
-      for (const outcome of [{ kind: "expired" }, { kind: "cancelled" }] as const) {
+    it("答えが得られないまま期限が切れたか、中断されたか、取り消されたら、理由を添えて進めない", async () => {
+      for (const outcome of [{ kind: "expired" }, { kind: "aborted" }, { kind: "cancelled" }] as const) {
         const decision = (await askUserQuestion(recordingHooks(undefined, outcome).hooks)) as { behavior: string; message: string };
 
         expect(decision.behavior).toBe("deny");

@@ -9,7 +9,11 @@ export type WorkerQuestion = {
 export type QuestionRequest = { id: string; questions: WorkerQuestion[] };
 
 /** answers は AskUserQuestion の形に合わせ、質問の文 → 答えの文（複数選択はカンマ区切り）。 */
-export type QuestionOutcome = { kind: "answered"; answers: Record<string, string> } | { kind: "expired" } | { kind: "cancelled" };
+export type QuestionOutcome =
+  | { kind: "answered"; answers: Record<string, string> }
+  | { kind: "expired" }
+  | { kind: "aborted" }
+  | { kind: "cancelled" };
 
 export const ASK_USER_QUESTION = "AskUserQuestion";
 
@@ -43,7 +47,34 @@ export function unansweredMessage(outcome: Exclude<QuestionOutcome, { kind: "ans
   switch (outcome.kind) {
     case "expired":
       return "番頭の答えが得られないまま期限が切れました。質問せずに進められる範囲で進め、残りは最後の報告に書いてください";
+    case "aborted":
+      return "手代が止められたため、相談を打ち切りました";
     case "cancelled":
       return "banto の再起動のため取り消されました。再起動のあとに主人が続きを頼んだら、もう一度尋ねてください";
   }
+}
+
+/** 番頭に相談したことを、会話の場の手代のスレッドに残す一行。 */
+export function questionNote(request: QuestionRequest): string {
+  return `番頭に相談しています: ${request.questions.map((q) => `「${q.question}」`).join(" ")}`;
+}
+
+/** 相談の決着を、会話の場の手代のスレッドに残す一行。 */
+export function questionOutcomeNote(outcome: QuestionOutcome): string {
+  switch (outcome.kind) {
+    case "answered":
+      return `番頭が答えました: ${Object.entries(outcome.answers)
+        .map(([question, answer]) => `「${question}」→ ${oneLine(answer)}`)
+        .join(" / ")}`;
+    case "expired":
+      return "番頭の答えが得られないまま、相談の期限が切れました";
+    case "aborted":
+      return "手代が中断されたため、相談を打ち切りました";
+    case "cancelled":
+      return "banto の再起動のため、相談を取り消しました";
+  }
+}
+
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
 }

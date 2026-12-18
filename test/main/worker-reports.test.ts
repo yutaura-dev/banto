@@ -7,9 +7,14 @@ const OWNER_STARTED = "slack:C-worker:2.0";
 
 function setup({ mainRunning = true }: { mainRunning?: boolean } = {}) {
   const pushed: string[] = [];
-  const workers = new DelegatedWorkers({ push: (text) => void pushed.push(text), isMainRunning: () => mainRunning });
+  const logs: { event: string; fields: Record<string, unknown> }[] = [];
+  const workers = new DelegatedWorkers({
+    push: (text) => void pushed.push(text),
+    isMainRunning: () => mainRunning,
+    log: (event, fields) => void logs.push({ event, fields }),
+  });
   workers.track(DELEGATED);
-  return { workers, pushed };
+  return { workers, pushed, logs };
 }
 
 describe("DelegatedWorkers", () => {
@@ -185,14 +190,92 @@ describe("DelegatedWorkers", () => {
       expect((await workers.answer({ question_id: "q-1", answers: ["B", "テスト"] })).isError).toBe(true);
     });
 
-    it("手代が止められたら、期限切れとして手代に返す", async () => {
+    it("手代が止められたら、期限切れとは分けて中断として手代に返す", async () => {
       const { workers } = setup();
       const abort = new AbortController();
       const pending = workers.questions.ask(DELEGATED, request, { timeoutMs: 60_000, signal: abort.signal });
 
       abort.abort();
 
-      expect(await pending).toEqual({ kind: "expired" });
+      expect(await pending).toEqual({ kind: "aborted" });
+    });
+
+    it("期限が切れたら、番頭に相談が閉じたことと理由を知らせる", async () => {
+      const { workers, pushed } = setup();
+
+      await workers.questions.ask(DELEGATED, request, { timeoutMs: 5, signal: new AbortController().signal });
+
+      expect(pushed[1]).toBe(`<worker-question-closed thread_id="${DELEGATED}" question_id="q-1" reason="expired" />`);
+    });
+
+    it("手代が止められたら、番頭に相談が閉じたことと理由を知らせる", async () => {
+      const { workers, pushed } = setup();
+      const abort = new AbortController();
+      const pending = workers.questions.ask(DELEGATED, request, { timeoutMs: 60_000, signal: abort.signal });
+
+      abort.abort();
+      await pending;
+
+      expect(pushed[1]).toBe(`<worker-question-closed thread_id="${DELEGATED}" question_id="q-1" reason="aborted" />`);
+    });
+
+    it("答えたときと banto を止めるときの取り消しでは、相談が閉じたことを番頭に知らせない", async () => {
+      const { workers, pushed } = setup();
+      void workers.questions.ask(DELEGATED, request, waitLong());
+      await workers.answer({ question_id: "q-1", answers: ["B", "テスト"] });
+      void workers.questions.ask(DELEGATED, { ...request, id: "q-2" }, waitLong());
+
+      workers.cancelQuestions();
+
+      expect(pushed.filter((text) => text.startsWith("<worker-question-closed"))).toEqual([]);
+    });
+
+    it("相談の受付と決着を、スレッド・相談の ID・質問の数・経過ミリ秒と一緒にログに出し、質問と答えの本文は出さない", async () => {
+      const { workers, logs } = setup();
+      const pending = workers.questions.ask(DELEGATED, request, waitLong());
+
+      await workers.answer({ question_id: "q-1", answers: ["B", "テスト"] });
+      await pending;
+
+      expect(logs).toEqual([
+        { event: "received", fields: { threadId: DELEGATED, questionId: "q-1", questions: 2 } },
+        { event: "settled", fields: { threadId: DELEGATED, questionId: "q-1", questions: 2, outcome: "answered", elapsedMs: expect.any(Number) } },
+      ]);
+      expect(JSON.stringify(logs)).not.toContain(LIBRARY);
+      expect(JSON.stringify(logs)).not.toContain("テスト");
+    });
+
+    it("期限切れ・中断・取り消しの決着もログに出す", async () => {
+      const { workers, logs } = setup();
+      const abort = new AbortController();
+      const aborted = workers.questions.ask(DELEGATED, { ...request, id: "q-a" }, { timeoutMs: 60_000, signal: abort.signal });
+      const expired = workers.questions.ask(DELEGATED, { ...request, id: "q-e" }, { timeoutMs: 5, signal: new AbortController().signal });
+      const cancelled = workers.questions.ask(DELEGATED, { ...request, id: "q-c" }, waitLong());
+
+      abort.abort();
+      await Promise.all([aborted, expired]);
+      workers.cancelQuestions();
+      await cancelled;
+
+      const settled = logs.filter(({ event }) => event === "settled").map(({ fields }) => [fields.questionId, fields.outcome]);
+      expect(settled).toEqual([
+        ["q-a", "aborted"],
+        ["q-e", "expired"],
+        ["q-c", "cancelled"],
+      ]);
+    });
+
+    it("答えを弾いたときは、その理由をログに出す", async () => {
+      const { workers, logs } = setup();
+      void workers.questions.ask(DELEGATED, request, waitLong());
+
+      await workers.answer({ question_id: "q-unknown", answers: ["B"] });
+      await workers.answer({ question_id: "q-1", answers: ["B"] });
+
+      expect(logs.filter(({ event }) => event === "answer-rejected").map(({ fields }) => [fields.questionId, fields.reason])).toEqual([
+        ["q-unknown", "not-pending"],
+        ["q-1", "answer-count"],
+      ]);
     });
 
     it("banto を止めるときは、待っている相談をすべて取り消す", async () => {
