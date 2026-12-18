@@ -49,17 +49,34 @@ progress() {
   fi
 }
 
-redact() {
+redacted_mark="[伏せました]"
+min_secret_length=8
+
+# 形での当てはめより先に、env にある実際の値を伏せる。形だけでは、決まった接頭辞のない秘匿値を取りこぼすため
+redact_env_values() {
+  local text="$1" name value
+  # compgen -e を使わない理由: nix の bash は programmable completion なしで作られていて、compgen が無い
+  while read -r name; do
+    [[ "$name" =~ (TOKEN|KEY|SECRET|PASSWORD) ]] || continue
+    value="${!name:-}"
+    ((${#value} >= min_secret_length)) || continue
+    text="${text//"$value"/$redacted_mark}"
+  done < <(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p')
+  printf '%s' "$text"
+}
+
+redact_patterns() {
   sed -E \
-    -e 's/xox[a-z]-[A-Za-z0-9-]+/[伏せました]/g' \
-    -e 's/sk-[A-Za-z0-9_-]{8,}/[伏せました]/g' \
-    -e 's/(Bearer )[A-Za-z0-9._~+\/=-]+/\1[伏せました]/g'
+    -e "s/xox[a-z]+[-.][A-Za-z0-9.-]+/$redacted_mark/g" \
+    -e "s/xapp-[A-Za-z0-9-]+/$redacted_mark/g" \
+    -e "s/sk-[A-Za-z0-9_-]{8,}/$redacted_mark/g" \
+    -e "s/([Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+)[^[:space:]\"']+/\1$redacted_mark/g"
 }
 
 detail() {
   local text
   # ログをそのまま出さず伏せる理由: 本体のログやテストの出力に、Slack や Anthropic のトークンが紛れることがあるため
-  text="$(redact <<<"$1")"
+  text="$(redact_env_values "$1" | redact_patterns)"
   echo "$text"
   if [[ -n "$progress_ts" ]]; then
     slack chat.postMessage "thread_ts=$progress_ts" "text=$text" >/dev/null
