@@ -18,13 +18,14 @@ function message(overrides: Partial<WorkerMessage> = {}): WorkerMessage {
 
 type Behavior = (hooks: RunHooks) => Promise<WorkerOutcome>;
 
-function setup(behavior: Behavior = async () => ({ ok: true }), approvalTimeoutMs = 1_000) {
+function setup(behavior: Behavior = async () => ({ ok: true, result: "" }), approvalTimeoutMs = 1_000) {
   const sessions = new Map<string, WorkerSession>();
   const runs: { run: WorkerRun; prompt: string }[] = [];
   const prepared: { target: RepoTarget; id: string }[] = [];
   const replies: { threadId: string; events: WorkerEvent[]; finished: boolean }[] = [];
   const cards: { threadId: string; request: ApprovalRequest; settled?: ApprovalOutcome }[] = [];
   const timeline: string[] = [];
+  const observed: { event: string; threadId: string; detail: unknown }[] = [];
   const approvals = new ApprovalBook(new Set([OWNER]));
   const router = new WorkerRouter({
     trustedAuthorIds: new Set([OWNER]),
@@ -58,8 +59,12 @@ function setup(behavior: Behavior = async () => ({ ok: true }), approvalTimeoutM
     queue: new WorkQueue(3),
     approvals,
     approvalTimeoutMs,
+    observer: {
+      finished: (threadId, outcome) => void observed.push({ event: "finished", threadId, detail: outcome }),
+      awaitingApproval: (threadId, request) => void observed.push({ event: "awaiting-approval", threadId, detail: request.toolName }),
+    },
   });
-  return { router, sessions, runs, replies, cards, approvals, timeline, prepared };
+  return { router, sessions, runs, replies, cards, approvals, timeline, prepared, observed };
 }
 
 // 承認待ちが登録されるまでの非同期の段数に、テストを依存させない
@@ -156,7 +161,7 @@ describe("WorkerRouter", () => {
     const { router, replies } = setup(async (hooks) => {
       hooks.onEvent({ kind: "text", text: "読みます" });
       hooks.onEvent({ kind: "tool-started", id: "t-1", name: "Read", summary: "{}" });
-      return { ok: true };
+      return { ok: true, result: "" };
     });
 
     await router.handle(message());
@@ -179,7 +184,7 @@ describe("WorkerRouter", () => {
       const pending = ask(hooks);
       await decideWhenAsked(approvals, "a-1", OWNER, "allow");
       decisions.push(await pending);
-      return { ok: true };
+      return { ok: true, result: "" };
     });
 
     await router.handle(message());
@@ -193,7 +198,7 @@ describe("WorkerRouter", () => {
       const pending = ask(hooks);
       await decideWhenAsked(approvals, "a-1", OWNER, "deny");
       await pending;
-      return { ok: true };
+      return { ok: true, result: "" };
     });
 
     await router.handle(message());
@@ -205,7 +210,7 @@ describe("WorkerRouter", () => {
     const decisions: ApprovalOutcome[] = [];
     const { router, cards } = setup(async (hooks) => {
       decisions.push(await ask(hooks));
-      return { ok: true };
+      return { ok: true, result: "" };
     }, 5);
 
     await router.handle(message());
@@ -221,7 +226,7 @@ describe("WorkerRouter", () => {
       await decideWhenAsked(approvals, "a-1", OWNER, "deny");
       await pending;
       hooks.onEvent({ kind: "text", text: "拒否されたので消していません" });
-      return { ok: true };
+      return { ok: true, result: "" };
     });
 
     await router.handle(message());
@@ -238,7 +243,7 @@ describe("WorkerRouter", () => {
       const pending = ask(hooks);
       await decideWhenAsked(approvals, "a-1", OWNER, "allow");
       await pending;
-      return { ok: true };
+      return { ok: true, result: "" };
     });
 
     await router.handle(message());
@@ -271,5 +276,60 @@ describe("WorkerRouter", () => {
     await router.handle(message());
 
     expect(sessions.get("thread-1")).toEqual({ sessionId: "session-new", cwd: WORKTREE });
+  });
+
+  describe("番頭からの依頼", () => {
+    it("指定のスレッドで worktree を用意して手代を始め、スレッドとセッションの対応を覚える", async () => {
+      const { router, runs, prepared, sessions } = setup();
+
+      const accepted = router.delegate("thread-9", { org: "some-org", repo: "some-repo" }, "README を読んで");
+      expect(accepted.ok).toBe(true);
+      if (accepted.ok) await accepted.done;
+
+      expect(prepared).toEqual([{ target: { org: "some-org", repo: "some-repo" }, id: "session-new" }]);
+      expect(runs).toEqual([{ run: { kind: "start", sessionId: "session-new", cwd: WORKTREE }, prompt: "README を読んで" }]);
+      expect(sessions.get("thread-9")).toEqual({ sessionId: "session-new", cwd: WORKTREE });
+    });
+
+    it("許可リストに無い org の依頼は断り、手代を動かさない", () => {
+      const { router, runs, prepared } = setup();
+
+      const accepted = router.delegate("thread-9", { org: "other-org", repo: "some-repo" }, "調べて");
+
+      expect(accepted).toEqual({ ok: false, error: expect.stringContaining("other-org") });
+      expect(prepared).toEqual([]);
+      expect(runs).toEqual([]);
+    });
+  });
+
+  describe("番頭への知らせ", () => {
+    it("手代が終わったら、そのスレッドと結果を知らせる", async () => {
+      const { router, observed } = setup(async () => ({ ok: true, result: "直しました" }));
+
+      await router.handle(message());
+
+      expect(observed).toEqual([{ event: "finished", threadId: "thread-1", detail: { ok: true, result: "直しました" } }]);
+    });
+
+    it("手代が失敗したときや、worktree を用意できなかったときも、失敗として知らせる", async () => {
+      const { router, observed } = setup();
+
+      await router.handle(message({ text: "[some-org/missing] 調べて" }));
+
+      expect(observed).toEqual([{ event: "finished", threadId: "thread-1", detail: { ok: false, error: expect.stringContaining("missing") } }]);
+    });
+
+    it("手代が主人の承認を待ち始めたら、そのことを知らせる", async () => {
+      const { router, approvals, observed } = setup(async (hooks) => {
+        await ask(hooks);
+        return { ok: true, result: "" };
+      });
+
+      const handling = router.handle(message());
+      await decideWhenAsked(approvals, "a-1", OWNER, "allow");
+      await handling;
+
+      expect(observed[0]).toEqual({ event: "awaiting-approval", threadId: "thread-1", detail: "Write" });
+    });
   });
 });

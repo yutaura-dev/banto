@@ -20,6 +20,14 @@ export type ReplyStream = { push(event: WorkerEvent): void; finish(): Promise<vo
 
 export type ApprovalCard = { settle(outcome: ApprovalOutcome): Promise<void> };
 
+/** 手代の出来事のうち、番頭に知らせるもの。途中経過は含めない（ADR-0007）。 */
+export type WorkerObserver = {
+  finished(threadId: string, outcome: WorkerOutcome): void;
+  awaitingApproval(threadId: string, request: ApprovalRequest): void;
+};
+
+export type DelegateResult = { ok: true; done: Promise<void> } | { ok: false; error: string };
+
 /** 会話の場への出口。Slack などの固有の API は adapter 側に置く。 */
 export type Conversation = {
   openReply(threadId: string): ReplyStream;
@@ -37,6 +45,7 @@ export type WorkerRouterDeps = {
   queue: WorkQueue;
   approvals: ApprovalBook;
   approvalTimeoutMs: number;
+  observer?: WorkerObserver;
 };
 
 export class WorkerRouter {
@@ -56,23 +65,38 @@ export class WorkerRouter {
           reply.push({ kind: "text", text: TARGET_USAGE });
           return reply.finish();
         case "refuse-org":
-          reply.push({ kind: "text", text: `\`${plan.org}\` は手代に任せる org の許可リスト（BANTO_WORKER_ALLOWED_ORGS）にありません。` });
+          reply.push({ kind: "text", text: refuseOrgMessage(plan.org) });
           return reply.finish();
         case "resume":
           return this.runWorker(message.threadId, { kind: "resume", ...plan.session }, plan.prompt, reply);
-        case "start": {
-          const workspace = await this.deps.workspaces.prepare(plan.target, plan.sessionId);
-          if (!workspace.ok) {
-            reply.push({ kind: "text", text: `手代を動かせませんでした: ${workspace.error}` });
-            return reply.finish();
-          }
-          const session = { sessionId: plan.sessionId, cwd: workspace.cwd };
-          // 手代を動かす前に対応を保存する理由: 失敗しても、どこで失敗したかを同じスレッドで続けて尋ねられるようにするため
-          await this.deps.sessions.set(message.threadId, session);
-          return this.runWorker(message.threadId, { kind: "start", ...session }, plan.prompt, reply);
-        }
+        case "start":
+          return this.start(message.threadId, plan.sessionId, plan.target, plan.prompt, reply);
       }
     });
+  }
+
+  /** 番頭の依頼で、記録の投稿をしたスレッドに手代を始める。会話の場の投稿を経由しない（ADR-0007）。 */
+  delegate(threadId: string, target: RepoTarget, prompt: string): DelegateResult {
+    // 依頼でも許可リストを確かめる理由: 番頭は会話の場の文を読んで動くので、番頭を通して他人が push できる org で手代を動かされないようにするため
+    if (!this.deps.allowedOrgs.has(target.org.toLowerCase())) return { ok: false, error: refuseOrgMessage(target.org) };
+    const sessionId = this.deps.newSessionId();
+    const done = this.deps.queue.run(threadId, () =>
+      this.start(threadId, sessionId, target, prompt, new LazyReply(this.deps.conversation, threadId)),
+    );
+    return { ok: true, done };
+  }
+
+  private async start(threadId: string, sessionId: string, target: RepoTarget, prompt: string, reply: LazyReply): Promise<void> {
+    const workspace = await this.deps.workspaces.prepare(target, sessionId);
+    if (!workspace.ok) {
+      reply.push({ kind: "text", text: `手代を動かせませんでした: ${workspace.error}` });
+      this.deps.observer?.finished(threadId, { ok: false, error: workspace.error });
+      return reply.finish();
+    }
+    const session = { sessionId, cwd: workspace.cwd };
+    // 手代を動かす前に対応を保存する理由: 失敗しても、どこで失敗したかを同じスレッドで続けて尋ねられるようにするため
+    await this.deps.sessions.set(threadId, session);
+    return this.runWorker(threadId, { kind: "start", ...session }, prompt, reply);
   }
 
   private async runWorker(threadId: string, run: WorkerRun, prompt: string, reply: LazyReply): Promise<void> {
@@ -82,12 +106,14 @@ export class WorkerRouter {
         askApproval: async (request, signal) => {
           // カードの前で返信を閉じる理由: 開いたままだと、判断のあとの報告がカードより上の古い返信に書き足され、見落とされるため
           await reply.finish();
+          this.deps.observer?.awaitingApproval(threadId, request);
           return this.askOwner(threadId, request, signal);
         },
       })
       .catch((error: unknown): WorkerOutcome => ({ ok: false, error: error instanceof Error ? error.message : String(error) }));
     if (!outcome.ok) reply.push({ kind: "text", text: `手代が失敗しました: ${outcome.error}` });
     await reply.finish();
+    this.deps.observer?.finished(threadId, outcome);
   }
 
   private async askOwner(threadId: string, request: ApprovalRequest, signal: AbortSignal): Promise<ApprovalOutcome> {
@@ -118,4 +144,8 @@ class LazyReply {
     this.current = undefined;
     await closing?.finish();
   }
+}
+
+function refuseOrgMessage(org: string): string {
+  return `\`${org}\` は手代に任せる org の許可リスト（BANTO_WORKER_ALLOWED_ORGS）にありません。`;
 }

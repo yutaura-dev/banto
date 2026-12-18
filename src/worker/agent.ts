@@ -10,7 +10,7 @@ export type RunHooks = {
   askApproval: (request: ApprovalRequest, signal: AbortSignal) => Promise<ApprovalOutcome>;
 };
 
-export type WorkerOutcome = { ok: true } | { ok: false; error: string };
+export type WorkerOutcome = { ok: true; result: string } | { ok: false; error: string };
 
 type PermissionDecision = { behavior: "allow" } | { behavior: "deny"; message: string };
 
@@ -71,7 +71,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
           return { ok: false, error: `サブスクリプションのログイン以外で動き始めたため止めました（apiKeySource: ${String(apiKeySource)}）` };
         }
         if (type === "result") {
-          return is_error === true ? { ok: false, error: typeof result === "string" ? result : String(subtype) } : { ok: true };
+          return is_error === true ? { ok: false, error: typeof result === "string" ? result : String(subtype) } : { ok: true, result: typeof result === "string" ? result : "" };
         }
         for (const event of tracker.read(message)) hooks.onEvent(event);
       }

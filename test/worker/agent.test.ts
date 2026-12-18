@@ -36,6 +36,7 @@ async function* finishes() {
 }
 
 describe("createAgentRunner", () => {
+
   it("新しいセッションは、指定した ID で始める", async () => {
     const { query, calls } = fakeQuery(finishes);
     const run = createAgentRunner({ env: {}, query });
@@ -143,11 +144,11 @@ describe("createAgentRunner", () => {
     expect(events.map((event) => event.kind)).toEqual(["text", "tool-started", "tool-finished"]);
   });
 
-  it("最後まで動いたら成功を返す", async () => {
+  it("最後まで動いたら、手代の最後の報告の文を添えて成功を返す", async () => {
     const { query } = fakeQuery(finishes);
     const run = createAgentRunner({ env: {}, query });
 
-    expect(await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks)).toEqual({ ok: true });
+    expect(await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks)).toEqual({ ok: true, result: "できました" });
   });
 
   it("結果がエラーなら失敗を返す", async () => {
