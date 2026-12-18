@@ -150,6 +150,18 @@ describe("banto-deploy の進み具合の知らせ", () => {
     expect(detail?.fields.text).toContain("Error: Slack の接続に失敗しました");
   });
 
+  it("スレッドに書くログからは、トークンらしい文字列を伏せる", () => {
+    deploy({
+      FAKE_JOURNAL: "token=xoxb-1234-5678-abcdEFGH\nkey sk-ant-api03-SECRETvalue\nAuthorization: Bearer abc.def-ghi\n",
+    });
+
+    const detail = slackCalls().find((call) => call.fields.thread_ts === PROGRESS_TS)?.fields.text ?? "";
+    expect(detail).not.toContain("xoxb-1234");
+    expect(detail).not.toContain("SECRETvalue");
+    expect(detail).not.toContain("abc.def-ghi");
+    expect(detail).toContain("[伏せました]");
+  });
+
   it("起動後のログにエラーらしい行がなければ、本文に件数を出さない", () => {
     deploy({ FAKE_JOURNAL: "booted\nready\n" });
 
