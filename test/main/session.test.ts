@@ -86,8 +86,8 @@ describe("MainSession", () => {
     const { session } = setup(query);
 
     const running = session.run();
-    session.push("一つ目", "thread-1");
-    session.push("二つ目", "thread-1");
+    session.push("一つ目", "thread-1", "owner");
+    session.push("二つ目", "thread-1", "owner");
     await until(() => turns.length === 2);
     session.stop();
     await running;
@@ -123,13 +123,88 @@ describe("MainSession", () => {
     const { session, approvals } = setup(query);
 
     const running = session.run();
-    session.push("調べて", "thread-7");
+    session.push("調べて", "thread-7", "owner");
     await until(() => decisions.length === 1);
     session.stop();
     await running;
 
     expect(approvals).toEqual([{ toolName: "Bash", threadId: "thread-7" }]);
     expect(decisions).toEqual([{ behavior: "allow" }]);
+  });
+
+  it("まだ何も扱っていないときは、入力の出どころを持たない", () => {
+    const { query } = fakeQuery();
+    const { session } = setup(query);
+
+    expect(session.currentOrigin()).toBeUndefined();
+  });
+
+  it("主人の投稿を扱っている間は、入力の出どころを主人として返す", async () => {
+    const origins: unknown[] = [];
+    const { session } = setup(fakeQuery(async () => {
+      origins.push(session.currentOrigin());
+      return [{ type: "result", subtype: "success" }];
+    }).query);
+
+    const running = session.run();
+    session.push("調べて", "thread-1", "owner");
+    await until(() => origins.length === 1);
+    session.stop();
+    await running;
+
+    expect(origins).toEqual(["owner"]);
+  });
+
+  it("手代の知らせを扱っている間は、入力の出どころを手代として返す", async () => {
+    const origins: unknown[] = [];
+    const { session } = setup(fakeQuery(async () => {
+      origins.push(session.currentOrigin());
+      return [{ type: "result", subtype: "success" }];
+    }).query);
+
+    const running = session.run();
+    session.push("<worker-report />", "thread-main", "worker");
+    await until(() => origins.length === 1);
+    session.stop();
+    await running;
+
+    expect(origins).toEqual(["worker"]);
+  });
+
+  it("前の入力のターンが終わるまで次の入力を渡さず、出どころを前の入力のままにする", async () => {
+    // 本物の SDK と同じく、prompt を先読みし続ける偽の query
+    const received: string[] = [];
+    let endTurn: (() => void) | undefined;
+    const query: MainSessionDeps["query"] = ({ prompt }) =>
+      (async function* () {
+        yield INIT("session-new");
+        let promptClosed = false;
+        const pumped = (async () => {
+          for await (const input of prompt) received.push(input.message.content);
+          promptClosed = true;
+        })();
+        while (!promptClosed) {
+          const turnEnded = new Promise<void>((resolve) => (endTurn = resolve));
+          await Promise.race([turnEnded, pumped]);
+          if (!promptClosed) yield { type: "result", subtype: "success" };
+        }
+      })();
+    const { session } = setup(query);
+
+    const running = session.run();
+    session.push("<worker-report />", "thread-main", "worker");
+    session.push("主人の投稿", "thread-1", "owner");
+    await until(() => received.length === 1 && endTurn !== undefined);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const duringReport = { received: [...received], origin: session.currentOrigin() };
+    endTurn?.();
+    await until(() => received.length === 2);
+    const afterReport = session.currentOrigin();
+    session.stop();
+    await running;
+
+    expect(duringReport).toEqual({ received: ["<worker-report />"], origin: "worker" });
+    expect(afterReport).toBe("owner");
   });
 
   it("サブスクリプションのログイン以外で動き始めたら、止めて再起動させない", async () => {
@@ -154,7 +229,7 @@ describe("MainSession", () => {
     const { session } = setup(query);
 
     const first = session.run();
-    session.push("一つ目", "thread-1");
+    session.push("一つ目", "thread-1", "owner");
     const outcome = await first;
     const second = session.run();
     await until(() => calls.length === 2);

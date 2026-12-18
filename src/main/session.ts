@@ -46,7 +46,10 @@ export type MainRunOutcome = { kind: "stopped" } | { kind: "failed"; error: stri
 
 const SUBSCRIPTION_KEY_SOURCE = "none";
 
-type QueuedInput = { text: string; threadId: string };
+/** 番頭に押し込む入力の出どころ。主人の投稿か、手代からの知らせか。 */
+export type InputOrigin = "owner" | "worker";
+
+type QueuedInput = { text: string; threadId: string; origin: InputOrigin };
 
 /** 番頭の 1 つの長いセッション。開いたまま、届いた投稿を user メッセージとして押し込み続ける。 */
 export class MainSession {
@@ -54,15 +57,20 @@ export class MainSession {
   private wake: (() => void) | undefined;
   private sessionId: string | undefined;
   private currentThreadId: string | undefined;
-  private current: { closed: boolean; abortController: AbortController } | undefined;
+  private origin: InputOrigin | undefined;
+  private current: { closed: boolean; abortController: AbortController; turnInFlight: boolean } | undefined;
 
   constructor(private readonly deps: MainSessionDeps) {
     this.sessionId = deps.state.sessionId;
   }
 
-  push(text: string, threadId: string): void {
-    this.queue.push({ text, threadId });
+  push(text: string, threadId: string, origin: InputOrigin): void {
+    this.queue.push({ text, threadId, origin });
     this.wake?.();
+  }
+
+  currentOrigin(): InputOrigin | undefined {
+    return this.origin;
   }
 
   stop(): void {
@@ -73,13 +81,18 @@ export class MainSession {
 
   /** セッションが終わるまで動かす。終わったら、呼び手が続けて動かせば同じセッションを再開する。 */
   async run(): Promise<MainRunOutcome> {
-    const run = { closed: false, abortController: new AbortController() };
+    const run = { closed: false, abortController: new AbortController(), turnInFlight: false };
     this.current = run;
     const resuming = this.sessionId;
     const messages = this.deps.query({ prompt: this.inputs(run), options: this.options(run.abortController, resuming) });
     try {
       for await (const message of messages) {
         const { type, subtype, apiKeySource, session_id } = message as Record<string, unknown>;
+        if (type === "result") {
+          run.turnInFlight = false;
+          this.wake?.();
+          continue;
+        }
         if (type !== "system" || subtype !== "init") continue;
         if (apiKeySource !== SUBSCRIPTION_KEY_SOURCE) {
           run.abortController.abort();
@@ -124,14 +137,18 @@ export class MainSession {
     };
   }
 
-  private async *inputs(run: { closed: boolean }): AsyncGenerator<MainUserMessage> {
+  private async *inputs(run: { closed: boolean; turnInFlight: boolean }): AsyncGenerator<MainUserMessage> {
     while (!run.closed) {
-      const next = this.queue.shift();
+      // 前のターンが終わるまで次を渡さない理由: SDK は prompt を先読みして CLI に送るので、渡した時点で出どころを
+      // 切り替えると、手代の知らせを読んでいる最中に主人の投稿が届いたとき、知らせに従った delegate が主人の確認なしで通るため
+      const next = run.turnInFlight ? undefined : this.queue.shift();
       if (next === undefined) {
         await new Promise<void>((resolve) => (this.wake = resolve));
         continue;
       }
+      run.turnInFlight = true;
       this.currentThreadId = next.threadId;
+      this.origin = next.origin;
       yield { type: "user", message: { role: "user", content: next.text }, parent_tool_use_id: null };
     }
   }

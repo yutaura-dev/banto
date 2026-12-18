@@ -62,7 +62,7 @@ async function askOwner(where: ChatConversation, threadId: string, request: Appr
 
 const mainChannelId = `slack:${config.slack.mainChannelId}`;
 const workerChannelId = `slack:${config.slack.channelId}`;
-const delegatedWorkers = new DelegatedWorkers((text) => mainSession.push(text, mainChannelId));
+const delegatedWorkers = new DelegatedWorkers((text) => mainSession.push(text, mainChannelId, "worker"));
 
 const router = new WorkerRouter({
   trustedAuthorIds,
@@ -114,6 +114,14 @@ const delegate = createDelegateHandler({
   noteInThread: async (threadId, text) => void (await bot.thread(threadId).post({ markdown: text })),
   delegate: (threadId, target, prompt) => router.delegate(threadId, target, prompt),
   track: (threadId) => delegatedWorkers.track(threadId),
+  currentOrigin: () => mainSession.currentOrigin(),
+  askOwner: ({ repo, prompt }) =>
+    askOwner(
+      mainChannelConversation,
+      mainChannelId,
+      { id: crypto.randomUUID(), toolName: "mcp__banto__delegate", input: { repo, prompt } },
+      new AbortController().signal,
+    ),
 });
 const bantoTools = createSdkMcpServer({
   name: "banto",
@@ -146,7 +154,8 @@ const mainSession = new MainSession({
   newSessionId: () => crypto.randomUUID(),
   mcpServers: { banto: bantoTools },
   // deploy も入れる理由: deploy は道具の中で主人に尋ねるので、SDK の側でも尋ねるとカードが 2 枚出て、分類器に断られることもあるため
-  // delegate を入れる理由: 依頼そのものは手代を始めるだけで、手代の操作はそれぞれ手代のスレッドで承認を通るため
+  // delegate を入れる理由: 依頼そのものは手代を始めるだけで、手代の操作はそれぞれ手代のスレッドで承認を通るため。
+  // 手代の知らせをきっかけにした依頼は、道具の中で主人に尋ねる（ADR-0011）
   // answer を入れる理由: 相談への答えは手代の操作を許すものではなく（ADR-0007）、答えを受けた手代の操作も手代のスレッドで承認を通るため
   allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__deploy", "mcp__banto__delegate", "mcp__banto__answer"],
   appendSystemPrompt: MAIN_INSTRUCTIONS,

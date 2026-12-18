@@ -4,7 +4,7 @@ import { formatForMain } from "./prompt";
 
 export type MainInboxDeps = {
   trustedAuthorIds: ReadonlySet<string>;
-  session: { push(text: string, threadId: string): void };
+  session: { push(text: string, threadId: string, origin: "owner"): void };
   state: { saveCursor(cursor: string): Promise<void> };
 };
 
@@ -27,7 +27,7 @@ export class MainInbox {
     const accepted = fresh.filter((message) => acceptsMessage(message, this.deps.trustedAuthorIds));
     const lastAccepted = accepted.at(-1);
     // まとめて 1 回で渡す理由: 止まっていた間の投稿を 1 件ずつ渡すと、番頭が前後の文脈を知らないまま 1 件目に答え始めるため
-    if (lastAccepted !== undefined) this.deps.session.push(formatForMain(accepted), lastAccepted.threadId);
+    if (lastAccepted !== undefined) this.deps.session.push(formatForMain(accepted), lastAccepted.threadId, "owner");
     await this.deps.state.saveCursor(last.messageId);
   }
 

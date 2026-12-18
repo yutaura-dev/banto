@@ -9,11 +9,11 @@ function message(overrides: Partial<MainMessage> = {}): MainMessage {
 }
 
 function setup() {
-  const pushed: { text: string; threadId: string }[] = [];
+  const pushed: { text: string; threadId: string; origin: string }[] = [];
   const cursors: string[] = [];
   const inbox = new MainInbox({
     trustedAuthorIds: new Set([OWNER]),
-    session: { push: (text, threadId) => void pushed.push({ text, threadId }) },
+    session: { push: (text, threadId, origin) => void pushed.push({ text, threadId, origin }) },
     state: { saveCursor: async (cursor) => void cursors.push(cursor) },
   });
   return { inbox, pushed, cursors };
@@ -29,6 +29,14 @@ describe("MainInbox", () => {
     expect(pushed[0]?.text).toContain("おはよう");
     expect(pushed[0]?.threadId).toBe("thread-1");
     expect(cursors).toEqual(["m-1"]);
+  });
+
+  it("主人の投稿は、出どころを主人として番頭に渡す", async () => {
+    const { inbox, pushed } = setup();
+
+    await inbox.receive([message()]);
+
+    expect(pushed[0]?.origin).toBe("owner");
   });
 
   it("止まっていた間の複数の投稿は、1 回にまとめて渡し、承認を出すスレッドは最後の投稿のものにする", async () => {

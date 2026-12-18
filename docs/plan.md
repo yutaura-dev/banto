@@ -1,6 +1,6 @@
 > **Stability**: 🌀 evolving
 > **最終更新**: 2026-12-19
-> **直近の変更 ADR**: [ADR-0010](decisions/0010-auto-permission-mode.md)
+> **直近の変更 ADR**: [ADR-0011](decisions/0011-confirm-delegate-triggered-by-worker.md)
 
 # Plan — banto
 
