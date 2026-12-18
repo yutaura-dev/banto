@@ -93,7 +93,9 @@ TBD（次回更新時に決定。常駐先の既存の監視基盤で、プロ�
 
 ## デプロイ
 
-flake の `nixosModules.default` を作者の NixOS 設定から取り込み、`services.banto.enable` で有効にする（Phase 1 で実装）。
+変更はブランチから PR にし、マージは主人が決める。デプロイは番頭の `deploy` の道具を主人がカードで承認したときだけ行う（次の節）。監督役（`deploy/banto-deploy`）を変えたときは、マージのあと主人が `deploy/install.sh` を実行する。
+
+今は systemd のユーザー unit で動かしている。M4 で flake の `nixosModules.default` を作者の NixOS 設定から取り込む形に移す（[ADR-0009](decisions/0009-self-deploy-with-rollback.md)）。
 
 ## 常駐と自己デプロイ
 
