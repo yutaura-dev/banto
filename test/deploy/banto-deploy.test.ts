@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -16,10 +16,19 @@ type SlackCall = { method: string; fields: Record<string, string>; returnedTs: s
  */
 const FAKES: Record<string, string> = {
   // スレッドへの投稿には別の ts を返す。書き換えが進み具合の投稿か、スレッドのどの 1 通に向いているかを見分けるため
+  // FAKE_SLACK_STALLS: スレッドの 1 通への書き換えが返らない。--max-time があれば本物と同じく 28 で終わる（テストを遅くしないよう待ちは短い）。
+  // 途中の書き換えだけは上限によらず止まり続け、監督役が待ちを打ち切ることを確かめる
   curl: `#!/usr/bin/env bash
 ts="${PROGRESS_TS}"
 for arg in "$@"; do [[ "$arg" == thread_ts=* ]] && ts="1700000001.$$"; done
 printf '%s\\0' "$@" "__ts=$ts" > "$FAKE_CALLS/$(date +%s%N)-$$"
+args="$*"
+if [[ -n "\${FAKE_SLACK_STALLS:-}" && "$args" == *chat.update* && "$args" != *"ts=${PROGRESS_TS}"* ]]; then
+  exec {fd}<> <(:)
+  if [[ "$args" == *"--max-time"* && "$args" != *途中* ]]; then read -t 0.2 -u "$fd" || true; exit 28; fi
+  read -t 60 -u "$fd" || true
+  exit 28
+fi
 printf '{"ok":true,"channel":"C-main","ts":"%s"}' "$ts"
 `,
   git: `#!/usr/bin/env bash
@@ -87,8 +96,9 @@ beforeEach(() => {
 
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-function deploy(env: Record<string, string> = {}) {
+function deploy(env: Record<string, string> = {}, options: { timeout?: number } = {}) {
   return Bun.spawnSync(["bash", SCRIPT, NEW_SHA], {
+    ...options,
     env: {
       PATH: `${join(root, "bin")}:${process.env.PATH}`,
       HOME: root,
@@ -245,6 +255,19 @@ describe("banto-deploy の進み具合の知らせ", () => {
     expect(final?.fields.text).toContain("⚠️");
     expect(final?.fields.text).toContain("bbbbbbbb");
   }, 15_000);
+
+  it("スレッドへの書き換えに Slack が応答しなくなっても、前のリリースに戻すところまで進んで終わる", () => {
+    givenPreviousRelease();
+
+    const result = deploy({ FAKE_BROKEN_SHA: NEW_SHA, FAKE_SLACK_STALLS: "1" }, { timeout: 40_000 });
+
+    expect(result.exitCode).toBe(1);
+    expect(readlinkSync(join(state, "current"))).toBe(join(state, "releases", OLD_SHA));
+    const final = slackCalls()
+      .filter((call) => call.method === "chat.update" && call.fields.ts === PROGRESS_TS)
+      .at(-1);
+    expect(final?.fields.text).toContain("⚠️");
+  }, 45_000);
 });
 
 describe("banto-deploy のログの途中経過", () => {
@@ -279,5 +302,13 @@ describe("banto-deploy のログの途中経過", () => {
     expect(allTexts).toContain("テスト実行中 token=[伏せました] [伏せました]");
     expect(allTexts).not.toContain("xoxb-1234");
     expect(allTexts).not.toContain("plain-looking-app-secret");
+  });
+});
+
+describe("banto-deploy@.service", () => {
+  it("監督役がどこかで止まっても終わらせるよう、起動にかける時間に上限がある", () => {
+    const unit = readFileSync(resolve(import.meta.dir, "../../deploy/systemd/banto-deploy@.service"), "utf8");
+
+    expect(unit).toMatch(/^TimeoutStartSec=(?!infinity)\S+$/m);
   });
 });

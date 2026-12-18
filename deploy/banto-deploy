@@ -29,13 +29,16 @@ error_pattern='error|exception|fatal|unhandled|panic'
 # 段階ごとに新しく投稿しないのは、#main が監督役の投稿で埋まるのを避けるため
 progress_ts=""
 
+# Slack が止まっていても、待つのはこの秒数まで。上限なしで待つと、起動しないリリースを前に戻す手前で止まってしまうため
+slack_max_seconds=10
+
 slack() {
   # Slack に届かなくてもデプロイの成否は変えない。内容はジャーナルにも残る
   local method="$1"
   shift
   local args=(--data-urlencode "channel=${BANTO_MAIN_SLACK_CHANNEL_ID:-}")
   for field in "$@"; do args+=(--data-urlencode "$field"); done
-  curl -sS -X POST "https://slack.com/api/$method" \
+  curl -sS --connect-timeout 5 --max-time "$slack_max_seconds" -X POST "https://slack.com/api/$method" \
     -H "Authorization: Bearer ${BANTO_SLACK_BOT_TOKEN:-}" \
     "${args[@]}" 2>/dev/null || true
 }
@@ -133,12 +136,34 @@ live_start() {
   live_pid=$!
 }
 
-live_finish() {
-  if [[ -n "$live_pid" ]]; then
-    kill "$live_pid" 2>/dev/null || true
-    wait "$live_pid" 2>/dev/null || true
-    live_pid=""
+live_stop_seconds=3
+
+# sleep を使わない理由: sleep の終わりを待つあいだは、相手が先に終わっても抜けられないため。read -t なら 0.1 秒ごとに確かめられる
+wait_at_most() {
+  local seconds="$1" pid="$2" fd tick
+  exec {fd}<> <(:)
+  for ((tick = 0; tick < seconds * 10; tick++)); do
+    kill -0 "$pid" 2>/dev/null || break
+    read -r -t 0.1 -u "$fd" _ || true
+  done
+  exec {fd}<&-
+}
+
+stop_live_loop() {
+  [[ -n "$live_pid" ]] || return 0
+  kill "$live_pid" 2>/dev/null || true
+  wait_at_most "$live_stop_seconds" "$live_pid"
+  if kill -0 "$live_pid" 2>/dev/null; then
+    # 子の curl も止める理由: 親だけ止めると、残った curl があとから古い途中経過で最終の内容を上書きしうるため
+    pkill -KILL -P "$live_pid" 2>/dev/null || true
+    kill -KILL "$live_pid" 2>/dev/null || true
   fi
+  wait "$live_pid" 2>/dev/null || true
+  live_pid=""
+}
+
+live_finish() {
+  stop_live_loop
   if [[ -z "$live_ts" ]]; then
     detail "$1" >/dev/null
     return 0
