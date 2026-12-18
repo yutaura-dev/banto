@@ -32,6 +32,12 @@ describe("buildClaudeArgs", () => {
     ]);
   });
 
+  it("claude.ai のログインを使わない --bare は付けない", () => {
+    for (const plan of [{ kind: "start", sessionId: "s-1" }, { kind: "resume", sessionId: "s-1" }] as const) {
+      expect(buildClaudeArgs(plan)).not.toContain("--bare");
+    }
+  });
+
   it("権限確認を飛ばすフラグは決して付けない", () => {
     const args = buildClaudeArgs({ kind: "start", sessionId: "s-1" });
 

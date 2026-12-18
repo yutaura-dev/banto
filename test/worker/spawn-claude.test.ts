@@ -77,6 +77,22 @@ describe("createClaudeRunner", () => {
     expect(envKeys.filter((key) => key.startsWith("SLACK_"))).toEqual([]);
   });
 
+  it("API key は手代の環境に渡さず、サブスクリプションのログインで動かす", async () => {
+    const run = createClaudeRunner({
+      command: fakeClaude,
+      cwd: dir,
+      env: { PATH: process.env.PATH ?? "", ANTHROPIC_API_KEY: "sk-x", ANTHROPIC_AUTH_TOKEN: "x", ANTHROPIC_MODEL: "kept" },
+    });
+
+    const outcome = await run({ kind: "start", sessionId: "s-1" }, "hi");
+
+    if (!outcome.ok) throw new Error(outcome.error);
+    const envKeys: string[] = JSON.parse(outcome.text).envKeys;
+    expect(envKeys).not.toContain("ANTHROPIC_API_KEY");
+    expect(envKeys).not.toContain("ANTHROPIC_AUTH_TOKEN");
+    expect(envKeys).toContain("ANTHROPIC_MODEL");
+  });
+
   it("結果を出さずに終わったら、終了コードと stderr を添えて失敗にする", async () => {
     const run = createClaudeRunner({ command: fakeClaude, cwd: dir });
 
