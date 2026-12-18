@@ -8,17 +8,19 @@ const NEW_SHA = "a".repeat(40);
 const OLD_SHA = "b".repeat(40);
 const PROGRESS_TS = "1700000000.000100";
 
-type SlackCall = { method: string; fields: Record<string, string> };
+type SlackCall = { method: string; fields: Record<string, string>; returnedTs: string };
 
 /**
  * 監督役が呼ぶ外のコマンド（curl / git / bun / systemctl / journalctl / sleep）を偽物に差し替えて、
  * Slack に何を送ったかだけを見る。偽物の振る舞いは環境変数で切り替える。
  */
 const FAKES: Record<string, string> = {
+  // スレッドへの投稿には別の ts を返す。書き換えが進み具合の投稿か、スレッドのどの 1 通に向いているかを見分けるため
   curl: `#!/usr/bin/env bash
-n=$(ls "$FAKE_CALLS" | wc -l)
-printf '%s\\0' "$@" > "$FAKE_CALLS/$(printf '%04d' "$n")"
-printf '{"ok":true,"channel":"C-main","ts":"${PROGRESS_TS}"}'
+ts="${PROGRESS_TS}"
+for arg in "$@"; do [[ "$arg" == thread_ts=* ]] && ts="1700000001.$$"; done
+printf '%s\\0' "$@" "__ts=$ts" > "$FAKE_CALLS/$(date +%s%N)-$$"
+printf '{"ok":true,"channel":"C-main","ts":"%s"}' "$ts"
 `,
   git: `#!/usr/bin/env bash
 case "$*" in
@@ -27,6 +29,8 @@ case "$*" in
 esac
 `,
   bun: `#!/usr/bin/env bash
+if [[ "$1" == "test" && -n "\${FAKE_TEST_OUTPUT:-}" ]]; then printf '%s\\n' "$FAKE_TEST_OUTPUT"; fi
+if [[ "$1" == "test" && -n "\${FAKE_WAIT_FOR_CHECK_LOG:-}" ]]; then wait-for-live-update "$FAKE_WAIT_FOR_CHECK_LOG" || exit 1; fi
 if [[ "$1" == "test" && -n "\${FAKE_TEST_FAIL:-}" ]]; then echo "(fail) テストが 1 件落ちました"; exit 1; fi
 echo "bun $*"
 `,
@@ -34,7 +38,9 @@ echo "bun $*"
 case "$*" in
   *MainPID*) echo 4242 ;;
   *NRestarts*) echo 0 ;;
-  *is-active*) echo active ;;
+  *is-active*)
+    if [[ -n "\${FAKE_WAIT_FOR_BOOT_LOG:-}" ]]; then wait-for-live-update "$FAKE_WAIT_FOR_BOOT_LOG" || exit 1; fi
+    echo active ;;
   *restart*)
     if [[ "$(basename "$(readlink -f "$BANTO_STATE_DIR/current")")" != "\${FAKE_BROKEN_SHA:-}" ]]; then
       echo '{"pid":4242}' > "$BANTO_STATE_DIR/ready.json"
@@ -46,6 +52,20 @@ printf '%s' "\${FAKE_JOURNAL:-}"
 `,
   sleep: `#!/usr/bin/env bash
 exit 0
+`,
+  // 監督役が途中で chat.update を送るまで、検査や起動確認を止めておく。届かなければ失敗させ、デプロイも落とす。
+  // 偽の sleep はすぐ終わるので、ここでは read -t で本当に待ち、回数に上限を置いてテストが止まらないようにする
+  "wait-for-live-update": `#!/usr/bin/env bash
+exec {fd}<> <(:)
+for _ in $(seq 40); do
+  for file in "$FAKE_CALLS"/*; do
+    [[ -f "$file" ]] || continue
+    call="$(tr '\\0' '\\n' < "$file")"
+    [[ "$call" == *chat.update* && "$call" == *"$1"* ]] && exit 0
+  done
+  read -t 0.05 -u "$fd" || true
+done
+exit 1
 `,
 };
 
@@ -95,8 +115,28 @@ function slackCalls(): SlackCall[] {
         const eq = arg.indexOf("=");
         fields[arg.slice(0, eq)] = arg.slice(eq + 1);
       });
-      return { method: url.replace("https://slack.com/api/", ""), fields };
+      const returnedTs = args.find((arg) => arg.startsWith("__ts="))?.slice("__ts=".length) ?? "";
+      return { method: url.replace("https://slack.com/api/", ""), fields, returnedTs };
     });
+}
+
+/** スレッドに投稿した 1 通ごとに、最初の文とその後の書き換えを順に並べる */
+function threadMessages(): string[][] {
+  const messages = new Map<string, string[]>();
+  for (const call of slackCalls()) {
+    if (call.method === "chat.postMessage" && call.fields.thread_ts === PROGRESS_TS) {
+      messages.set(call.returnedTs, [call.fields.text ?? ""]);
+    } else if (call.method === "chat.update") {
+      messages.get(call.fields.ts ?? "")?.push(call.fields.text ?? "");
+    }
+  }
+  return [...messages.values()];
+}
+
+function threadText(): string {
+  return threadMessages()
+    .map((history) => history.at(-1))
+    .join("\n");
 }
 
 function givenPreviousRelease() {
@@ -121,8 +161,7 @@ describe("banto-deploy の進み具合の知らせ", () => {
     const result = deploy();
 
     expect(result.exitCode).toBe(0);
-    const updates = slackCalls().filter((call) => call.method === "chat.update");
-    expect(updates.every((call) => call.fields.ts === PROGRESS_TS)).toBe(true);
+    const updates = slackCalls().filter((call) => call.method === "chat.update" && call.fields.ts === PROGRESS_TS);
     expect(updates.map((call) => call.fields.text)).toEqual([
       expect.stringContaining("起動を確かめています"),
       expect.stringContaining("✅"),
@@ -133,21 +172,22 @@ describe("banto-deploy の進み具合の知らせ", () => {
     const result = deploy({ FAKE_TEST_FAIL: "1" });
 
     expect(result.exitCode).toBe(1);
-    const calls = slackCalls();
-    expect(calls.find((call) => call.method === "chat.update")?.fields.text).toContain("❌");
-    const detail = calls.find((call) => call.fields.thread_ts === PROGRESS_TS);
-    expect(detail?.fields.text).toContain("テストが 1 件落ちました");
+    const final = slackCalls()
+      .filter((call) => call.method === "chat.update" && call.fields.ts === PROGRESS_TS)
+      .at(-1);
+    expect(final?.fields.text).toContain("❌");
+    expect(threadText()).toContain("テストが 1 件落ちました");
   });
 
   it("起動後のログにエラーらしい行があれば、件数を本文に出し、ログをスレッドに書く", () => {
     deploy({ FAKE_JOURNAL: "booted\nError: Slack の接続に失敗しました\nready\n" });
 
-    const calls = slackCalls();
-    const final = calls.filter((call) => call.method === "chat.update").at(-1);
+    const final = slackCalls()
+      .filter((call) => call.method === "chat.update" && call.fields.ts === PROGRESS_TS)
+      .at(-1);
     expect(final?.fields.text).toContain("✅");
     expect(final?.fields.text).toContain("エラーらしい行が 1 行");
-    const detail = calls.find((call) => call.fields.thread_ts === PROGRESS_TS);
-    expect(detail?.fields.text).toContain("Error: Slack の接続に失敗しました");
+    expect(threadText()).toContain("Error: Slack の接続に失敗しました");
   });
 
   it("スレッドに書くログからは、トークンらしい文字列を伏せる", () => {
@@ -155,7 +195,7 @@ describe("banto-deploy の進み具合の知らせ", () => {
       FAKE_JOURNAL: "token=xoxb-1234-5678-abcdEFGH\nkey sk-ant-api03-SECRETvalue\nAuthorization: Bearer abc.def-ghi\n",
     });
 
-    const detail = slackCalls().find((call) => call.fields.thread_ts === PROGRESS_TS)?.fields.text ?? "";
+    const detail = threadText();
     expect(detail).not.toContain("xoxb-1234");
     expect(detail).not.toContain("SECRETvalue");
     expect(detail).not.toContain("abc.def-ghi");
@@ -165,7 +205,7 @@ describe("banto-deploy の進み具合の知らせ", () => {
   it("Slack の app トークンと、小文字の bearer の値も伏せる", () => {
     deploy({ FAKE_JOURNAL: "app=xapp-1-A0123-4567-abcdef\nauthorization: bearer lowercase.secret\n" });
 
-    const detail = slackCalls().find((call) => call.fields.thread_ts === PROGRESS_TS)?.fields.text ?? "";
+    const detail = threadText();
     expect(detail).not.toContain("xapp-1-A0123");
     expect(detail).not.toContain("lowercase.secret");
   });
@@ -177,7 +217,7 @@ describe("banto-deploy の進み具合の知らせ", () => {
       FAKE_JOURNAL: "connecting with plain-looking-app-secret\nauth another/odd+secret= ok\n",
     });
 
-    const detail = slackCalls().find((call) => call.fields.thread_ts === PROGRESS_TS)?.fields.text ?? "";
+    const detail = threadText();
     expect(detail).not.toContain("plain-looking-app-secret");
     expect(detail).not.toContain("another/odd+secret=");
     expect(detail).toContain("connecting with [伏せました]");
@@ -187,7 +227,7 @@ describe("banto-deploy の進み具合の知らせ", () => {
     deploy({ FAKE_JOURNAL: "booted\nready\n" });
 
     const final = slackCalls()
-      .filter((call) => call.method === "chat.update")
+      .filter((call) => call.method === "chat.update" && call.fields.ts === PROGRESS_TS)
       .at(-1);
     expect(final?.fields.text).toContain("✅");
     expect(final?.fields.text).not.toContain("エラーらしい行");
@@ -200,9 +240,44 @@ describe("banto-deploy の進み具合の知らせ", () => {
 
     expect(result.exitCode).toBe(1);
     const final = slackCalls()
-      .filter((call) => call.method === "chat.update")
+      .filter((call) => call.method === "chat.update" && call.fields.ts === PROGRESS_TS)
       .at(-1);
     expect(final?.fields.text).toContain("⚠️");
     expect(final?.fields.text).toContain("bbbbbbbb");
   }, 15_000);
+});
+
+describe("banto-deploy のログの途中経過", () => {
+  it("検査のあいだ、スレッドの 1 通を書き換えて検査ログの末尾を出し、終わったら最終の末尾にする", () => {
+    const result = deploy({ FAKE_TEST_OUTPUT: "(pass) 12 件目を実行中", FAKE_WAIT_FOR_CHECK_LOG: "12 件目を実行中" });
+
+    expect(result.exitCode).toBe(0);
+    const checkLog = threadMessages().find((history) => history.some((text) => text.includes("12 件目を実行中")));
+    expect(checkLog?.length).toBeGreaterThanOrEqual(3);
+    expect(checkLog?.at(-1)).toContain("検査ログの末尾");
+    expect(checkLog?.at(-1)).toContain("12 件目を実行中");
+  });
+
+  it("起動を確かめるあいだも、スレッドの 1 通を書き換えて起動後のログを出す", () => {
+    const result = deploy({ FAKE_JOURNAL: "Slack に接続しています\n", FAKE_WAIT_FOR_BOOT_LOG: "Slack に接続しています" });
+
+    expect(result.exitCode).toBe(0);
+    const bootLog = threadMessages().find((history) => history.some((text) => text.includes("Slack に接続しています")));
+    expect(bootLog?.length).toBeGreaterThanOrEqual(3);
+    expect(bootLog?.at(-1)).toContain("末尾 40 行");
+  });
+
+  it("途中の書き換えでも、トークンらしい文字列と環境変数の秘匿値を伏せる", () => {
+    const result = deploy({
+      BANTO_SLACK_APP_TOKEN: "plain-looking-app-secret",
+      FAKE_TEST_OUTPUT: "テスト実行中 token=xoxb-1234-5678-abcdEFGH plain-looking-app-secret",
+      FAKE_WAIT_FOR_CHECK_LOG: "テスト実行中",
+    });
+
+    expect(result.exitCode).toBe(0);
+    const allTexts = threadMessages().flat().join("\n");
+    expect(allTexts).toContain("テスト実行中 token=[伏せました] [伏せました]");
+    expect(allTexts).not.toContain("xoxb-1234");
+    expect(allTexts).not.toContain("plain-looking-app-secret");
+  });
 });

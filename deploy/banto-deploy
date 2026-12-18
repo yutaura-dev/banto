@@ -22,6 +22,7 @@ ready_timeout="${BANTO_DEPLOY_READY_TIMEOUT:-120}"
 stable_seconds=30
 keep_releases=3
 journal_lines=40
+build_log_lines=20
 error_pattern='error|exception|fatal|unhandled|panic'
 
 # 進み具合は 1 通の投稿を書き換えて伝え、詳細はその投稿のスレッドに書く。
@@ -73,10 +74,14 @@ redact_patterns() {
     -e "s/([Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+)[^[:space:]\"']+/\1$redacted_mark/g"
 }
 
+# ログをそのまま出さず伏せる理由: 本体のログやテストの出力に、Slack や Anthropic のトークンが紛れることがあるため
+redact() {
+  redact_env_values "$1" | redact_patterns
+}
+
 detail() {
   local text
-  # ログをそのまま出さず伏せる理由: 本体のログやテストの出力に、Slack や Anthropic のトークンが紛れることがあるため
-  text="$(redact_env_values "$1" | redact_patterns)"
+  text="$(redact "$1")"
   echo "$text"
   if [[ -n "$progress_ts" ]]; then
     slack chat.postMessage "thread_ts=$progress_ts" "text=$text" >/dev/null
@@ -89,6 +94,62 @@ code_block() {
   printf '```\n%s\n```' "$1"
 }
 
+log_message() {
+  printf '%s\n%s' "$1" "$(code_block "${2:-（出力はまだありません）}")"
+}
+
+# 検査や起動確認のあいだのログは、スレッドの 1 通を書き換えて見せる。投稿を足し続けないのは、スレッドがログで埋まるのを避けるため。
+# 書き換えは live_interval 秒おきに、中身が変わったときだけ行う。chat.update のレート制限（1 分に約 50 回）に収めるため
+live_interval=5
+live_ts=""
+live_pid=""
+trap '[[ -z "$live_pid" ]] || kill "$live_pid" 2>/dev/null || true' EXIT
+
+# $1 見出し、残り: ログの末尾を出すコマンド
+live_start() {
+  local heading="$1"
+  shift
+  live_ts=""
+  live_pid=""
+  [[ -n "$progress_ts" ]] || return 0
+  live_ts="$(slack chat.postMessage "thread_ts=$progress_ts" "text=$(redact "$(log_message "⏳ $heading（途中）" "")")" |
+    sed -n 's/.*"ts":"\([0-9.]*\)".*/\1/p')"
+  [[ -n "$live_ts" ]] || return 0
+  # 書き換えを検査や起動確認の流れに挟まず裏で回す理由: bun test や healthy の sleep の最中は、その流れが止まっていて書き換えられないため
+  (
+    # 書き換えの curl の途中で止められても、送り終えてから抜ける。最終の内容のあとに途中経過が届いて上書きしないようにするため
+    trap 'exit 0' TERM
+    local last="" log
+    while kill -0 "$$" 2>/dev/null; do
+      # sleep を & と wait に分ける理由: sleep をそのまま待つと、TERM を受けても sleep が終わるまで（最大 live_interval 秒）抜けられないため
+      sleep "$live_interval" &
+      wait $! || true
+      log="$("$@" 2>/dev/null || true)"
+      [[ "$log" != "$last" ]] || continue
+      last="$log"
+      slack chat.update "ts=$live_ts" "text=$(redact "$(log_message "⏳ $heading（途中。${live_interval} 秒おきに書き換えます）" "$log")")" >/dev/null
+    done
+  ) >/dev/null 2>&1 &
+  live_pid=$!
+}
+
+live_finish() {
+  if [[ -n "$live_pid" ]]; then
+    kill "$live_pid" 2>/dev/null || true
+    wait "$live_pid" 2>/dev/null || true
+    live_pid=""
+  fi
+  if [[ -z "$live_ts" ]]; then
+    detail "$1" >/dev/null
+    return 0
+  fi
+  local text
+  text="$(redact "$1")"
+  echo "$text"
+  slack chat.update "ts=$live_ts" "text=$text" >/dev/null
+  live_ts=""
+}
+
 build() {
   if [[ -f "$release/.banto-built" ]]; then return 0; fi
   [[ -d "$source_dir" ]] || git clone --bare --quiet "$repo" "$source_dir" || return 1
@@ -96,7 +157,7 @@ build() {
   rm -rf "$release"
   mkdir -p "$release"
   git -C "$source_dir" archive "$sha" | tar -x -C "$release" || return 1
-  # set -e に任せず && と || return でつなぐ理由: build は `if ! build` の中で呼ぶので set -e が効かず、
+  # set -e に任せず && と || return でつなぐ理由: build は `build || build_status=$?` の形で呼ぶので set -e が効かず、
   # 検査が落ちても先へ進んで .banto-built を書いてしまうため
   (
     cd "$release" &&
@@ -141,37 +202,45 @@ cleanup_old_releases() {
   done
 }
 
+check_log() {
+  tail -n "$build_log_lines" "$release.build.log" 2>/dev/null || true
+}
+
 boot_journal() {
   journalctl --user -u "$unit" --since "@$1" --no-pager -o cat 2>/dev/null | tail -n "$journal_lines" || true
 }
 
-report_boot_journal() {
-  local log errors
-  log="$(boot_journal "$1")"
-  [[ -n "$log" ]] || { echo 0; return; }
-  errors="$(grep -ciE "$error_pattern" <<<"$log" || true)"
-  detail "起動後の \`$unit\` のログ（末尾 $journal_lines 行）
-$(code_block "$log")" >/dev/null
-  echo "$errors"
+# エラーらしい行の数を echo でなく boot_errors で返す理由: $(...) で呼ぶと、live_start が立てた状態が呼び出し元に残らないため
+# $1 起動させた時刻、$2 起動させたリリースの短い sha
+boot_errors=0
+watch_boot() {
+  local since="$1" heading="\`$2\` の起動後の \`$unit\` のログ" status=0 log
+  live_start "$heading" boot_journal "$since"
+  healthy || status=$?
+  log="$(boot_journal "$since")"
+  boot_errors="$(grep -ciE "$error_pattern" <<<"$log" || true)"
+  live_finish "$(log_message "$heading（末尾 $journal_lines 行）" "$log")"
+  return "$status"
 }
 
-progress "🚀 \`$short\` のデプロイを始めました。検査中です（install / 型検査 / テスト）"
+progress "🚀 \`$short\` のデプロイを始めました。検査中です（install / 型検査 / テスト）。ログはスレッドに出します"
 mkdir -p "$releases"
-if ! build; then
+live_start "検査ログ" check_log
+build_status=0
+build || build_status=$?
+live_finish "$(log_message "検査ログの末尾（全体は $release.build.log）" "$(check_log)")"
+if ((build_status != 0)); then
   progress "❌ \`$short\` の検査に失敗したので、入れ替えませんでした。ログはスレッドに書きました"
-  detail "検査ログの末尾（全体は $release.build.log）
-$(code_block "$(tail -n 20 "$release.build.log" 2>/dev/null)")"
   exit 1
 fi
 
 previous="$(readlink -f "$current" 2>/dev/null || true)"
-progress "🔄 \`$short\` の検査が通りました。入れ替えて、起動を確かめています"
+progress "🔄 \`$short\` の検査が通りました。入れ替えて、起動を確かめています。ログはスレッドに出します"
 switched_at="$(date +%s)"
 switch_to "$release"
-if healthy; then
-  errors="$(report_boot_journal "$switched_at")"
-  if ((errors > 0)); then
-    progress "✅ \`$short\` をデプロイしました。起動後のログにエラーらしい行が $errors 行あります（スレッドを見てください）"
+if watch_boot "$switched_at" "$short"; then
+  if ((boot_errors > 0)); then
+    progress "✅ \`$short\` をデプロイしました。起動後のログにエラーらしい行が $boot_errors 行あります（スレッドを見てください）"
   else
     progress "✅ \`$short\` をデプロイしました"
   fi
@@ -179,11 +248,12 @@ if healthy; then
   exit 0
 fi
 
-report_boot_journal "$switched_at" >/dev/null
 if [[ -n "$previous" && -d "$previous" ]]; then
+  previous_short="$(basename "$previous" | cut -c1-8)"
+  restored_at="$(date +%s)"
   switch_to "$previous"
-  if healthy; then
-    progress "⚠️ \`$short\` は起動を確かめられなかったので、前のリリース \`$(basename "$previous" | cut -c1-8)\` に戻しました。起動しなかったときのログはスレッドに書きました"
+  if watch_boot "$restored_at" "$previous_short"; then
+    progress "⚠️ \`$short\` は起動を確かめられなかったので、前のリリース \`$previous_short\` に戻しました。起動しなかったときのログはスレッドに書きました"
   else
     progress "🚨 \`$short\` も前のリリースも起動を確かめられませんでした。SSH か Remote Control で直してください"
   fi
