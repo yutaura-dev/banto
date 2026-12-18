@@ -16,7 +16,13 @@ describe("loadWorkerConfig", () => {
   it("必須の値がそろっていれば、既定値を補って設定を返す", () => {
     expect(loadWorkerConfig(REQUIRED)).toEqual({
       ownerId: "U-owner",
-      slack: { botToken: "bot-token", appToken: "app-token", channelId: "C-worker", mainChannelId: "C-main" },
+      slack: {
+        botToken: "bot-token",
+        appToken: "app-token",
+        channelId: "C-worker",
+        mainChannelId: "C-main",
+        personas: { main: { username: "番頭", iconEmoji: ":older_man:" }, worker: { username: "手代", iconEmoji: ":boy:" } },
+      },
       reposRoot: "/home/someone/work/github.com",
       allowedOrgs: new Set(["some-org"]),
       maxConcurrency: 3,
@@ -71,5 +77,24 @@ describe("loadWorkerConfig", () => {
 
   it("デプロイに使うリポジトリの URL を指定できる", () => {
     expect(loadWorkerConfig({ ...REQUIRED, BANTO_DEPLOY_REPO: "https://example.com/some-org/some-repo.git" }).deployRepo).toBe("https://example.com/some-org/some-repo.git");
+  });
+
+  it("番頭と手代の投稿の名前とアイコンを変えられる", () => {
+    const config = loadWorkerConfig({
+      ...REQUIRED,
+      BANTO_MAIN_SLACK_USERNAME: "ばんとう",
+      BANTO_MAIN_SLACK_ICON_EMOJI: ":tea:",
+      BANTO_WORKER_SLACK_USERNAME: "てだい",
+      BANTO_WORKER_SLACK_ICON_EMOJI: ":hammer_and_wrench:",
+    });
+
+    expect(config.slack.personas).toEqual({
+      main: { username: "ばんとう", iconEmoji: ":tea:" },
+      worker: { username: "てだい", iconEmoji: ":hammer_and_wrench:" },
+    });
+  });
+
+  it("アイコンの絵文字が :name: の形でなければエラーにする", () => {
+    expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_SLACK_ICON_EMOJI: "boy" })).toThrow(/BANTO_WORKER_SLACK_ICON_EMOJI/);
   });
 });

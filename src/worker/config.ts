@@ -2,7 +2,14 @@ import { join } from "node:path";
 
 export type WorkerConfig = {
   ownerId: string;
-  slack: { botToken: string; appToken: string; channelId: string; mainChannelId: string };
+  slack: {
+    botToken: string;
+    appToken: string;
+    channelId: string;
+    mainChannelId: string;
+    /** 番頭と手代の投稿に出す名前とアイコン（ADR-0014） */
+    personas: { main: SlackPersona; worker: SlackPersona };
+  };
   reposRoot: string;
   allowedOrgs: ReadonlySet<string>;
   maxConcurrency: number;
@@ -16,6 +23,8 @@ export type WorkerConfig = {
   deployRepo?: string;
   claudeExecutable?: string;
 };
+
+export type SlackPersona = { username: string; iconEmoji: string };
 
 type Env = Record<string, string | undefined>;
 
@@ -43,6 +52,10 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
       appToken: required("BANTO_SLACK_APP_TOKEN"),
       channelId: required("BANTO_WORKER_SLACK_CHANNEL_ID"),
       mainChannelId: required("BANTO_MAIN_SLACK_CHANNEL_ID"),
+      personas: {
+        main: persona(env, "BANTO_MAIN_SLACK", { username: "番頭", iconEmoji: ":older_man:" }),
+        worker: persona(env, "BANTO_WORKER_SLACK", { username: "手代", iconEmoji: ":boy:" }),
+      },
     },
     reposRoot: required("BANTO_WORKER_REPOS_ROOT"),
     allowedOrgs: parseAllowedOrgs(required("BANTO_WORKER_ALLOWED_ORGS")),
@@ -62,6 +75,16 @@ function parseAllowedOrgs(value: string): ReadonlySet<string> {
   const orgs = value.split(",").map((org) => org.trim().toLowerCase()).filter((org) => org !== "");
   if (orgs.length === 0) throw new Error(`BANTO_WORKER_ALLOWED_ORGS must list at least one org: ${value}`);
   return new Set(orgs);
+}
+
+// Slack の絵文字の名前に使える文字。囲みのコロンが無いと Slack はアイコンとして読まないので、起動時に気づけるようにする
+const ICON_EMOJI_PATTERN = /^:[a-z0-9_+'-]+:$/;
+
+function persona(env: Env, prefix: string, fallback: SlackPersona): SlackPersona {
+  const iconKey = `${prefix}_ICON_EMOJI`;
+  const iconEmoji = env[iconKey] || fallback.iconEmoji;
+  if (!ICON_EMOJI_PATTERN.test(iconEmoji)) throw new Error(`${iconKey} must look like :emoji_name:: ${iconEmoji}`);
+  return { username: env[`${prefix}_USERNAME`] || fallback.username, iconEmoji };
 }
 
 function parseMaxConcurrency(value: string | undefined): number {
