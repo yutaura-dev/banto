@@ -49,12 +49,22 @@ progress() {
   fi
 }
 
+redact() {
+  sed -E \
+    -e 's/xox[a-z]-[A-Za-z0-9-]+/[伏せました]/g' \
+    -e 's/sk-[A-Za-z0-9_-]{8,}/[伏せました]/g' \
+    -e 's/(Bearer )[A-Za-z0-9._~+\/=-]+/\1[伏せました]/g'
+}
+
 detail() {
-  echo "$1"
+  local text
+  # ログをそのまま出さず伏せる理由: 本体のログやテストの出力に、Slack や Anthropic のトークンが紛れることがあるため
+  text="$(redact <<<"$1")"
+  echo "$text"
   if [[ -n "$progress_ts" ]]; then
-    slack chat.postMessage "thread_ts=$progress_ts" "text=$1" >/dev/null
+    slack chat.postMessage "thread_ts=$progress_ts" "text=$text" >/dev/null
   else
-    slack chat.postMessage "text=$1" >/dev/null
+    slack chat.postMessage "text=$text" >/dev/null
   fi
 }
 
