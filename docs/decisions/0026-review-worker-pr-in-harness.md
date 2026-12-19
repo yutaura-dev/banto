@@ -89,8 +89,15 @@
   - Critical か High の指摘を直さずに残すことになりそうな場合
 - banto のコードも、レビュー役の判断に関係なく相談に回す。レビュー役は自分が何回目のレビューかを知らず、差分の中身や大きさは形から確かめられるので、レビュー役の判断だけに任せない
   - 上限の 2 回まで直させても直すべき指摘が残ったとき（`outcome="unresolved"`）と、Critical か High の指摘が残っているとき
-  - PR が機微なパスを変えたとき。機微でないとみなすのは、`docs/**`、`test/**`、トップの `*.md` だけで、それ以外（`src/**`、`deploy/**`、`slack-apps/**`、ドットファイル、設定ファイルなど）はすべて機微とみなす。`docs/` や `test/` の下でも、`.` で始まる名前と CLAUDE.md・AGENTS.md は機微とみなす。一覧は定数（`NON_SENSITIVE_PATH_PATTERNS`・`ALWAYS_SENSITIVE_SEGMENT`）にしてテストで固定する
-    - 機微な方を並べない理由: 足し忘れたパスが素通りになるため。振る舞いに効かないと言い切れるものだけを外す
+  - PR が機微なパスを変えたとき。主人の方針で、webapp-review を信頼し、仕組みそのものを変える PR だけ相談する。webapp-review は主人がメンテしている skill で、それなりに信頼してよいため、banto のコードの PR はレビューが通れば番頭の判断でマージする。機微なパスは、banto の仕組みそのものを変えるものを列挙する
+    - レビューの段と相談を決めるもの（router、review*、pull-request、run-journal、config、app、worker-reports）
+    - 無害化とエスケープ（question、prompt）
+    - 信頼と承認（accept、approval、target、workspace、file-access、env、env-keys、手代と番頭のセッションの設定、名前に sandbox・permission・guard・hook・approval を含む src のファイル）
+    - 役割の文（番頭と手代の instructions）
+    - デプロイと監督役（deploy*、supervisor、nixos-switch*、redact、process-guard、`deploy/**`）
+    - 依存とビルド（package.json、bun.lock、bunfig.toml、flake.*、tsconfig.json、renovate.json）
+    - リポジトリの設定（`slack-apps/**`、どの階層でも `.` で始まる名前と CLAUDE.md・AGENTS.md。`.claude/**`・`.github/**`・`.worktreeinclude` もここに入る）
+    - 一覧は定数（`SENSITIVE_PATH_PATTERNS`・`SENSITIVE_SEGMENT_PATTERNS`）にしてテストで固定する。変えたファイルは、名前を変えたものは元の名前と新しい名前の両方で判定する
   - 機微なパスへの指摘を手代に直させたとき
   - 差分の行数が上限（`MAX_REVIEW_DIFF_LINES`）を超えるとき
   - これらの理由は「相談する理由:」の行に載せる
@@ -140,7 +147,7 @@ ADR-0025 は、番頭が自分で webapp-review をかける前提で決まり�
 - **主人の yutaura-toolkit をそのまま `plugins` で渡す**: 同じ plugin の hook が動く。写して要るものだけを渡す
 - **CLAUDE.md を worktree のファイルとして読む**: worktree のファイルは PR の head の中身と同じとは限らず、PR の外のものを写しとして渡しうる
 - **レビュー役の作業ディレクトリを手代の worktree のままにする**: コミットしていないファイルなど、PR の外のものを読ませうる
-- **機微なパスを列挙する**: 足し忘れたパスが素通りになる。安全な方を列挙して反転した
+- **機微でないパス（docs/・test/・トップの *.md）を列挙して、それ以外をすべて機微とする**: 足し忘れは無くなるが、コードを変える PR がほとんど主人への相談になる。主人の方針（webapp-review を信頼し、仕組みそのものを変える PR だけ相談する）と合わないので、機微なものを列挙する形にした
 - **escalate をレビュー役の判断だけにする**: 直しの上限に達したか、Critical/High を残したかは banto のコードが確かめられる。モデルの判断の揺れで相談が抜けないよう、両方を合わせる
 - **レビューの結果を毎回主人に伝える**: 主人が要らないと決めた。主人の注意を、判断が要るものだけに使う
 - **banto の MCP の道具をレビュー役に渡したまま hook だけで断る**: 断られることは守れるが、見えている道具は呼ぼうとされ、hook の決まりを誤って緩めたときの守りが残らない
@@ -164,7 +171,7 @@ ADR-0025 は、番頭が自分で webapp-review をかける前提で決まり�
 - `escalate` の判断はレビュー役のモデルに頼る部分があり、相談すべきものが `false` で来ることもありうる。番頭は `escalate="false"` でも、主人の判断が要ると気づいたものは今までどおり相談する
 - `strictMcpConfig` で主人の設定や plugin の MCP も読まないので、webapp-review が MCP の道具を使うようになっても、レビュー役では使えない
 - webapp-review が Bash で差分を取ろうとすると断られる。差分は banto が置いたファイルから読むよう、prompt とレビュー役の役割の文で伝える
-- 機微でないパスを docs/・test/・トップの *.md に絞ったので、コードを変える PR はほとんど主人への相談になる。主人の方針（判断に困るときと設計の根幹だけ相談）より相談が増える。様子を見て、外せると言い切れるものが見つかれば一覧に足す（テストも合わせて直す）
+- 機微なパスを列挙するので、足し忘れたパスは素通りになり、webapp-review と番頭の判断だけでマージまで進む。名前の語（sandbox・permission など）とドットファイルの規則で漏れを減らし、仕組みに関わるファイルを足したら一覧とテストも合わせて直す
 - レビュー役の webapp-review は、主人が入れた yutaura-toolkit の版に従う。yutaura-toolkit が入っていない、または webapp-review の場所が変わると `failed` になる
 - 段全体の期限は、走っている直しの run を止めない
 - 期限（30 分）を超える大きなレビューは `failed` になり、番頭が自分でレビューする

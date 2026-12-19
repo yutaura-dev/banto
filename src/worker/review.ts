@@ -83,19 +83,41 @@ export const MAX_REVIEW_DIFF_LINES = 3000;
 const MAX_ERROR_CHARS = 500;
 
 /**
- * 変えても、それだけでは主人に相談しないパス（ADR-0026）。これ以外の変更は、レビュー役の判断に関係なく主人に相談する。
- * 機微な方を並べずにこちらを並べる理由: 機微なパスの一覧は、足し忘れたものが素通りになる。
- * 役割の文・権限・デプロイ・依存・設定のどれに当たるかを、新しいファイルごとに漏れなく決め続けられないため、
- * 振る舞いに効かないと言い切れる文書とテストだけを外す
+ * 変えたら、レビュー役の判断に関係なく主人に相談するパス（ADR-0026）。banto の仕組みそのものを変えるものを並べる。
+ * これ以外は、webapp-review が通れば番頭の判断に任せる（主人の方針）。
+ * 機微でない方を並べて反転しない理由: 普通のコードの PR までほとんど相談になり、レビューを信頼して任せる方針と合わないため。
+ * 足し忘れを減らすため、権限に関わる名前（sandbox・permission など）はファイル名の語でも拾う
  */
-export const NON_SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [/^docs\//, /^test\//, /^[^/]+\.md$/];
+export const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
+  // レビューの段と相談を決めるもの
+  /^src\/app\.ts$/,
+  /^src\/worker\/(?:router|review[^/]*|pull-request|run-journal|config)\.ts$/,
+  /^src\/main\/worker-reports\.ts$/,
+  // 無害化とエスケープ
+  /^src\/worker\/question\.ts$/,
+  /^src\/main\/prompt\.ts$/,
+  // 信頼と承認（手代と番頭のセッションの権限・環境変数・作業場所）
+  /^src\/worker\/(?:accept|approval|target|workspace|file-access|env|env-keys|agent)\.ts$/,
+  /^src\/main\/session\.ts$/,
+  /^src\/(?:.+\/)?[^/]*(?:sandbox|permission|guard|hook|approval)[^/]*$/i,
+  // 役割の文
+  /^src\/(?:main|worker)\/instructions\.ts$/,
+  // デプロイと監督役
+  /^src\/main\/(?:deploy[^/]*|supervisor|nixos-switch[^/]*|redact)\.ts$/,
+  /^src\/process-guard\.ts$/,
+  /^deploy\//,
+  // 依存とビルド
+  /^(?:package\.json|bun\.lockb?|bunfig\.toml|flake\.[^/]+|tsconfig\.json|renovate\.json)$/,
+  // リポジトリの設定（ドットファイルと CLAUDE.md・AGENTS.md は SENSITIVE_SEGMENT_PATTERNS で拾う）
+  /^slack-apps\//,
+];
 
 /**
- * 上の一覧に当たっても機微とみなす、パスの区切りごとの名前。
- * . で始まる名前を入れる理由: .claude・.mcp.json・.npmrc のようなツールの設定は、docs/ や test/ の下に置いても読まれうるため。
+ * どの階層にあっても機微とみなす、パスの区切りごとの名前。
+ * . で始まる名前を入れる理由: .claude・.github・.mcp.json・.npmrc のようなツールの設定は、どこに置いても読まれうるため。
  * CLAUDE.md・AGENTS.md を入れる理由: エージェントがその場所で働くときに読む役割の文で、トップでも下の階層でも効くため
  */
-export const ALWAYS_SENSITIVE_SEGMENT: readonly RegExp[] = [/^\./, /^(CLAUDE|AGENTS)\.md$/i];
+export const SENSITIVE_SEGMENT_PATTERNS: readonly RegExp[] = [/^\./, /^(CLAUDE|AGENTS)\.md$/i];
 
 const FIX_SEVERITIES: ReadonlySet<Severity> = new Set(["Critical", "High", "Medium"]);
 const ESCALATE_SEVERITIES: ReadonlySet<Severity> = new Set(["Critical", "High"]);
@@ -108,8 +130,8 @@ const LOCATION_PART = /^[^\s:,、]+:\d+(?:-\d+)?$/;
 const MAX_LOCATION_CHARS = 200;
 
 export function isSensitivePath(path: string): boolean {
-  if (path.split("/").some((segment) => ALWAYS_SENSITIVE_SEGMENT.some((pattern) => pattern.test(segment)))) return true;
-  return !NON_SENSITIVE_PATH_PATTERNS.some((pattern) => pattern.test(path));
+  if (path.split("/").some((segment) => SENSITIVE_SEGMENT_PATTERNS.some((pattern) => pattern.test(segment)))) return true;
+  return SENSITIVE_PATH_PATTERNS.some((pattern) => pattern.test(path));
 }
 
 /**

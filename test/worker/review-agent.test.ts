@@ -232,7 +232,7 @@ describe("createReviewRunner", () => {
     const outcome = await review(CWD, PR, () => {}, stop.signal);
 
     expect(aborted).toBe(true);
-    expect(outcome).toEqual({ ok: false, reason: "aborted", error: expect.any(String), files: MATERIALS.files, alerts: [expect.any(String)], deniedTools: [] });
+    expect(outcome).toEqual({ ok: false, reason: "aborted", error: expect.any(String), files: MATERIALS.files, alerts: [], deniedTools: [] });
   });
 
   it("Bash と書き換える道具を道具の一覧から外し、主人に尋ねるモードにもしない", async () => {

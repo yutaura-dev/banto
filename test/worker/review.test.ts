@@ -11,8 +11,7 @@ import {
   REVIEWER_INSTRUCTIONS,
   reviewAlerts,
   reviewPrompt,
-  NON_SENSITIVE_PATH_PATTERNS,
-  ALWAYS_SENSITIVE_SEGMENT,
+  SENSITIVE_SEGMENT_PATTERNS,
   confineLocations,
   MAX_FIX_FINDINGS,
   MAX_FIX_FINDINGS_CHARS,
@@ -130,44 +129,93 @@ describe("REVIEWER_INSTRUCTIONS", () => {
   });
 });
 
-describe("NON_SENSITIVE_PATH_PATTERNS", () => {
-  it("機微でないとみなすのは docs/・test/ とトップの *.md だけと固定する", () => {
-    expect(NON_SENSITIVE_PATH_PATTERNS.map(String)).toEqual(["/^docs\\//", "/^test\\//", "/^[^/]+\\.md$/"]);
-  });
-
-  it("どこにあっても、. で始まる名前と CLAUDE.md・AGENTS.md は機微とみなす", () => {
-    expect(ALWAYS_SENSITIVE_SEGMENT.map(String)).toEqual(["/^\\./", "/^(CLAUDE|AGENTS)\\.md$/i"]);
+describe("isSensitivePath", () => {
+  it("どの階層でも、. で始まる名前と CLAUDE.md・AGENTS.md は機微とみなす", () => {
+    expect(SENSITIVE_SEGMENT_PATTERNS.map(String)).toEqual(["/^\\./", "/^(CLAUDE|AGENTS)\\.md$/i"]);
   });
 
   it.each([
-    "src/app.ts",
+    // レビューの段と相談を決めるもの
     "src/worker/router.ts",
+    "src/worker/review.ts",
     "src/worker/review-agent.ts",
+    "src/worker/review-workspace.ts",
+    "src/worker/reviewer-guard.ts",
+    "src/worker/pull-request.ts",
+    "src/worker/run-journal.ts",
+    "src/worker/config.ts",
+    "src/app.ts",
+    "src/main/worker-reports.ts",
+    // 無害化とエスケープ
+    "src/worker/question.ts",
+    "src/main/prompt.ts",
+    // 信頼と承認
+    "src/worker/accept.ts",
+    "src/worker/approval.ts",
+    "src/worker/target.ts",
+    "src/worker/workspace.ts",
+    "src/worker/file-access.ts",
+    "src/worker/env.ts",
+    "src/worker/env-keys.ts",
+    "src/worker/agent.ts",
+    "src/main/session.ts",
+    "src/worker/bash-sandbox.ts",
+    "src/adapters/new-permission-check.ts",
+    "src/main/pre-tool-hook.ts",
+    "src/x/Guard.ts",
+    "src/main/approval-card.ts",
+    // 役割の文
+    "src/main/instructions.ts",
+    "src/worker/instructions.ts",
+    // デプロイと監督役
+    "src/main/deploy.ts",
+    "src/main/deploy-report.ts",
+    "src/main/supervisor.ts",
+    "src/main/nixos-switch.ts",
+    "src/main/nixos-switch-watcher.ts",
+    "src/main/redact.ts",
+    "src/process-guard.ts",
     "deploy/banto-deploy",
-    "slack-apps/banto/manifest.json",
-    ".claude/settings.json",
-    ".github/workflows/ci.yml",
-    ".env",
-    ".worktreeinclude",
-    "CLAUDE.md",
-    "AGENTS.md",
+    "deploy/systemd/banto.service",
+    // 依存とビルド
     "package.json",
     "bun.lock",
+    "bun.lockb",
+    "bunfig.toml",
     "flake.nix",
+    "flake.lock",
     "tsconfig.json",
     "renovate.json",
+    // リポジトリの設定
+    ".claude/settings.json",
+    ".github/workflows/ci.yml",
+    ".worktreeinclude",
+    ".env",
+    ".envrc",
+    "slack-apps/banto/manifest.json",
+    "CLAUDE.md",
+    "AGENTS.md",
     "docs/CLAUDE.md",
+    "src/worker/AGENTS.md",
     "docs/.claude/settings.json",
     "test/.claude/skills/x/SKILL.md",
-    "test/AGENTS.md",
-    "src/README.md",
-    "Docs/a.md",
-    "",
   ])("機微なパスとみなす: %s", (path) => {
     expect(isSensitivePath(path)).toBe(true);
   });
 
-  it.each(["README.md", "CHANGELOG.md", "docs/decisions/0026.md", "docs/a/b.png", "test/worker/review.test.ts"])("機微なパスとみなさない: %s", (path) => {
+  it.each([
+    "src/adapters/chat/progress-card.ts",
+    "src/adapters/slack/stream.ts",
+    "src/main/status.ts",
+    "src/main/images.ts",
+    "src/worker/progress.ts",
+    "README.md",
+    "docs/decisions/0026.md",
+    "test/worker/review.test.ts",
+    // 名前に一覧の名前を含んでいても、src の外なら機微とみなさない
+    "docs/deploy.md",
+    "test/worker/approval.test.ts",
+  ])("機微なパスとみなさない: %s", (path) => {
     expect(isSensitivePath(path)).toBe(false);
   });
 });
@@ -182,6 +230,23 @@ describe("reviewAlerts", () => {
 
   it("差分の行数が上限を超えていれば、相談の理由にする", () => {
     expect(reviewAlerts({ files: ["docs/a.md"], diffLines: MAX_REVIEW_DIFF_LINES + 1 })).toEqual([expect.stringContaining(String(MAX_REVIEW_DIFF_LINES))]);
+  });
+
+  it("機微なパスから普通のパスへ名前を変えたときも、元の名前で相談の理由にする", () => {
+    const alerts = reviewAlerts({ files: ["src/worker/router.ts", "src/adapters/chat/router.ts"], diffLines: 10 });
+
+    expect(alerts).toEqual([expect.stringContaining("src/worker/router.ts")]);
+    expect(alerts[0]).not.toContain("src/adapters/chat/router.ts");
+  });
+
+  it("普通のパスから機微なパスへ名前を変えたときも、新しい名前で相談の理由にする", () => {
+    const alerts = reviewAlerts({ files: ["src/adapters/chat/x.ts", "src/main/prompt.ts"], diffLines: 10 });
+
+    expect(alerts).toEqual([expect.stringContaining("src/main/prompt.ts")]);
+  });
+
+  it("普通の src のファイルだけを変えたなら、相談の理由にしない", () => {
+    expect(reviewAlerts({ files: ["src/adapters/chat/progress-card.ts", "src/main/status.ts", "test/main/status.test.ts"], diffLines: 10 })).toEqual([]);
   });
 
   it("どちらにも当たらなければ、理由は無い", () => {
