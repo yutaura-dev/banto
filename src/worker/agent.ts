@@ -63,7 +63,7 @@ const SUBSCRIPTION_KEY_SOURCE = "none";
 
 export function createAgentRunner(options: AgentRunnerOptions) {
   const env = workerEnv(options.env);
-  const settings = workerPermissionSettings(options.fileAccess);
+  const settings = workerPermissionSettings({ ...options.fileAccess, bashSandboxed: options.sandbox !== undefined });
 
   return async (run: WorkerRun, prompt: string, hooks: RunHooks): Promise<WorkerOutcome> => {
     let sandbox: BashSandboxSettings | undefined;

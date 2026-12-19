@@ -15,6 +15,7 @@ export type PermissionSettings = {
     deny: string[];
     allow?: string[];
     blockReadsOutsideWorkingDirectories?: boolean;
+    blockFileToolReadsOutsideWorkingDirectories?: boolean;
     blockWritesOutsideWorkingDirectories?: boolean;
     blockReadsExemptPaths?: string[];
   };
@@ -28,9 +29,14 @@ export type WorkerFileAccessOptions = { reposRoot: string; home: string };
 /**
  * 手代のファイルの道具の届く範囲（ADR-0019）。
  * 書き込みは作業ディレクトリ（スレッドの worktree）の中だけ、読み込みはそれに加えて主人の作業場所の中だけにする。
- * Bash のコマンドは cat や head のように Claude Code が読み解ける形しか縛れない。残りの抜け道は ADR-0019 に書いた。
+ * Bash が sandbox の外で動くときは、cat や head のように Claude Code が読み解ける形の Bash も縛る。残りの抜け道は ADR-0019 に書いた。
+ * Bash が sandbox の中で動くときは、Bash の読み込みを縛らない（ADR-0024）。
  */
-export function workerPermissionSettings({ reposRoot, home }: WorkerFileAccessOptions): PermissionSettings {
+export function workerPermissionSettings({
+  reposRoot,
+  home,
+  bashSandboxed,
+}: WorkerFileAccessOptions & { bashSandboxed: boolean }): PermissionSettings {
   // skill と plugin の置き場所を読めるようにする理由: skill の本文が添えたファイルを Read で開くよう指示するため。
   // ~/.claude ごと許さない理由: ログインの資格情報（.credentials.json）が同じ場所にあるため
   const readable = [resolve(reposRoot), join(resolve(home), ".claude", "skills"), join(resolve(home), ".claude", "plugins")];
@@ -40,7 +46,10 @@ export function workerPermissionSettings({ reposRoot, home }: WorkerFileAccessOp
       // allow も付ける理由: blockReadsExemptPaths は読める場所を広げるだけで、その場所を名指すシェルのコマンドは
       // allow ルールが無いと尋ねる側に回り、主人のカードが増えるため
       allow: readable.map((path) => `Read(/${path}/**)`),
-      blockReadsOutsideWorkingDirectories: true,
+      // sandbox の中では blockReadsOutsideWorkingDirectories を使わない理由: これはシェルのコマンドも縛り、触るパスを
+      // 読み解けない Bash（heredoc、subshell、sed のスクリプトなど）を分類器に回さず必ず主人に尋ねるため。
+      // sandbox が OS のレベルで Bash の読み書きを止めるので、Bash の可否は分類器に任せ、ファイルの道具だけを縛る
+      ...(bashSandboxed ? { blockFileToolReadsOutsideWorkingDirectories: true } : { blockReadsOutsideWorkingDirectories: true }),
       blockWritesOutsideWorkingDirectories: true,
       blockReadsExemptPaths: readable,
     },
