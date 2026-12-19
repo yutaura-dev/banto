@@ -97,4 +97,23 @@ describe("WorkQueue", () => {
   it("何も動いていなければ、idle はすぐに解決する", async () => {
     await new WorkQueue(1).idle();
   });
+
+  it("仕事が動いているか待っているスレッドは busy で、終わると busy でなくなる", async () => {
+    const queue = new WorkQueue(1);
+    const block = deferred();
+
+    const running = queue.run("thread-1", () => block.promise);
+    const waiting = queue.run("thread-2", async () => {});
+    await tick();
+
+    expect(queue.isBusy("thread-1")).toBe(true);
+    expect(queue.isBusy("thread-2")).toBe(true);
+    expect(queue.isBusy("thread-3")).toBe(false);
+
+    block.resolve();
+    await Promise.all([running, waiting]);
+    await tick();
+    expect(queue.isBusy("thread-1")).toBe(false);
+    expect(queue.isBusy("thread-2")).toBe(false);
+  });
 });

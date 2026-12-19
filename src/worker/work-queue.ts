@@ -18,6 +18,11 @@ export class WorkQueue {
     return result;
   }
 
+  /** そのキーの仕事が動いているか、順番を待っているか。承認や相談を待つ手代も、仕事の中で待つので busy になる。 */
+  isBusy(key: string): boolean {
+    return this.tails.has(key);
+  }
+
   /** いま積まれている仕事がすべて終わったら解決する。 */
   async idle(): Promise<void> {
     while (this.tails.size > 0) await Promise.all(this.tails.values());

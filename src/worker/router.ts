@@ -7,11 +7,18 @@ import type { WorkerEvent } from "./progress";
 import { questionNote, questionOutcomeNote, type QuestionOutcome, type QuestionRequest } from "./question";
 import type { RepoTarget } from "./target";
 import type { WorkQueue } from "./work-queue";
-import type { WorkspaceResult } from "./workspace";
+import type { RestoreResult, WorkspaceResult } from "./workspace";
 
-export type SessionStore = SessionLookup & { set(threadId: string, session: WorkerSession): Promise<void> };
+export type SessionStore = SessionLookup & {
+  set(threadId: string, session: WorkerSession): Promise<void>;
+  /** 手代が動いたことを記録する。worktree の片付けは、この時刻から動きの無い期間を測る（ADR-0015） */
+  touch(threadId: string): Promise<void>;
+};
 
-export type Workspaces = { prepare(target: RepoTarget, id: string): Promise<WorkspaceResult> };
+export type Workspaces = {
+  prepare(target: RepoTarget, id: string): Promise<WorkspaceResult>;
+  restore(cwd: string): Promise<RestoreResult>;
+};
 
 const TARGET_USAGE =
   "どのリポジトリで動くかを、最初の行の先頭に `[<org>/<repo>]` の形で書いてください（例: `[<org>/<repo>] README を直して`）。" +
@@ -60,6 +67,10 @@ type RunOrigin = "delegate" | "owner";
 
 const RESTARTING = "banto を再起動しています。少し待ってから、もう一度送ってください。";
 
+function recreatedNote(sessionId: string): string {
+  return `しばらく動きが無かったので片付けていた作業場所を、ブランチ \`banto/${sessionId}\` から作り直して続けます。コミットしていなかったものや、依存のインストールなど git の外のものは残っていません。`;
+}
+
 export class WorkerRouter {
   private stopping = false;
 
@@ -87,7 +98,7 @@ export class WorkerRouter {
           reply.push({ kind: "text", text: refuseOrgMessage(plan.org) });
           return reply.finish();
         case "resume":
-          return this.runWorker(message.threadId, { kind: "resume", ...plan.session }, plan.prompt, reply, "owner");
+          return this.resume(message.threadId, plan.session, plan.prompt, reply);
         case "start":
           return this.start(message.threadId, plan.sessionId, plan.target, plan.prompt, reply, "owner");
       }
@@ -125,6 +136,18 @@ export class WorkerRouter {
     return this.runWorker(threadId, { kind: "start", ...session }, prompt, reply, origin);
   }
 
+  private async resume(threadId: string, session: WorkerSession, prompt: string, reply: LazyReply): Promise<void> {
+    const restored = await this.deps.workspaces.restore(session.cwd);
+    if (!restored.ok) {
+      reply.push({ kind: "text", text: `手代を動かせませんでした: ${restored.error}` });
+      this.deps.observer?.finished(threadId, { ok: false, error: restored.error });
+      return reply.finish();
+    }
+    // 作り直したことを伝える理由: 片付けで失われた git の外のもの（依存のインストールなど）を、主人と手代が前提にしないようにするため
+    if (restored.recreated) await this.note(reply, recreatedNote(session.sessionId));
+    return this.runWorker(threadId, { kind: "resume", ...session }, prompt, reply, "owner");
+  }
+
   private async runWorker(threadId: string, run: WorkerRun, prompt: string, reply: LazyReply, origin: RunOrigin): Promise<void> {
     const outcome = await this.deps
       .runWorker(run, prompt, {
@@ -154,6 +177,8 @@ export class WorkerRouter {
     if (!outcome.ok) reply.push({ kind: "text", text: `手代が失敗しました: ${outcome.error}` });
     await reply.finish();
     this.deps.observer?.finished(threadId, outcome);
+    // 終わったときだけ記録する理由: 動いている間と承認・相談待ちの間は、キューが片付けを止めるため
+    await this.deps.sessions.touch(threadId);
   }
 
   private async note(reply: LazyReply, text: string): Promise<void> {

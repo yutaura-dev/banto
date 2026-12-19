@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -86,5 +86,120 @@ describe("WorkspacePreparer", () => {
     const result = await preparer.prepare({ org: "some-org", repo: "some-repo", base: "no-such-branch" }, "thread-1");
 
     expect(result.ok).toBe(false);
+  });
+});
+
+const exists = (path: string) => stat(path).then(() => true, () => false);
+
+async function prepared(id = "thread-1"): Promise<string> {
+  const result = await preparer.prepare({ org: "some-org", repo: "some-repo" }, id);
+  if (!result.ok) throw new Error(result.error);
+  return result.cwd;
+}
+
+describe("WorkspacePreparer.remove", () => {
+  it("未コミットの変更が無い worktree は消し、ブランチと push していないコミットは残す", async () => {
+    const cwd = await prepared();
+    const head = await commit(cwd, "local-only");
+
+    const result = await preparer.remove(cwd);
+
+    expect(result).toEqual({ kind: "removed", unpushedCommits: 1 });
+    expect(await exists(cwd)).toBe(false);
+    expect(await git(checkout, "rev-parse", "banto/thread-1")).toBe(head);
+    expect(await git(checkout, "worktree", "list")).not.toContain(cwd);
+  });
+
+  it("追跡しているファイルに未コミットの変更があれば、消さずに残す", async () => {
+    const cwd = await prepared();
+    await writeFile(join(cwd, "on-develop"), "changed");
+
+    const result = await preparer.remove(cwd);
+
+    expect(result).toEqual({ kind: "kept", reason: "uncommitted-changes" });
+    expect(await readFile(join(cwd, "on-develop"), "utf8")).toBe("changed");
+  });
+
+  it("まだ add していない新しいファイルがあれば、消さずに残す", async () => {
+    const cwd = await prepared();
+    await writeFile(join(cwd, "draft.md"), "draft");
+
+    const result = await preparer.remove(cwd);
+
+    expect(result).toEqual({ kind: "kept", reason: "uncommitted-changes" });
+    expect(await exists(join(cwd, "draft.md"))).toBe(true);
+  });
+
+  it("すでに無い worktree は、消したものとして数えない", async () => {
+    const cwd = await prepared();
+    await rm(cwd, { recursive: true, force: true });
+
+    expect(await preparer.remove(cwd)).toEqual({ kind: "absent" });
+  });
+
+  it("worktree の置き場所の外は、消さずに失敗を返す", async () => {
+    const outside = join(root, "seed");
+
+    const result = await preparer.remove(outside);
+
+    expect(result.kind).toBe("failed");
+    expect(await exists(outside)).toBe(true);
+  });
+});
+
+describe("WorkspacePreparer.prune", () => {
+  it("git を通さずに消えた worktree の登録を、元の checkout から片付ける", async () => {
+    const cwd = await prepared();
+    await rm(cwd, { recursive: true, force: true });
+
+    await preparer.prune([cwd, join(root, "outside")]);
+
+    expect(await git(checkout, "worktree", "list")).not.toContain(cwd);
+  });
+});
+
+describe("WorkspacePreparer.restore", () => {
+  it("片付けた worktree を、同じ場所にスレッドのブランチから作り直す", async () => {
+    const cwd = await prepared();
+    const head = await commit(cwd, "local-only");
+    await preparer.remove(cwd);
+
+    const result = await preparer.restore(cwd);
+
+    expect(result).toEqual({ ok: true, recreated: true });
+    expect(await git(cwd, "branch", "--show-current")).toBe("banto/thread-1");
+    expect(await git(cwd, "rev-parse", "HEAD")).toBe(head);
+    expect(await readFile(join(cwd, ".env.local"), "utf8")).toBe("SECRET=1");
+  });
+
+  it("git を通さずに消えた worktree も作り直す", async () => {
+    const cwd = await prepared();
+    await rm(cwd, { recursive: true, force: true });
+
+    const result = await preparer.restore(cwd);
+
+    expect(result).toEqual({ ok: true, recreated: true });
+    expect(await git(cwd, "branch", "--show-current")).toBe("banto/thread-1");
+  });
+
+  it("worktree が残っていれば、何もしない", async () => {
+    const cwd = await prepared();
+    await writeFile(join(cwd, "draft.md"), "draft");
+
+    const result = await preparer.restore(cwd);
+
+    expect(result).toEqual({ ok: true, recreated: false });
+    expect(await readFile(join(cwd, "draft.md"), "utf8")).toBe("draft");
+  });
+
+  it("スレッドのブランチが無くなっていれば、失敗を返す", async () => {
+    const cwd = await prepared();
+    await preparer.remove(cwd);
+    await git(checkout, "branch", "-D", "banto/thread-1");
+
+    const result = await preparer.restore(cwd);
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("banto/thread-1");
   });
 });
