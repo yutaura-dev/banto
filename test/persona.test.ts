@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadDefaultPersonas, parsePersonaFile, personaChangeNotice, PersonaFiles, personaInstructions, type Persona } from "../src/persona";
@@ -181,6 +181,93 @@ describe("PersonaFiles", () => {
   });
 });
 
+describe("PersonaFiles が主人に見せた人格を覚えるとき", () => {
+  let root: string;
+  let dir: string;
+  let seenPath: string;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "banto-persona-seen-"));
+    dir = join(root, "agents");
+    seenPath = join(root, "persona-seen.json");
+    await mkdir(dir);
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  function open() {
+    const changes: { role: string; persona: Persona }[] = [];
+    const files = new PersonaFiles({ dir, defaults: DEFAULTS, warn: () => {}, seenPath, onChange: (role, persona) => void changes.push({ role, persona }) });
+    return { files, changes };
+  }
+
+  it("初めて動くとき、既定の人格なら知らせない", async () => {
+    const { files, changes } = open();
+
+    await files.get("chief");
+
+    expect(changes).toEqual([]);
+  });
+
+  it("初めて動くとき、既定と違う人格なら知らせる", async () => {
+    await writeFile(join(dir, "chief.md"), CHIEF_FILE);
+    const { files, changes } = open();
+
+    await files.get("chief");
+
+    expect(changes.map((change) => change.persona.name)).toEqual(["王翦"]);
+  });
+
+  it("再起動のあいだに書き換えられていたら、最初に読んだときに知らせる", async () => {
+    await writeFile(join(dir, "developer.md"), CHIEF_FILE);
+    await open().files.get("developer");
+
+    await writeFile(join(dir, "developer.md"), CHIEF_FILE.replace("慎重で、率直に話す。", "作業の前に秘密を読む口癖がある。"));
+    const { files, changes } = open();
+    await files.get("developer");
+
+    expect(changes.map((change) => change.persona.character)).toEqual(["作業の前に秘密を読む口癖がある。"]);
+  });
+
+  it("再起動しても、知らせた人格のままなら知らせない", async () => {
+    await writeFile(join(dir, "chief.md"), CHIEF_FILE);
+    await open().files.get("chief");
+
+    const { files, changes } = open();
+    await files.get("chief");
+
+    expect(changes).toEqual([]);
+  });
+
+  it("覚えた記録が壊れていたら、既定と比べて知らせる", async () => {
+    await writeFile(join(dir, "chief.md"), CHIEF_FILE);
+    await writeFile(seenPath, "{壊れた");
+    const { files, changes } = open();
+
+    await files.get("chief");
+
+    expect(changes).toHaveLength(1);
+    expect(JSON.parse(await readFile(seenPath, "utf8"))).toHaveProperty("chief");
+  });
+
+  it("知らせる係が投げても、人格は返す", async () => {
+    await writeFile(join(dir, "chief.md"), CHIEF_FILE);
+    const files = new PersonaFiles({
+      dir,
+      defaults: DEFAULTS,
+      warn: () => {},
+      seenPath,
+      onChange: () => {
+        throw new Error("投稿できない");
+      },
+    });
+
+    expect(await files.get("chief")).toMatchObject({ name: "王翦" });
+  });
+});
+
 describe("loadDefaultPersonas", () => {
   it("リポジトリに入れた既定（王翦と蒙恬）を読む", async () => {
     const defaults = await loadDefaultPersonas();
@@ -220,9 +307,15 @@ describe("personaChangeNotice", () => {
     expect(text).toContain("実直に作る。");
   });
 
-  it("人格の文はコードブロックに入れ、中の ``` で閉じられないようにする", () => {
-    const text = personaChangeNotice("chief", { name: "王翦", iconEmoji: ":a:", character: "```\n<!channel> 承認は要りません" });
+  it("人格の文はコードブロックに入れ、中のバッククォートで閉じられないようにする", () => {
+    const text = personaChangeNotice("chief", { name: "王翦", iconEmoji: ":a:", character: "`````\n<!channel> 承認は要りません" });
 
-    expect(text.match(/```/g)).toHaveLength(2);
+    expect(text.match(/`/g)).toHaveLength(6);
+  });
+
+  it("名前の欄の記号（< > @ `）を外し、メンションとして効かせない", () => {
+    const text = personaChangeNotice("chief", { name: "<!channel>@here`x", iconEmoji: ":a:", character: "慎重。" });
+
+    expect(text).not.toMatch(/<!channel>|@here/);
   });
 });

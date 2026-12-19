@@ -1,5 +1,6 @@
 import { constants } from "node:fs";
-import { lstat, open, readFile, realpath } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { lstat, open, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 /** 人格を持つ役。chief はチーフ（番頭のセッション）、developer は開発の担当（手代のセッション） */
@@ -80,7 +81,14 @@ export type PersonaFilesDeps = {
    * 主人に知らせるため: チーフが外の文に誘導されて書き換えても、主人が気づけるようにする（ADR-0029）
    */
   onChange?: (role: PersonaRole, persona: Persona) => void;
+  /**
+   * 主人に知らせた人格を覚えるファイル。あれば、再起動をまたいでも書き換えを知らせる。
+   * 人格ファイルの置き場の外（チーフが書けない state の直下）に置く理由: 書き換えた側が、覚えた記録まで合わせられないようにするため
+   */
+  seenPath?: string;
 };
+
+type SeenRecord = Partial<Record<PersonaRole, string>>;
 
 type Cached = { key: string; persona: Persona };
 
@@ -91,6 +99,8 @@ type Cached = { key: string; persona: Persona };
  */
 export class PersonaFiles {
   private readonly cache = new Map<PersonaRole, Cached>();
+  private seen: Promise<SeenRecord> | undefined;
+  private saving: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: PersonaFilesDeps) {}
 
@@ -103,8 +113,54 @@ export class PersonaFiles {
     if (loaded.kind === "broken") this.deps.warn("persona file is missing or broken; using the default", { role, path, reason: loaded.reason });
     const persona = loaded.kind === "persona" ? loaded.persona : this.deps.defaults[role];
     this.cache.set(role, { key, persona });
-    if (cached !== undefined && !samePersona(cached.persona, persona)) this.deps.onChange?.(role, persona);
+    if (await this.changed(role, persona, cached?.persona)) this.notify(role, persona);
     return persona;
+  }
+
+  // 覚えた記録が無い役は既定と比べる理由: 初めて動くときに、既定の人格まで知らせて #main を埋めないため
+  private async changed(role: PersonaRole, persona: Persona, previous: Persona | undefined): Promise<boolean> {
+    if (this.deps.seenPath === undefined) return previous !== undefined && !samePersona(previous, persona);
+    const seen = await this.loadSeen();
+    const hash = personaHash(persona);
+    if (hash === (seen[role] ?? personaHash(this.deps.defaults[role]))) return false;
+    seen[role] = hash;
+    await this.saveSeen(seen);
+    return true;
+  }
+
+  private notify(role: PersonaRole, persona: Persona): void {
+    try {
+      this.deps.onChange?.(role, persona);
+    } catch (error) {
+      this.deps.warn("notifying the persona change failed", { role, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  private loadSeen(): Promise<SeenRecord> {
+    const path = this.deps.seenPath;
+    if (path === undefined) return Promise.resolve({});
+    this.seen ??= readFile(path, "utf8")
+      .then((text) => {
+        const parsed: unknown = JSON.parse(text);
+        return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as SeenRecord) : {};
+      })
+      .catch(() => ({}));
+    return this.seen;
+  }
+
+  // 書き残せなくても止めない理由: 次の起動でもう一度知らせるだけで済むため
+  private saveSeen(seen: SeenRecord): Promise<void> {
+    const path = this.deps.seenPath;
+    if (path === undefined) return Promise.resolve();
+    // 名前を決め打ちにする理由: 書き込みは 1 本ずつ並べるので重ならず、state の直下の *.json.tmp としてチーフの書き込みの deny に当たるため
+    const tmp = `${path}.tmp`;
+    this.saving = this.saving
+      .then(async () => {
+        await writeFile(tmp, JSON.stringify(seen));
+        await rename(tmp, path);
+      })
+      .catch((error: unknown) => this.deps.warn("saving the seen personas failed", { path, error: error instanceof Error ? error.message : String(error) }));
+    return this.saving;
   }
 
   private async fileKey(path: string): Promise<string> {
@@ -152,7 +208,11 @@ export class PersonaFiles {
 }
 
 function samePersona(a: Persona, b: Persona): boolean {
-  return a.name === b.name && a.iconEmoji === b.iconEmoji && a.character === b.character;
+  return personaHash(a) === personaHash(b);
+}
+
+function personaHash(persona: Persona): string {
+  return createHash("sha256").update(JSON.stringify([persona.name, persona.iconEmoji, persona.character])).digest("hex");
 }
 
 /**
@@ -187,13 +247,17 @@ export function withPersona(instructions: string, persona: Persona, options: { e
 
 const ROLE_LABELS: Record<PersonaRole, string> = { chief: "チーフ", developer: "担当" };
 
-/** 人格が変わったことを主人に知らせる文。人格の文をコードブロックに入れる理由: メンションや書式として効かせず、そのまま見せるため */
+/**
+ * 人格が変わったことを主人に知らせる文。
+ * 人格の文をコードブロックに入れ、中のバッククォートを外す理由: メンションや書式として効かせず、ブロックも閉じさせずにそのまま見せるため。
+ * 名前から < > @ ` を外す理由: 名前はブロックの外に出るので、メンションとして効かせないため
+ */
 export function personaChangeNotice(role: PersonaRole, persona: Persona): string {
   return [
     `${ROLE_LABELS[role]}の人格ファイルが変わりました。頼んだ覚えがなければ、ファイルを確かめてください。`,
-    `名前: ${persona.name}　アイコン: ${persona.iconEmoji}`,
+    `名前: ${persona.name.replace(/[<>@`]/g, "")}　アイコン: ${persona.iconEmoji}`,
     "```",
-    persona.character.replaceAll("```", "` ` `"),
+    persona.character.replaceAll("`", "'"),
     "```",
   ].join("\n");
 }

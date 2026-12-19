@@ -150,6 +150,7 @@ await mkdir(imagesDir, { recursive: true });
 await mkdir(config.personasDir, { recursive: true });
 const personaFiles = new PersonaFiles({
   dir: config.personasDir,
+  seenPath: join(dirname(config.sessionStorePath), "persona-seen.json"),
   defaults: await loadDefaultPersonas(),
   warn: (message, fields) => console.warn(message, fields),
   // チーフを通さず #main に出す理由: チーフが誘導されて書き換えたときに、チーフの判断を通さずに主人へ見せるため
@@ -193,7 +194,12 @@ for (const [name, client] of [
 const mainPersona = personaFrom(personaFiles, "chief");
 const workerPersona = personaFrom(personaFiles, "developer");
 
-function postPersonaChange(role: PersonaRole, persona: Persona): Promise<void> {
+// 起動のときに読んだ人格の知らせは、Slack につながってから出す
+let slackReady: () => void = () => {};
+const slackConnected = new Promise<void>((resolve) => (slackReady = resolve));
+
+async function postPersonaChange(role: PersonaRole, persona: Persona): Promise<void> {
+  await slackConnected;
   return personas.speakAs(mainPersona, () => postMarkdown(bot.channel(mainChannelId), personaChangeNotice(role, persona)));
 }
 
@@ -518,6 +524,8 @@ const bantoTools = createSdkMcpServer({
         ]),
   ],
 });
+// 担当の人格も起動のときに読む理由: 止まっていたあいだの書き換えを、担当が最初に動くのを待たずに主人へ知らせるため
+const [chiefPersona] = await Promise.all([personaFiles.get("chief"), personaFiles.get("developer")]);
 const mainStatus = new MainStatus({
   surface: { post: personas.speaking(mainPersona, planStatusSurface(slack.client, { channel: config.slack.mainChannelId, token: config.slack.botToken }).post) },
   minIntervalMs: MAIN_STATUS_INTERVAL_MS,
@@ -544,7 +552,7 @@ const mainSession = new MainSession({
   // post_image を入れる理由: 上げられるのは番頭の画像の置き場の中の画像だけで、それ以外は道具の中で断るため（ADR-0023）
   allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__post_image", "mcp__banto__deploy", "mcp__banto__nixos_switch", "mcp__banto__delegate", "mcp__banto__continue", "mcp__banto__answer"],
   // 起動のときに一度だけ読む理由: チーフは 1 つの長いセッションで、役割の文はセッションを始めるときにしか渡せないため
-  appendSystemPrompt: withPersona(MAIN_INSTRUCTIONS, await personaFiles.get("chief"), { editableDir: config.personasDir }),
+  appendSystemPrompt: withPersona(MAIN_INSTRUCTIONS, chiefPersona, { editableDir: config.personasDir }),
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),
   claudeExecutable: config.claudeExecutable,
   status: mainStatus,
@@ -687,6 +695,7 @@ await backfillDelegatedRuns({ runs: workerRuns, sessions, allowedOrgs: config.al
   console.error("backfilling worker runs failed", { error }),
 );
 await bot.initialize();
+slackReady();
 try {
   slackTeamId = (await slack.client.auth.test({ token: config.slack.botToken })).team_id;
 } catch (error) {
