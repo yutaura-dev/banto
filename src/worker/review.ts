@@ -290,9 +290,18 @@ export function oneLine(text: string): string {
 // ゼロ幅文字と Bidi の制御文字。見た目と中身を食い違わせ、読む人と読むモデルで違う文に見せられるため消す
 const INVISIBLE_CHARACTERS = /[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
 
-/** 失敗の文を 1 行にして切り詰める。gh やレビュー役の出力を含むので、指摘と同じく扱う */
+/**
+ * 失敗の文を 1 行にして切り詰める。gh やレビュー役の出力を含むので、指摘と同じく扱う。
+ * URL に埋まった認証情報は伏せる。git の stderr は remote の URL をそのまま出し、この文は Slack に出るため
+ */
 export function errorLine(text: string): string {
-  return clip(oneLine(text), MAX_ERROR_CHARS);
+  return clip(oneLine(redactUrlCredentials(text)), MAX_ERROR_CHARS);
+}
+
+const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@'"]+@/gi;
+
+export function redactUrlCredentials(text: string): string {
+  return text.replace(URL_CREDENTIALS, "$1***@");
 }
 
 function boundedList(lines: readonly string[]): string {

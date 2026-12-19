@@ -2,10 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { execFile } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { createGit, type Git } from "../../src/git";
-import { cleanupReviewLeftovers, createReviewWorkspace, installedPluginPath, removeReviewWorkspace } from "../../src/worker/review-workspace";
+import { cleanupReviewLeftovers, createReviewWorkspace, listReviewLeftovers, installedPluginPath, removeReviewWorkspace } from "../../src/worker/review-workspace";
 
 const exec = promisify(execFile);
 const run: Git = createGit();
@@ -138,11 +138,25 @@ describe("cleanupReviewLeftovers", () => {
     await createReviewWorkspace(root, source, head, run);
     await createReviewWorkspace(root, source, head, run);
 
-    const removed = await cleanupReviewLeftovers(root, run);
+    const removed = await cleanupReviewLeftovers(await listReviewLeftovers(root), run);
 
     expect(removed).toBe(2);
     expect(await readdir(root)).toEqual([]);
     expect(await worktrees()).toHaveLength(1);
+  });
+
+  it("一覧を取ったあとに作った置き場所は消さない", async () => {
+    await createReviewWorkspace(root, source, head, run);
+    const leftovers = await listReviewLeftovers(root);
+    const fresh = await createReviewWorkspace(root, source, head, run);
+
+    await cleanupReviewLeftovers(leftovers, run);
+
+    expect(await readdir(root)).toEqual([basename(fresh.dir)]);
+  });
+
+  it("置き場所が無ければ、一覧は空", async () => {
+    expect(await listReviewLeftovers(join(base, "none"))).toEqual([]);
   });
 
   it("1 件を片付けられなくても、ほかの置き場所は片付ける", async () => {
@@ -155,7 +169,7 @@ describe("cleanupReviewLeftovers", () => {
       return run(args, options);
     };
 
-    const removed = await cleanupReviewLeftovers(root, flaky);
+    const removed = await cleanupReviewLeftovers(await listReviewLeftovers(root), flaky);
 
     expect(removed).toBe(2);
     expect(await readdir(root)).toEqual([]);
@@ -167,14 +181,10 @@ describe("cleanupReviewLeftovers", () => {
     await writeFile(join(dir, "source"), worker);
     await git(worker, "worktree", "add", "--quiet", "--detach", join(dir, "checkout"), head);
 
-    await cleanupReviewLeftovers(root, run);
+    await cleanupReviewLeftovers(await listReviewLeftovers(root), run);
 
     expect(await readdir(root)).toEqual([]);
     expect((await git(worker, "worktree", "list", "--porcelain")).split("\n").filter((line) => line.startsWith("worktree "))).toHaveLength(1);
-  });
-
-  it("置き場所が無ければ何もしない", async () => {
-    expect(await cleanupReviewLeftovers(join(base, "none"), run)).toBe(0);
   });
 });
 

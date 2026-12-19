@@ -13,6 +13,11 @@ export type WorkerWorktree = { checkout: string; repo: GitRepo };
 /** gh と git の 1 回の呼び出しの期限。GitHub が応えないときに、レビューの段がいつまでも止まらないようにする */
 export const GH_TIMEOUT_MS = 2 * 60 * 1000;
 
+/** PR の番号が正の安全な整数でなければ投げる。ref の名前や gh の引数に組み込む前に、形の崩れた値を止めるため */
+export function assertPullRequestNumber(number: number): void {
+  if (!Number.isSafeInteger(number) || number <= 0) throw new Error(`PR の番号の形を読めませんでした: ${String(number)}`);
+}
+
 /** 見つけた PR が、依頼の PR と取り違えたものだったときに投げる。gh や git の失敗と分けて記録するため */
 export class PullRequestMismatchError extends Error {}
 
@@ -45,6 +50,7 @@ export async function findPullRequest(worktree: WorkerWorktree, target: Pick<Rep
   if (typeof number !== "number" || typeof url !== "string" || typeof state !== "string" || typeof headRefOid !== "string" || typeof isCrossRepository !== "boolean") {
     throw new Error(`gh pr view の出力を読めませんでした: ${stdout.slice(0, 200)}`);
   }
+  assertPullRequestNumber(number);
   if (state !== "OPEN") return undefined;
   const [, owner, repo] = PR_URL.exec(url) ?? [];
   if (owner?.toLowerCase() !== target.org.toLowerCase() || repo?.toLowerCase() !== target.repo.toLowerCase()) {
@@ -98,6 +104,7 @@ const REGULAR_FILE_MODES = new Set(["100644", "100755"]);
  * 取れなければ投げる。差分を読めないまま「問題なし」にさせないため
  */
 export async function fetchReviewMaterials(mirror: string, pr: PullRequestRef, run: CommandRunner, git: Git): Promise<ReviewMaterials> {
+  assertPullRequestNumber(pr.number);
   const inCheckout = (args: string[]) => gitOrThrow(git, args, mirror, bareRepo(mirror));
   const [, owner, name] = PR_URL.exec(pr.url) ?? [];
   if (owner === undefined || name === undefined) throw new Error(`PR の URL の形を読めませんでした: ${pr.url}`);
@@ -109,8 +116,9 @@ export async function fetchReviewMaterials(mirror: string, pr: PullRequestRef, r
   if (typeof baseRefName !== "string" || !BRANCH_NAME.test(baseRefName) || typeof baseRefOid !== "string" || !SHA.test(baseRefOid)) {
     throw new Error("PR の base の名前か SHA の形を読めませんでした");
   }
-  // base を取ってくる理由: worktree を作ったあとに base が進んでいると、手元に base の SHA が無く merge-base を引けないため
-  await inCheckout(["fetch", "--quiet", "--no-tags", "origin", `refs/heads/${baseRefName}`]);
+  // base を取ってくる理由: worktree を作ったあとに base が進んでいると、手元に base の SHA が無く merge-base を引けないため。
+  // --no-write-fetch-head にする理由: 使うのは object だけで、FETCH_HEAD を同じ mirror の別の fetch と書き合わないため
+  await inCheckout(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", `refs/heads/${baseRefName}`]);
   const mergeBase = (await inCheckout(["merge-base", baseRefOid, pr.headSha])).trim();
   const files = parseNameStatus(await inCheckout(["diff", "--name-status", "-z", "--find-renames", "--no-ext-diff", mergeBase, pr.headSha]));
   if (files.length === 0) throw new Error(`PR #${pr.number} に変えたファイルがありません`);

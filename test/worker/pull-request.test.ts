@@ -55,6 +55,13 @@ function found(view: Record<string, unknown> = PR_VIEW, head = HEAD) {
 }
 
 describe("findPullRequest", () => {
+  it("gh の返した PR の番号が正の安全な整数でなければ投げる", async () => {
+    for (const number of [0, -1, 1.5]) {
+      const { run, git } = found({ ...PR_VIEW, number });
+      await expect(findPullRequest(WORKTREE, TARGET, run, git)).rejects.toThrow("番号");
+    }
+  });
+
   it("worktree の今のブランチの PR を gh で引き、開いていれば番号と URL と head の SHA を返す", async () => {
     const { run, git, calls } = found();
 
@@ -216,7 +223,7 @@ describe("fetchReviewMaterials", () => {
 
     expect(calls.map(({ command, args }) => [command, ...args].join(" "))).toEqual([
       "gh pr view 12 --repo o/r --json title,body,baseRefName,baseRefOid,headRefName,headRefOid",
-      "git fetch --quiet --no-tags origin refs/heads/main",
+      "git fetch --quiet --no-tags --no-write-fetch-head origin refs/heads/main",
       `git merge-base ${BASE} ${HEAD}`,
       `git diff --name-status -z --find-renames --no-ext-diff ${MERGE_BASE} ${HEAD}`,
       `git diff --patch --find-renames --no-ext-diff --no-textconv ${MERGE_BASE} ${HEAD}`,
@@ -229,6 +236,13 @@ describe("fetchReviewMaterials", () => {
     expect(materials.diffLines).toBe(DIFF.split("\n").length);
     expect(JSON.parse(materials.details)).toEqual({ ...DETAILS, changedFiles: ["src/a.ts", "old.ts", ".github/new.yml"] });
     expect(materials.projectInstructions).toBeUndefined();
+  });
+
+  it("PR の番号が正の安全な整数でなければ、gh も git も呼ばずに投げる", async () => {
+    const { run, git, calls } = materialsRunner();
+
+    for (const number of [0, -3, 2.5]) await expect(fetchReviewMaterials(CHECKOUT, { ...PR, number }, run, git)).rejects.toThrow("番号");
+    expect(calls).toEqual([]);
   });
 
   it("head の CLAUDE.md が普通のファイルなら、git の中身として写しを持つ", async () => {

@@ -7,7 +7,8 @@ import { join } from "node:path";
  */
 export type GitRepo = { gitDir: string; commonDir?: string; workTree?: string };
 
-export type GitOptions = { cwd: string; repo?: GitRepo; timeout?: number; encoding?: "utf8" };
+/** signal が来たら、期限切れと同じくプロセスグループごと止めて投げる */
+export type GitOptions = { cwd: string; repo?: GitRepo; timeout?: number; encoding?: "utf8"; signal?: AbortSignal };
 
 /** 固めた git を 1 回呼び、stdout を返す。失敗したら stderr を添えて投げる */
 export type Git = (args: string[], options: GitOptions) => Promise<string>;
@@ -191,17 +192,18 @@ type ExecResult = { code: number; stdout: string; stderr: string };
  * execFile の timeout を使わない理由: 止まるのは親の git だけで、git が起こした ssh や git-remote-https が残り続けるため。
  * label はエラーの文に出すサブコマンド
  */
-function execGroup(args: string[], cwd: string, env: Record<string, string>, timeout: number, maxBuffer: number, label: string): Promise<ExecResult> {
+function execGroup(args: string[], cwd: string, env: Record<string, string>, timeout: number, maxBuffer: number, label: string, signal?: AbortSignal): Promise<ExecResult> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error(`git ${label} を始める前に中断されました`));
     const child = spawn("git", args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
     let size = 0;
     let failure: Error | undefined;
-    const signalGroup = (signal: NodeJS.Signals) => {
+    const signalGroup = (kind: NodeJS.Signals) => {
       if (child.pid === undefined) return;
       try {
-        process.kill(-child.pid, signal);
+        process.kill(-child.pid, kind);
       } catch {
         // グループがもう無いだけ
       }
@@ -214,6 +216,8 @@ function execGroup(args: string[], cwd: string, env: Record<string, string>, tim
       setTimeout(() => signalGroup("SIGKILL"), KILL_GRACE_MS).unref();
     };
     const timer = setTimeout(() => stop(new GitTimeoutError(`git ${label} が ${timeout}ms で期限切れになりました`)), timeout);
+    const onAbort = () => stop(new Error(`git ${label} を中断しました`));
+    signal?.addEventListener("abort", onAbort, { once: true });
     const collect = (chunks: Buffer[]) => (chunk: Buffer) => {
       size += chunk.length;
       if (size > maxBuffer) return stop(new Error(`git ${label} の出力が ${maxBuffer} バイトを超えました`));
@@ -223,13 +227,15 @@ function execGroup(args: string[], cwd: string, env: Record<string, string>, tim
     child.stderr.on("data", collect(stderr));
     child.on("error", (error) => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       reject(error);
     });
-    child.on("close", (code, signal) => {
+    child.on("close", (code, killedBy) => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       const errorText = Buffer.concat(stderr).toString("utf8");
       if (failure !== undefined) return reject(Object.assign(failure, { stderr: errorText }));
-      if (code === null) return reject(Object.assign(new Error(`git ${label} が ${signal ?? "シグナル"} で止まりました`), { stderr: errorText }));
+      if (code === null) return reject(Object.assign(new Error(`git ${label} が ${killedBy ?? "シグナル"} で止まりました`), { stderr: errorText }));
       resolve({ code, stdout: Buffer.concat(stdout).toString("utf8"), stderr: errorText });
     });
   });
@@ -246,18 +252,18 @@ const LOOKUP_CONFIG_PATTERN = "^filter\\.|^core\\.sshcommand$";
 export function createGit(options: CreateGitOptions = {}): Git {
   const env = options.env ?? process.env;
   const maxBuffer = options.maxBuffer ?? 64 * 1024 * 1024;
-  return async (args, { cwd, repo, timeout }) => {
+  return async (args, { cwd, repo, timeout, signal }) => {
     const bounded = withSubmoduleBoundary(args);
     const label = args[subcommandIndex(args)] ?? "";
     const total = timeout ?? defaultGitTimeout(args);
     const started = Date.now();
     // 1 は「当てはまる設定が無い」
-    const listed = await execGroup(hardenedGitArgs(["config", "--null", "--name-only", "--get-regexp", LOOKUP_CONFIG_PATTERN]), cwd, hardenedGitEnv(env, repo), Math.min(CONFIG_LOOKUP_TIMEOUT_MS, total), maxBuffer, label);
+    const listed = await execGroup(hardenedGitArgs(["config", "--null", "--name-only", "--get-regexp", LOOKUP_CONFIG_PATTERN]), cwd, hardenedGitEnv(env, repo), Math.min(CONFIG_LOOKUP_TIMEOUT_MS, total), maxBuffer, label, signal);
     if (listed.code !== 0 && listed.code !== 1) throw gitError("config", listed.stderr);
     const sshCommandConfigured = listed.stdout.split("\0").includes("core.sshcommand");
     const remaining = Math.max(total - (Date.now() - started), 1);
     const childEnv = hardenedGitEnv(env, repo, filterOverrides(listed.stdout), { sshCommandConfigured });
-    const result = await execGroup(hardenedGitArgs(bounded), cwd, childEnv, remaining, maxBuffer, label);
+    const result = await execGroup(hardenedGitArgs(bounded), cwd, childEnv, remaining, maxBuffer, label, signal);
     if (result.code !== 0) throw gitError(label, result.stderr);
     return result.stdout;
   };

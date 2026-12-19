@@ -76,15 +76,24 @@ async function leftoverSourceRepo(source: string): Promise<GitRepo> {
   return isCheckout ? checkoutRepo(source) : bareRepo(source);
 }
 
-/** 起動したときに、前の banto が残した置き場所をすべて片付ける。片付けようとした数を返す */
-export async function cleanupReviewLeftovers(root: string, git: Git): Promise<number> {
+/**
+ * 起動したときにある置き場所。前の banto が残したものなので、cleanupReviewLeftovers で片付ける。
+ * 一覧を取るのと消すのを分ける理由: 消すのは git を呼んで時間がかかりうるので、起動を待たせずにあとで回し、
+ * そのあいだに再開したレビューが作った置き場所は消さないため
+ */
+export async function listReviewLeftovers(root: string): Promise<string[]> {
   const entries = await readdir(root).catch((error: unknown) => {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
   });
+  return entries.map((entry) => join(root, entry));
+}
+
+/** listReviewLeftovers で取った置き場所を片付ける。片付けようとした数を返す */
+export async function cleanupReviewLeftovers(leftovers: readonly string[], git: Git): Promise<number> {
   // 1 件ずつ待つ理由: 同じ checkout の git の登録を、並べて書き換えて競わせないため。失敗は removeReviewWorkspace の中で 1 件ごとに受け止める
-  for (const entry of entries) await removeReviewWorkspace(join(root, entry), git);
-  return entries.length;
+  for (const dir of leftovers) await removeReviewWorkspace(dir, git);
+  return leftovers.length;
 }
 
 /**

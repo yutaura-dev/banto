@@ -55,7 +55,8 @@ export type ReviewRunnerOptions = {
    * レビュー 1 回分の置き場所（使い捨ての checkout を含む）を作り、消す。cwd は手代の worktree。
    * PR を渡す理由: checkout を切り出す元（banto 専用の bare clone）に、GitHub から PR の head を取ってから切り出すため
    */
-  workspaces: { create(cwd: string, pr: PullRequestRef): Promise<ReviewWorkspace>; remove(dir: string): Promise<void> };
+  /** create の signal は banto を止めるときの合図。来たら、mirror の取得を待たずに投げる */
+  workspaces: { create(cwd: string, pr: PullRequestRef, signal?: AbortSignal): Promise<ReviewWorkspace>; remove(dir: string): Promise<void> };
   /** レビュー役に読ませる差分と PR の情報を、banto の側で取る。source は使い捨ての checkout を切り出した元（banto 専用の bare clone） */
   materials: (source: string, pr: PullRequestRef) => Promise<ReviewMaterials>;
   /** 主人の入れた yutaura-toolkit の plugin のディレクトリ。見つからなければ undefined */
@@ -125,8 +126,9 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
   return async (cwd: string, pr: PullRequestRef, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal): Promise<ReviewOutcome> => {
     let workspace: ReviewWorkspace;
     try {
-      workspace = await options.workspaces.create(cwd, pr);
+      workspace = await options.workspaces.create(cwd, pr, signal);
     } catch (error) {
+      if (signal?.aborted) return { ok: false, reason: "aborted", error: "checkout を作るあいだに banto が止まりました" };
       return { ok: false, reason: "checkout-failed", error: `PR の head を切り出せませんでした: ${errorLine(errorMessage(error))}` };
     }
     try {

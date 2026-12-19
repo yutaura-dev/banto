@@ -45,7 +45,7 @@ afterEach(async () => {
 type Extra = {
   materials?: (checkout: string, pr: typeof PR) => Promise<ReviewMaterials>;
   timeoutMs?: number;
-  createWorkspace?: () => Promise<never>;
+  createWorkspace?: (cwd: string, pr: typeof PR, signal?: AbortSignal) => Promise<never>;
   pluginSource?: string | undefined;
   env?: Record<string, string>;
 };
@@ -219,6 +219,34 @@ describe("createReviewRunner", () => {
 
     expect(calls).toEqual([]);
     expect(outcome).toEqual({ ok: false, reason: "checkout-failed", error: expect.stringContaining("invalid reference") });
+  });
+
+  it("checkout を作れなかった理由に URL の認証情報があれば、伏せて返す", async () => {
+    const { review } = runner(reviews({ structured_output: CLEAN }), {
+      createWorkspace: async () => {
+        throw new Error("fatal: unable to access 'https://someone:s3cr3t-token@github.com/o/r.git/': timeout");
+      },
+    });
+
+    const outcome = await review(CWD, PR, () => {});
+
+    expect(outcome.ok).toBe(false);
+    expect(JSON.stringify(outcome)).not.toContain("s3cr3t-token");
+    expect(JSON.stringify(outcome)).toContain("github.com/o/r.git");
+  });
+
+  it("checkout を作るあいだに止める合図が来たら、作るのを待たずに止めたことを返す", async () => {
+    const stop = new AbortController();
+    const { review, calls } = runner(reviews({ structured_output: CLEAN }), {
+      createWorkspace: (_cwd, _pr, signal) =>
+        new Promise<never>((_resolve, reject) => signal?.addEventListener("abort", () => reject(new Error("中断しました")))),
+    });
+
+    const outcome = review(CWD, PR, () => {}, stop.signal);
+    stop.abort();
+
+    expect(await outcome).toEqual({ ok: false, reason: "aborted", error: expect.any(String) });
+    expect(calls).toEqual([]);
   });
 
   it("主人の入れた webapp-review が見つからなければ、レビュー役を起こさずに失敗として返す", async () => {

@@ -55,8 +55,8 @@ import type { WorkerRun } from "./worker/plan";
 import { createGit, remoteMainHead } from "./git";
 import { fetchReviewMaterials, findPullRequest, isBranchPushed, type CommandRunner, type WorkerWorktree } from "./worker/pull-request";
 import { createReviewRunner, type ReviewQuery } from "./worker/review-agent";
-import { syncReviewMirror } from "./worker/review-mirror";
-import { cleanupReviewLeftovers, createReviewWorkspace, installedPluginPath, removeReviewWorkspace } from "./worker/review-workspace";
+import { onReviewMirror, syncReviewMirror } from "./worker/review-mirror";
+import { cleanupReviewLeftovers, createReviewWorkspace, installedPluginPath, listReviewLeftovers, removeReviewWorkspace } from "./worker/review-workspace";
 import { REVIEWER_PLUGIN_NAME } from "./worker/reviewer-guard";
 import { WorkerRouter, type RecoveredRun } from "./worker/router";
 import { FileRunJournal } from "./worker/run-journal";
@@ -235,10 +235,12 @@ const reviewPullRequest = createReviewRunner({
   query: query as unknown as ReviewQuery,
   claudeExecutable: config.claudeExecutable,
   workspaces: {
-    create: async (cwd, pr) => createReviewWorkspace(config.reviewsRoot, await syncReviewMirror(config.reviewMirrorsRoot, workerWorktree(cwd).checkout, pr, git), pr.headSha, git),
+    create: async (_cwd, pr, signal) =>
+      createReviewWorkspace(config.reviewsRoot, await syncReviewMirror(config.reviewMirrorsRoot, pr, git, signal === undefined ? {} : { signal }), pr.headSha, git),
     remove: (dir) => removeReviewWorkspace(dir, git),
   },
-  materials: (source, pr) => fetchReviewMaterials(source, pr, runGh, git),
+  // mirror の鎖に並べる理由: base の fetch が、同じ mirror の sync が消す fetch の残骸と取り違えられないようにするため
+  materials: (source, pr) => onReviewMirror(source, () => fetchReviewMaterials(source, pr, runGh, git)),
   pluginSource: () => installedPluginPath(join(homedir(), ".claude", "plugins", "installed_plugins.json"), REVIEWER_PLUGIN_NAME),
 });
 const router = new WorkerRouter({
@@ -597,10 +599,12 @@ try {
 } catch (error) {
   console.warn("could not resolve the Slack team; worker progress cards are disabled", { error });
 }
-// 再開より先に片付ける理由: 前の banto がレビューの途中で止まると、使い捨ての checkout が残り、git の worktree の登録も残るため
-await cleanupReviewLeftovers(config.reviewsRoot, git)
-  .then((removed) => removed > 0 && console.log("review leftovers removed", { count: removed }))
-  .catch((error: unknown) => console.error("cleaning up review leftovers failed", { error }));
+// 前の banto がレビューの途中で止まると、使い捨ての checkout と git の worktree の登録が残る。
+// 再開より先に一覧だけ取る理由: 再開したレビューが作る置き場所を、片付けに巻き込まないため
+const reviewLeftovers = await listReviewLeftovers(config.reviewsRoot).catch((error: unknown) => {
+  console.error("listing review leftovers failed", { error });
+  return [];
+});
 // 番頭を動かす前に再開する理由: 番頭が動き出してすぐ、待っていた手代を再開したか止まったかを踏まえて主人と話せるようにするため
 await router
   .recover()
@@ -628,3 +632,7 @@ worktreeSweepTimer = setInterval(() => {
 await mkdir(dirname(config.readyPath), { recursive: true });
 await writeFile(config.readyPath, JSON.stringify({ pid: process.pid, cwd: process.cwd(), startedAt: new Date().toISOString() }));
 console.log("banto started");
+// ready のあとで片付ける理由: git が止まると片付けが長引き、監督役が ready を待つ期限を超えて、起動の失敗とみなされうるため
+void cleanupReviewLeftovers(reviewLeftovers, git)
+  .then((removed) => removed > 0 && console.log("review leftovers removed", { count: removed }))
+  .catch((error: unknown) => console.error("cleaning up review leftovers failed", { error }));
