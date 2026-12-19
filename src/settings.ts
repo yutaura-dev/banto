@@ -1,4 +1,4 @@
-import { lstat, mkdir, open, readFile, rename } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { join, posix } from "node:path";
 import { escapeAttribute } from "./main/prompt";
 
@@ -32,9 +32,10 @@ export const LIST_SETTING_KEYS: ReadonlySet<SettingKey> = new Set(["BANTO_MAIN_B
 
 /**
  * 読ませる場所の方針。home はホーム（そのものとその上は、ホームの秘匿値ごと見えるので断る）。
- * protectedDirs は、中も上も断る場所（banto の env ファイルの置き場、Claude Code の資格情報、banto の状態ディレクトリ）
+ * protectedDirs は、中も上も断る場所（banto の env ファイルの置き場、Claude Code の資格情報、banto の状態ディレクトリ）。
+ * writableDirs は、チーフや担当の Bash が書ける場所。中も上も断る（読ませたあとに、その中を symlink に差し替えられうるため）
  */
-export type SettingsPolicy = { home: string; protectedDirs: readonly string[] };
+export type SettingsPolicy = { home: string; protectedDirs: readonly string[]; writableDirs: readonly string[] };
 
 export type Settings = ReadonlyMap<SettingKey, string>;
 
@@ -94,8 +95,13 @@ function validateReadPath(path: string, policy: SettingsPolicy): string | undefi
   // normalize と比べる理由: .. や // や末尾の / があると、方針で比べる場所と sandbox が開く場所がずれうるため
   if (!ABSOLUTE_PATH.test(path) || posix.normalize(path) !== path || path.endsWith("/")) return `${path} は正規化した絶対パスではありません`;
   if (isSameOrInside(policy.home, path)) return `${path} はホームそのものかその上で、秘匿値ごと読めてしまいます`;
+  // ホームの外を断る理由: /tmp のように担当自身が書ける場所を含み、読ませたあとに symlink へ差し替えられうるため
+  if (!isSameOrInside(path, policy.home)) return `${path} はホームの下ではありません`;
   for (const dir of policy.protectedDirs) {
     if (isSameOrInside(path, dir) || isSameOrInside(dir, path)) return `${path} は banto の秘匿値・資格情報・状態の置き場（${dir}）に重なります`;
+  }
+  for (const dir of policy.writableDirs) {
+    if (isSameOrInside(path, dir) || isSameOrInside(dir, path)) return `${path} はチーフや担当が書ける場所（${dir}）に重なり、symlink に差し替えられうります`;
   }
   return undefined;
 }
@@ -168,6 +174,8 @@ export type SettingsPolicyLocations = {
   stateDir: string;
   /** unit が監督役・bun・リリースを起こす根（XDG_STATE_HOME/banto） */
   installDir: string;
+  /** 主人の作業場所（BANTO_WORKER_REPOS_ROOT）。担当はもう読めて、checkout の .git に書ける */
+  reposRoot: string;
 };
 
 /**
@@ -175,10 +183,12 @@ export type SettingsPolicyLocations = {
  * env ファイルは XDG と unit の %h の両方を挙げる理由: unit は %h/.config/banto から読むので、XDG_CONFIG_HOME を変えるとずれるため。
  * 状態ディレクトリを挙げる理由: チーフの状態や、ほかの担当の worktree とレビューの材料があるため
  */
-export function settingsPolicyFor({ home, configHome, stateDir, installDir }: SettingsPolicyLocations): SettingsPolicy {
+export function settingsPolicyFor({ home, configHome, stateDir, installDir, reposRoot }: SettingsPolicyLocations): SettingsPolicy {
   return {
     home,
     protectedDirs: [...new Set([join(configHome, "banto"), join(home, ".config", "banto"), join(home, ".claude"), join(home, ".claude.json"), stateDir, installDir])],
+    // 画像と人格の置き場・担当の worktree は stateDir の下で、protectedDirs が断る。一時の場所はホームの外で、validateReadPath が断る
+    writableDirs: [...new Set([join(home, ".bun"), reposRoot])],
   };
 }
 
@@ -211,31 +221,82 @@ export type SettingsRecovery = {
 
 export type LoadedSettings = { settings: Settings; recovery?: SettingsRecovery };
 
+type StartupValidate = (env: Record<string, string>) => void;
+
 /**
  * 起動のときに設定のファイルを読む。読めない・形が違う・banto が立ち上がれない設定なら、<path>.rejected に退避し、
  * change_settings が残した前の中身（<path>.prev）が使えればそれに戻し、使えなければ env だけで起動を続ける。
  * 起動を止めない理由: systemd が 5 秒おきに立ち上げ直し続け、知らせる経路の banto 自身が動かないので、主人が気づけないため。
- * 戻したことは、チーフに <settings-recovered> で知らせ、チーフが主人に伝える（黙って効かなくしない）
+ * 戻したことは、チーフに <settings-recovered> で知らせ、チーフが主人に伝える（黙って効かなくしない）。
+ * 知らせは <path>.recovery.json に残し、clearSettingsRecovery で消すまで、立ち上がるたびに返す。退避のあと起動の途中で落ちても、知らせを失わないため。
+ *
+ * validateBaseline（env だけで立ち上がれるか）を先に確かめる理由: env の不備を設定のファイルのせいにして、承認済みの設定を退避しないため。
+ * env だけで立ち上がれないときは、設定のファイルに触らずに投げる（これまでどおり起動を止める）
  */
-export async function loadSettingsAtStartup({ path, policy, validate }: { path: string; policy: SettingsPolicy; validate: (env: Record<string, string>) => void }): Promise<LoadedSettings> {
-  const current = await readOptional(path);
-  if (current === undefined) return { settings: new Map() };
-  const tried = tryLoad(current, policy, validate);
-  if (tried.ok) return { settings: tried.settings };
-  const rejectedPath = `${path}.rejected`;
-  await rename(path, rejectedPath);
-  const previous = await readOptional(`${path}.prev`);
-  if (previous !== undefined) {
-    const fallback = tryLoad(previous, policy, validate);
-    if (fallback.ok) {
+export async function loadSettingsAtStartup({
+  path,
+  policy,
+  validateBaseline,
+  validate,
+}: {
+  path: string;
+  policy: SettingsPolicy;
+  validateBaseline: () => void;
+  validate: StartupValidate;
+}): Promise<LoadedSettings> {
+  validateBaseline();
+  const recordPath = recoveryRecordPath(path);
+  const pending = await readRecovery(recordPath);
+  let current = await readOptional(path);
+  if (current === undefined && pending?.kind === "restored-previous") {
+    const previous = await readOptional(`${path}.prev`);
+    if (previous !== undefined && tryLoad(previous, policy, validate).ok) {
       await writeFileAtomically(path, previous);
-      return { settings: fallback.settings, recovery: { kind: "restored-previous", rejectedPath, reason: tried.reason } };
+      current = previous;
     }
   }
-  return { settings: new Map(), recovery: { kind: "set-aside", rejectedPath, reason: tried.reason } };
+  if (current === undefined) return { settings: new Map(), ...(pending === undefined ? {} : { recovery: pending }) };
+  const tried = tryLoad(current, policy, validate);
+  if (tried.ok) return { settings: tried.settings, ...(pending === undefined ? {} : { recovery: pending }) };
+
+  const rejectedPath = `${path}.rejected`;
+  const previous = await readOptional(`${path}.prev`);
+  const fallback = previous === undefined ? undefined : tryLoad(previous, policy, validate);
+  const recovery: SettingsRecovery = { kind: fallback?.ok ? "restored-previous" : "set-aside", rejectedPath, reason: tried.reason };
+  // 退避より先に記録する理由: 退避や戻しの途中で落ちても、次の起動で知らせと戻しをやり直せるようにするため
+  await writeFileAtomically(recordPath, JSON.stringify(recovery));
+  await rename(path, rejectedPath);
+  if (fallback?.ok && previous !== undefined) {
+    await writeFileAtomically(path, previous);
+    return { settings: fallback.settings, recovery };
+  }
+  return { settings: new Map(), recovery };
 }
 
-function tryLoad(content: string, policy: SettingsPolicy, validate: (env: Record<string, string>) => void): { ok: true; settings: Settings } | { ok: false; reason: string } {
+/** チーフに知らせを渡したあとに呼ぶ */
+export async function clearSettingsRecovery(path: string): Promise<void> {
+  await rm(recoveryRecordPath(path), { force: true });
+}
+
+function recoveryRecordPath(path: string): string {
+  return `${path}.recovery.json`;
+}
+
+async function readRecovery(recordPath: string): Promise<SettingsRecovery | undefined> {
+  const content = await readOptional(recordPath);
+  if (content === undefined) return undefined;
+  try {
+    const parsed = JSON.parse(content) as Partial<SettingsRecovery>;
+    if ((parsed.kind === "restored-previous" || parsed.kind === "set-aside") && typeof parsed.rejectedPath === "string" && typeof parsed.reason === "string") {
+      return { kind: parsed.kind, rejectedPath: parsed.rejectedPath, reason: parsed.reason };
+    }
+  } catch {
+    // 壊れた記録も、退避したことだけは知らせる
+  }
+  return { kind: "set-aside", rejectedPath: "", reason: "退避の記録が壊れていました" };
+}
+
+function tryLoad(content: string, policy: SettingsPolicy, validate: StartupValidate): { ok: true; settings: Settings } | { ok: false; reason: string } {
   try {
     const settings = parseSettingsFile(content, policy);
     validate(Object.fromEntries(settings));

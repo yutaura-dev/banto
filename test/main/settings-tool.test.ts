@@ -6,7 +6,7 @@ import { createChangeSettingsHandler, createShowSettingsHandler, takeSettingsApp
 import type { ApprovalOutcome } from "../../src/worker/approval";
 import type { SettingsPolicy } from "../../src/settings";
 
-const POLICY: SettingsPolicy = { home: "/home/someone", protectedDirs: ["/home/someone/.config/banto"] };
+const POLICY: SettingsPolicy = { home: "/home/someone", protectedDirs: ["/home/someone/.config/banto"], writableDirs: ["/home/someone/.bun"] };
 
 let dir: string;
 let path: string;

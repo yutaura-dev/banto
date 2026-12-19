@@ -37,7 +37,7 @@ import { MainStatus } from "./main/status";
 import { FileMainState } from "./main/state-store";
 import { createPostImageHandler } from "./main/post-image";
 import { createChangeSettingsHandler, createShowSettingsHandler, takeSettingsApplied } from "./main/settings-tool";
-import { applySettings, checkReadPathOnDisk, loadSettingsAtStartup, overriddenKeys, settingsFilePath, settingsPolicyFor, settingsRecoveryNotice } from "./settings";
+import { applySettings, checkReadPathOnDisk, clearSettingsRecovery, loadSettingsAtStartup, overriddenKeys, settingsFilePath, settingsPolicyFor, settingsRecoveryNotice } from "./settings";
 import { createMainToolHandlers } from "./main/tools";
 import { DelegatedWorkers } from "./main/worker-reports";
 import { createAgentRunner, type ApprovalRequest, type WorkerTools } from "./worker/agent";
@@ -104,17 +104,21 @@ const BLOCKS_TOOL_NOTE = `blocks（任意）は Slack の Block Kit のブロッ
 
 // 起動のときの env（unit が env ファイルから入れた値と、リリースの .env の既定）。設定のファイルを重ねる前の値として持つ（ADR-0033）
 const baselineEnv: Record<string, string | undefined> = { ...process.env };
+// env だけで先に読む理由: env の不備はこれまでどおりここで起動を止め、設定のファイルのせいにして退避しないため
+const baselineConfig = loadWorkerConfig(baselineEnv);
 const settingsPath = settingsFilePath(stateDir(baselineEnv));
 const settingsPolicy = settingsPolicyFor({
   home: homedir(),
   configHome: baselineEnv.XDG_CONFIG_HOME || join(homedir(), ".config"),
   stateDir: stateDir(baselineEnv),
   installDir: join(baselineEnv.XDG_STATE_HOME || join(homedir(), ".local", "state"), "banto"),
+  reposRoot: baselineConfig.reposRoot,
 });
 // 壊れた設定のファイルで起動を止めない理由と、戻し方は loadSettingsAtStartup に書いた。戻したことはチーフに知らせる
 const { settings: fileSettings, recovery: settingsRecovery } = await loadSettingsAtStartup({
   path: settingsPath,
   policy: settingsPolicy,
+  validateBaseline: () => void loadWorkerConfig(baselineEnv),
   validate: (settingsEnv) => void loadWorkerConfig({ ...baselineEnv, ...settingsEnv }),
 });
 if (settingsRecovery !== undefined) console.error("settings file rejected at startup", { kind: settingsRecovery.kind, rejected: settingsRecovery.rejectedPath, reason: settingsRecovery.reason });
@@ -829,7 +833,10 @@ await router
   .then((recovered) => recovered.forEach(logRecoveredRun))
   .catch((error: unknown) => console.error("recovering interrupted workers failed", { error }));
 if (sessionStoreCorruption !== undefined) mainSession.push(sessionStoreCorruptionNotice(sessionStoreCorruption), mainChannelId);
-if (settingsRecovery !== undefined) mainSession.push(settingsRecoveryNotice(settingsRecovery), mainChannelId);
+if (settingsRecovery !== undefined) {
+  mainSession.push(settingsRecoveryNotice(settingsRecovery), mainChannelId);
+  await clearSettingsRecovery(settingsPath).catch((error: unknown) => console.error("clearing settings recovery record failed", { error }));
+}
 // 立ち上げ直しの前に change_settings が残した記録。道具の結果がチーフに届く前に止まっても、反映したことを知らせるため
 await takeSettingsApplied(join(dirname(config.sessionStorePath), "settings-applied.json"))
   .then((notice) => notice !== undefined && mainSession.push(notice, mainChannelId))

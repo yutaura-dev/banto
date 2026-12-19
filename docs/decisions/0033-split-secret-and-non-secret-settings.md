@@ -41,11 +41,13 @@ banto の設定は、すべて unit が読む 1 つの env ファイル（`~/.co
 | `BANTO_WORKER_WORKTREE_IDLE_DAYS` | 365 までの正の数 |
 | `BANTO_WORKER_REVIEW` | `on` / `off` |
 | `BANTO_MAIN_BASH_SANDBOX_DOMAINS`、`BANTO_WORKER_BASH_SANDBOX_DOMAINS` | 小文字のホスト名か、2 段以上の名前に付けた `*.` のカンマ区切り。ポートと IP アドレスは書けない |
-| `BANTO_WORKER_BASH_SANDBOX_READ_PATHS` | 正規化した絶対パスのカンマ区切り。ホームそのものとその上、env ファイルの置き場（XDG と unit の `%h` の両方）、`~/.claude` と `~/.claude.json`、banto の状態ディレクトリと unit の根に重なる場所は書けない |
+| `BANTO_WORKER_BASH_SANDBOX_READ_PATHS` | ホームの下の、正規化した絶対パスのカンマ区切り。ホームそのもの、env ファイルの置き場（XDG と unit の `%h` の両方）、`~/.claude` と `~/.claude.json`、banto の状態ディレクトリと unit の根に重なる場所は書けない。チーフや担当の Bash が書ける場所（`~/.bun`、主人の作業場所）と、ホームの外（`/tmp` など）も書けない。読ませたあとに symlink へ差し替えられうるため |
 
 許可リストの外の鍵は、秘匿値でなくても書けない。トークンと Slack の ID は秘匿値か公開できない値。`BANTO_WORKER_ALLOWED_ORGS` は担当が信頼の確認なしに読む `.claude/` の出どころを決め、`BANTO_DEPLOY_REPO`・`BANTO_NIXOS_REPO`・`BANTO_CLAUDE_EXECUTABLE` は動かすコードの出どころを決め、`BANTO_STATE_DIR`・`BANTO_WORKER_REPOS_ROOT` は守っている置き場所そのものを動かし、`BANTO_BASH_SANDBOX` は sandbox を丸ごと外せる。どれもカード 1 枚で変えるには影響が大きいので、主人が env ファイルで変える。
 
-設定のファイルに許可リストの外の鍵や形の違う値があるとき、またはその設定では banto が立ち上がれないとき（`loadWorkerConfig` が断るとき）は、起動を止めずに、ファイルを `<path>.rejected` に退避する。`change_settings` が書く前に残した中身（`<path>.prev`）が使えればそれに戻し、使えなければ設定のファイル無し（env と既定）で起動を続ける。どちらの場合も、行番号と鍵の名前の入った理由（値は入れない）をログに出し、チーフに `<settings-recovered>` を渡して主人に伝えさせる（`loadSettingsAtStartup`）。
+設定のファイルに許可リストの外の鍵や形の違う値があるとき、またはその設定では banto が立ち上がれないとき（`loadWorkerConfig` が断るとき）は、起動を止めずに、ファイルを `<path>.rejected` に退避する。`change_settings` が書く前に残した中身（`<path>.prev`）が使えればそれに戻し、使えなければ設定のファイル無し（env と既定）で起動を続ける。どちらの場合も、行番号と鍵の名前の入った理由（値は入れない）をログに出し、チーフに `<settings-recovered>` を渡して主人に伝えさせる（`loadSettingsAtStartup`）。知らせは退避より先に `<path>.recovery.json` に書き、チーフに渡してから消す。退避や戻しの途中で落ちても、次の起動で戻しと知らせをやり直すため。
+
+env だけで立ち上がれないとき（必須の鍵が無いなど）は、先にそれを確かめて、設定のファイルに触らずにこれまでどおり起動を止める。env の不備を設定のファイルのせいにして、承認済みの設定を退避しないため。
 
 起動を止めない理由: systemd が 5 秒おきに立ち上げ直し続けるだけで、知らせる経路の banto 自身が動かないので、主人が気づけないため。黙って飛ばさない理由: 主人が承認した設定が効かないまま、気づかれずに動き続けないため。鍵を許可リストから外すコミット（や、それを足したコミットの revert）を入れても、同じ道で起動を続けられる。
 

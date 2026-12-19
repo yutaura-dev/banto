@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   applySettings,
   checkReadPathOnDisk,
+  clearSettingsRecovery,
   loadSettingsAtStartup,
   settingsRecoveryNotice,
   isSettingKey,
@@ -21,6 +22,7 @@ import {
 const POLICY: SettingsPolicy = {
   home: "/home/someone",
   protectedDirs: ["/home/someone/.config/banto", "/home/someone/.claude", "/home/someone/.local/state/banto"],
+  writableDirs: ["/home/someone/.bun", "/home/someone/work"],
 };
 
 describe("設定のファイルの置き場", () => {
@@ -31,7 +33,7 @@ describe("設定のファイルの置き場", () => {
 
 describe("読ませる場所の方針", () => {
   it("env ファイルの置き場（XDG と unit の %h の両方）、Claude Code の資格情報、banto の状態ディレクトリと unit の根を守る", () => {
-    const policy = settingsPolicyFor({ home: "/home/someone", configHome: "/home/someone/.xdg", stateDir: "/srv/banto", installDir: "/home/someone/.local/state/banto" });
+    const policy = settingsPolicyFor({ home: "/home/someone", configHome: "/home/someone/.xdg", stateDir: "/srv/banto", installDir: "/home/someone/.local/state/banto", reposRoot: "/home/someone/work" });
     expect(policy.home).toBe("/home/someone");
     expect([...policy.protectedDirs].sort()).toEqual(
       [
@@ -43,6 +45,11 @@ describe("読ませる場所の方針", () => {
         "/home/someone/.local/state/banto",
       ].sort(),
     );
+  });
+
+  it("チーフや担当の Bash が書ける場所（bun の置き場、主人の作業場所）を、書ける場所として挙げる", () => {
+    const policy = settingsPolicyFor({ home: "/home/someone", configHome: "/home/someone/.config", stateDir: "/s", installDir: "/s", reposRoot: "/home/someone/work" });
+    expect([...policy.writableDirs].sort()).toEqual(["/home/someone/.bun", "/home/someone/work"]);
   });
 });
 
@@ -117,6 +124,17 @@ describe("値の形", () => {
     expect(validateSetting("BANTO_WORKER_BASH_SANDBOX_DOMAINS", "", POLICY)).toBeUndefined();
     expect(validateSetting("BANTO_WORKER_BASH_SANDBOX_READ_PATHS", "", POLICY)).toBeUndefined();
   });
+
+  it.each(["/tmp/claude/docs", "/opt/data"])("ホームの外（%p）は、担当が書ける一時の場所を含みうるので断る", (value) => {
+    expect(validateSetting("BANTO_WORKER_BASH_SANDBOX_READ_PATHS", value, POLICY)).toBeString();
+  });
+
+  it.each(["/home/someone/.bun/install/cache/x", "/home/someone/work/org/repo", "/home/someone/work"])(
+    "チーフや担当の Bash が書ける場所に重なる場所（%p）は、symlink に差し替えられうるので断る",
+    (value) => {
+      expect(validateSetting("BANTO_WORKER_BASH_SANDBOX_READ_PATHS", value, POLICY)).toBeString();
+    },
+  );
 
   it("同時に動く担当の数は 1 から 10 の整数", () => {
     expect(validateSetting("BANTO_WORKER_MAX_CONCURRENCY", "4", POLICY)).toBeUndefined();
@@ -257,14 +275,14 @@ describe("起動のときに設定のファイルを読む", () => {
 
   it("ファイルが無ければ、空の設定で知らせも無い", async () => {
     await rm(join(root, "settings"), { recursive: true });
-    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validate: accept });
+    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept });
     expect(loaded.settings.size).toBe(0);
     expect(loaded.recovery).toBeUndefined();
   });
 
   it("正しいファイルは、そのまま読む", async () => {
     await writeFile(path, "BANTO_WORKER_REVIEW=off\n");
-    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validate: accept });
+    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept });
     expect(loaded.settings.get("BANTO_WORKER_REVIEW")).toBe("off");
     expect(loaded.recovery).toBeUndefined();
   });
@@ -273,7 +291,7 @@ describe("起動のときに設定のファイルを読む", () => {
     await writeFile(path, "BANTO_UNKNOWN=1\n");
     await writeFile(`${path}.prev`, "BANTO_WORKER_REVIEW=off\n");
 
-    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validate: accept });
+    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept });
 
     expect(loaded.settings.get("BANTO_WORKER_REVIEW")).toBe("off");
     expect(loaded.recovery?.kind).toBe("restored-previous");
@@ -283,7 +301,7 @@ describe("起動のときに設定のファイルを読む", () => {
 
   it("壊れていて前の中身も使えなければ、退避して env だけで起動を続ける", async () => {
     await writeFile(path, "壊れた行\n");
-    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validate: accept });
+    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept });
     expect(loaded.settings.size).toBe(0);
     expect(loaded.recovery?.kind).toBe("set-aside");
     expect(await readFile(path, "utf8").catch(() => undefined)).toBeUndefined();
@@ -294,6 +312,7 @@ describe("起動のときに設定のファイルを読む", () => {
     const loaded = await loadSettingsAtStartup({
       path,
       policy: POLICY,
+      validateBaseline: accept,
       validate: (env) => {
         if (env.BANTO_WORKER_REVIEW === "off") throw new Error("立ち上がれません");
       },
@@ -302,9 +321,45 @@ describe("起動のときに設定のファイルを読む", () => {
     expect(loaded.recovery?.reason).toContain("立ち上がれません");
   });
 
+  it("env ファイルだけで立ち上がれないときは、設定のファイルに触らずに起動を止める", async () => {
+    await writeFile(path, "BANTO_WORKER_REVIEW=off\n");
+    const failing = loadSettingsAtStartup({
+      path,
+      policy: POLICY,
+      validateBaseline: () => {
+        throw new Error("missing required env: BANTO_SLACK_BOT_TOKEN");
+      },
+      validate: accept,
+    });
+    await expect(failing).rejects.toThrow("missing required env");
+    expect(await readFile(path, "utf8")).toBe("BANTO_WORKER_REVIEW=off\n");
+  });
+
+  it("退避したことは、知らせを消すまで、次に立ち上がったときも返す", async () => {
+    await writeFile(path, "壊れた行\n");
+    await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept });
+
+    const again = await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept });
+    expect(again.recovery?.kind).toBe("set-aside");
+
+    await clearSettingsRecovery(path);
+    const cleared = await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept });
+    expect(cleared.recovery).toBeUndefined();
+  });
+
+  it("前の中身に戻す途中で止まっていたら、次に立ち上がったときに戻し直す", async () => {
+    await writeFile(`${path}.prev`, "BANTO_WORKER_REVIEW=off\n");
+    await writeFile(`${path}.recovery.json`, JSON.stringify({ kind: "restored-previous", rejectedPath: `${path}.rejected`, reason: "x" }));
+
+    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept });
+
+    expect(loaded.settings.get("BANTO_WORKER_REVIEW")).toBe("off");
+    expect(await readFile(path, "utf8")).toBe("BANTO_WORKER_REVIEW=off\n");
+  });
+
   it("知らせには値を入れない", async () => {
     await writeFile(path, "BANTO_SLACK_BOT_TOKEN=xoxb-secret\n");
-    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validate: accept });
+    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept });
     expect(settingsRecoveryNotice(loaded.recovery!)).not.toContain("xoxb-secret");
     expect(settingsRecoveryNotice(loaded.recovery!)).toContain("<settings-recovered");
   });
