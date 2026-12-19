@@ -27,6 +27,8 @@ export type WorkerConfig = {
   reviewMirrorsRoot: string;
   /** チーフと担当の人格ファイル（名前・アイコン・人柄）の置き場。チーフが書き換えてよい（ADR-0029） */
   personasDir: string;
+  /** 設定されているが、もう読まない env のキー。起動のときに warn を出す */
+  retiredEnvKeys: string[];
   main: { cwd: string; statePath: string };
   /** 起動して接続できたことを監督役に知らせるファイル（ADR-0009） */
   readyPath: string;
@@ -62,6 +64,9 @@ const REQUIRED_KEYS = [
   "BANTO_WORKER_ALLOWED_ORGS",
 ] as const;
 
+// 名前とアイコンは人格ファイルに移した（ADR-0029）。残っていても効かないことを、起動のときに気づけるようにする
+const RETIRED_KEYS = ["BANTO_MAIN_SLACK_USERNAME", "BANTO_MAIN_SLACK_ICON_EMOJI", "BANTO_WORKER_SLACK_USERNAME", "BANTO_WORKER_SLACK_ICON_EMOJI"];
+
 const DEFAULT_MAX_CONCURRENCY = 3;
 // 3 日: PR のレビューが返るまでの数日は残したいが、片付けても作り直して続けられるので長くは要らない
 const DEFAULT_WORKTREE_IDLE_DAYS = 3;
@@ -90,6 +95,7 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
     reviewsRoot: join(stateDir(env), "reviews"),
     reviewMirrorsRoot: join(stateDir(env), "review-mirrors"),
     personasDir: personaDir(stateDir(env)),
+    retiredEnvKeys: RETIRED_KEYS.filter((key) => env[key] !== undefined && env[key] !== ""),
     // 番頭の作業ディレクトリをリポジトリの外の動かない場所に置く理由: セッションの記録は作業ディレクトリごとに保存され、同じ場所でないと再開できないため
     main: { cwd: join(stateDir(env), "main"), statePath: join(stateDir(env), "main-state.json") },
     readyPath: join(stateDir(env), "ready.json"),

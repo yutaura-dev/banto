@@ -32,6 +32,7 @@ describe("loadWorkerConfig", () => {
       reviewsRoot: "/home/someone/.local/state/banto/reviews",
       reviewMirrorsRoot: "/home/someone/.local/state/banto/review-mirrors",
       personasDir: "/home/someone/.local/state/banto/agents",
+      retiredEnvKeys: [],
       main: {
         cwd: "/home/someone/.local/state/banto/main",
         statePath: "/home/someone/.local/state/banto/main-state.json",
@@ -120,6 +121,12 @@ describe("loadWorkerConfig", () => {
     expect(loadWorkerConfig({ ...REQUIRED, BANTO_NIXOS_REPO: "https://example.com/some-org/nixos-config.git" }).nixosRepo).toBe(
       "https://example.com/some-org/nixos-config.git",
     );
+  });
+
+  it("もう読まない名前とアイコンの env が残っていたら、人格ファイルへ移すよう warn を返す", () => {
+    const config = loadWorkerConfig({ ...REQUIRED, BANTO_MAIN_SLACK_USERNAME: "ばんとう", BANTO_WORKER_SLACK_ICON_EMOJI: ":boy:" });
+
+    expect(config.retiredEnvKeys).toEqual(["BANTO_MAIN_SLACK_USERNAME", "BANTO_WORKER_SLACK_ICON_EMOJI"]);
   });
 
   describe("Bash の sandbox（ADR-0021）", () => {

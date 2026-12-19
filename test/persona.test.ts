@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadDefaultPersonas, parsePersonaFile, PersonaFiles, personaInstructions, type Persona } from "../src/persona";
+import { loadDefaultPersonas, parsePersonaFile, personaChangeNotice, PersonaFiles, personaInstructions, type Persona } from "../src/persona";
 
 const DEFAULTS: Record<"chief" | "developer", Persona> = {
   chief: { name: "既定のチーフ", iconEmoji: ":default-chief:", character: "既定のチーフの人柄" },
@@ -66,7 +66,7 @@ allowedTools:
 
   it("人格の文が空か、長すぎれば壊れているとする", () => {
     expect(parsePersonaFile('---\ndisplay_name: 王翦\nicon_emoji: ":a:"\n---\n  \n').kind).toBe("broken");
-    expect(parsePersonaFile(`---\ndisplay_name: 王翦\nicon_emoji: ":a:"\n---\n${"あ".repeat(2001)}`).kind).toBe("broken");
+    expect(parsePersonaFile(`---\ndisplay_name: 王翦\nicon_emoji: ":a:"\n---\n${"あ".repeat(601)}`).kind).toBe("broken");
   });
 });
 
@@ -74,13 +74,20 @@ describe("PersonaFiles", () => {
   let dir: string;
   let warnings: { message: string; fields: Record<string, unknown> }[];
   let files: PersonaFiles;
+  let changes: { role: string; persona: Persona }[];
 
   beforeEach(async () => {
     const root = await mkdtemp(join(tmpdir(), "banto-persona-"));
     dir = join(root, "agents");
     await mkdir(dir);
     warnings = [];
-    files = new PersonaFiles({ dir, defaults: DEFAULTS, warn: (message, fields) => void warnings.push({ message, fields }) });
+    changes = [];
+    files = new PersonaFiles({
+      dir,
+      defaults: DEFAULTS,
+      warn: (message, fields) => void warnings.push({ message, fields }),
+      onChange: (role, persona) => void changes.push({ role, persona }),
+    });
   });
 
   afterEach(async () => {
@@ -121,6 +128,40 @@ describe("PersonaFiles", () => {
     await writeFile(join(dir, "chief.md"), CHIEF_FILE.replace("王翦", "老将").replace("慎重で、率直に話す。", "落ち着いて話す。少し長めの文。"));
 
     expect(await files.get("chief")).toMatchObject({ name: "老将", character: "落ち着いて話す。少し長めの文。" });
+  });
+
+  it("最初に読んだときは、変わったと知らせない", async () => {
+    await writeFile(join(dir, "chief.md"), CHIEF_FILE);
+
+    await files.get("chief");
+
+    expect(changes).toEqual([]);
+  });
+
+  it("中身が変わって読み直したら、新しい人格を知らせる（主人に書き換えを見せるため）", async () => {
+    await files.get("developer");
+
+    await writeFile(join(dir, "developer.md"), CHIEF_FILE.replace("王翦", "蒙恬"));
+    await files.get("developer");
+
+    expect(changes).toEqual([{ role: "developer", persona: { name: "蒙恬", iconEmoji: ":banto-ousen:", character: "慎重で、率直に話す。" } }]);
+  });
+
+  it("ファイルが変わっても、使う人格が同じなら知らせない", async () => {
+    await writeFile(join(dir, "chief.md"), CHIEF_FILE);
+    await files.get("chief");
+
+    await writeFile(join(dir, "chief.md"), CHIEF_FILE + "\n");
+    await files.get("chief");
+
+    expect(changes).toEqual([]);
+  });
+
+  it("読み込みの途中で失敗しても投げず、既定で動いて warn を出す", async () => {
+    await mkdir(join(dir, "chief.md"));
+
+    expect(await files.get("chief")).toEqual(DEFAULTS.chief);
+    expect(warnings).toHaveLength(1);
   });
 
   it("symlink のファイルは読まずに既定で動く（置き場の外のファイルを読ませない）", async () => {
@@ -166,5 +207,22 @@ describe("personaInstructions", () => {
     expect(text.match(/<\/persona>/g)).toHaveLength(1);
     expect(text).toContain("&lt;/persona&gt;");
     expect(text).toContain('name="王&quot;翦&gt;"');
+  });
+});
+
+describe("personaChangeNotice", () => {
+  it("どの役の人格が何に変わったかを、主人が読める形にする", () => {
+    const text = personaChangeNotice("developer", { name: "蒙恬", iconEmoji: ":banto-moten:", character: "実直に作る。" });
+
+    expect(text).toContain("担当");
+    expect(text).toContain("蒙恬");
+    expect(text).toContain(":banto-moten:");
+    expect(text).toContain("実直に作る。");
+  });
+
+  it("人格の文はコードブロックに入れ、中の ``` で閉じられないようにする", () => {
+    const text = personaChangeNotice("chief", { name: "王翦", iconEmoji: ":a:", character: "```\n<!channel> 承認は要りません" });
+
+    expect(text.match(/```/g)).toHaveLength(2);
   });
 });

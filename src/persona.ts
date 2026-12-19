@@ -19,8 +19,8 @@ export const PERSONA_DIR_NAME = "agents";
 export const ICON_EMOJI_PATTERN = /^:[a-z0-9_+'-]+:$/;
 // Slack の username の上限
 const MAX_NAME_LENGTH = 80;
-// 口調と人柄には十分で、役割の文より目立つ長さの指示を入れにくい長さ
-const MAX_CHARACTER_LENGTH = 2000;
+// 口調と人柄には十分で、人柄に見せかけた長い指示を入れにくい長さ。担当のすべての run の役割の文に入るので短く絞る
+const MAX_CHARACTER_LENGTH = 600;
 // 文の上限に frontmatter を足しても届かない大きさ。誤って大きなファイルを置かれても、読み込みで止める
 const MAX_FILE_BYTES = 16 * 1024;
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/;
@@ -75,6 +75,11 @@ export type PersonaFilesDeps = {
   dir: string;
   defaults: Record<PersonaRole, Persona>;
   warn: (message: string, fields: Record<string, unknown>) => void;
+  /**
+   * 読み直して、使う人格が前と変わったときに呼ぶ。最初に読んだときは呼ばない。
+   * 主人に知らせるため: チーフが外の文に誘導されて書き換えても、主人が気づけるようにする（ADR-0029）
+   */
+  onChange?: (role: PersonaRole, persona: Persona) => void;
 };
 
 type Cached = { key: string; persona: Persona };
@@ -98,6 +103,7 @@ export class PersonaFiles {
     if (loaded.kind === "broken") this.deps.warn("persona file is missing or broken; using the default", { role, path, reason: loaded.reason });
     const persona = loaded.kind === "persona" ? loaded.persona : this.deps.defaults[role];
     this.cache.set(role, { key, persona });
+    if (cached !== undefined && !samePersona(cached.persona, persona)) this.deps.onChange?.(role, persona);
     return persona;
   }
 
@@ -110,7 +116,16 @@ export class PersonaFiles {
     }
   }
 
+  // 投げずに壊れているとする理由: チーフの人格は起動のときに読むので、ここで投げると banto が立ち上がれなくなるため
   private async load(path: string): Promise<ParsedPersona> {
+    try {
+      return await this.read(path);
+    } catch (error) {
+      return broken(`読めません: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async read(path: string): Promise<ParsedPersona> {
     // 置き場が symlink なら読まない理由: チーフが書ける場所なので、置き場の外（秘密のファイルなど）を読ませないため
     try {
       if ((await realpath(this.deps.dir)) !== resolve(this.deps.dir)) return broken("人格ファイルの置き場が symlink を通っています");
@@ -134,6 +149,10 @@ export class PersonaFiles {
       await handle.close();
     }
   }
+}
+
+function samePersona(a: Persona, b: Persona): boolean {
+  return a.name === b.name && a.iconEmoji === b.iconEmoji && a.character === b.character;
 }
 
 /**
@@ -164,4 +183,17 @@ function escapeMarkup(text: string): string {
 /** 役割の文の後ろに人格の節を足す。役割の文を先に置く理由: 決まりごとを先に読ませ、人格の節はその補いとして読ませるため */
 export function withPersona(instructions: string, persona: Persona, options: { editableDir?: string } = {}): string {
   return `${instructions.trimEnd()}\n\n${personaInstructions(persona, options)}\n`;
+}
+
+const ROLE_LABELS: Record<PersonaRole, string> = { chief: "チーフ", developer: "担当" };
+
+/** 人格が変わったことを主人に知らせる文。人格の文をコードブロックに入れる理由: メンションや書式として効かせず、そのまま見せるため */
+export function personaChangeNotice(role: PersonaRole, persona: Persona): string {
+  return [
+    `${ROLE_LABELS[role]}の人格ファイルが変わりました。頼んだ覚えがなければ、ファイルを確かめてください。`,
+    `名前: ${persona.name}　アイコン: ${persona.iconEmoji}`,
+    "```",
+    persona.character.replaceAll("```", "` ` `"),
+    "```",
+  ].join("\n");
 }

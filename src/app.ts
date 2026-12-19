@@ -67,7 +67,7 @@ import { WorkQueue } from "./worker/work-queue";
 import { WorkspacePreparer } from "./worker/workspace";
 import { summarizeSweep, WorktreeSweeper, type SweepResult } from "./worker/worktree-sweeper";
 import { installProcessGuards } from "./process-guard";
-import { loadDefaultPersonas, PersonaFiles, withPersona } from "./persona";
+import { loadDefaultPersonas, personaChangeNotice, PersonaFiles, withPersona, type Persona, type PersonaRole } from "./persona";
 
 // 承認待ちの手代は同時実行の枠を使い続けるので、主人が離れている間に枠が埋まりきらない長さにする
 const APPROVAL_TIMEOUT_MS = 60 * 60 * 1000;
@@ -152,7 +152,18 @@ const personaFiles = new PersonaFiles({
   dir: config.personasDir,
   defaults: await loadDefaultPersonas(),
   warn: (message, fields) => console.warn(message, fields),
+  // チーフを通さず #main に出す理由: チーフが誘導されて書き換えたときに、チーフの判断を通さずに主人へ見せるため
+  onChange: (role, persona) => {
+    console.warn("persona file changed", { role, name: persona.name, iconEmoji: persona.iconEmoji });
+    postPersonaChange(role, persona).catch((error: unknown) => console.error("posting the persona change failed", { error }));
+  },
 });
+if (config.retiredEnvKeys.length > 0) {
+  console.warn("these env keys are no longer read; set the name and icon in the persona files instead (ADR-0029)", {
+    keys: config.retiredEnvKeys,
+    dir: config.personasDir,
+  });
+}
 const approvals = new ApprovalBook(new Set([config.ownerId]));
 const trustedAuthorIds = new Set([config.ownerId]);
 
@@ -181,6 +192,10 @@ for (const [name, client] of [
 }
 const mainPersona = personaFrom(personaFiles, "chief");
 const workerPersona = personaFrom(personaFiles, "developer");
+
+function postPersonaChange(role: PersonaRole, persona: Persona): Promise<void> {
+  return personas.speakAs(mainPersona, () => postMarkdown(bot.channel(mainChannelId), personaChangeNotice(role, persona)));
+}
 
 function postMarkdown(where: { post(message: { markdown: string }): Promise<unknown> }, text: string): Promise<void> {
   return postInPieces(text, DEFAULT_MESSAGE_LIMIT, async (piece) => void (await where.post({ markdown: piece })));
