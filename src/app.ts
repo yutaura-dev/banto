@@ -13,6 +13,7 @@ import { fetchMessagesSince } from "./adapters/chat/history";
 import { APPROVE_ACTION_ID, DENY_ACTION_ID } from "./adapters/chat/render";
 import { postInPieces, splitForMessage } from "./adapters/chat/split-text";
 import { isThreadInChannel, toMainMessage, toWorkerMessage, type IncomingChatMessage } from "./adapters/chat/translate";
+import { MessageLinkUnfurl } from "./adapters/slack/message-link-unfurl";
 import { asPersonaChatApi, chatSdkWebClient, SlackPersonas, type Persona } from "./adapters/slack/persona";
 import { planStatusSurface } from "./adapters/slack/status-message";
 import { nativeStreamReply } from "./adapters/slack/stream";
@@ -93,6 +94,12 @@ for (const [name, client] of [
   if (client === undefined) console.warn("could not reach a Slack client; posting without the main/worker names", { client: name });
   else personas.install(client);
 }
+// 起動して auth.test で分かるまでは undefined。分からないあいだは、番頭の投稿のリンクにプレビューを付けない
+let slackWorkspaceUrl: string | undefined;
+// 番頭の post / reply が承認のカードへのリンクを貼ったとき、プレビューから主人がスレッドの中のカードに直接飛べるようにする
+const messageLinkUnfurl = new MessageLinkUnfurl(() => slackWorkspaceUrl);
+const chatSdkClient = chatSdkWebClient(slack);
+if (chatSdkClient !== undefined) messageLinkUnfurl.install(chatSdkClient);
 const { main: mainPersona, worker: workerPersona } = config.slack.personas;
 
 function postMarkdown(where: { post(message: { markdown: string }): Promise<unknown> }, text: string): Promise<void> {
@@ -176,8 +183,11 @@ const mainChannelConversation = new ChatConversation(() => {
 }, config.ownerId);
 const mainTools = createMainToolHandlers({
   conversation: {
-    post: personas.speaking(mainPersona, (text: string) => postMarkdown(bot.channel(mainChannelId), text)),
-    reply: personas.speaking(mainPersona, (threadId: string, text: string) => postMarkdown(bot.thread(threadId), text)),
+    post: personas.speaking(mainPersona, messageLinkUnfurl.allowing((text: string) => postMarkdown(bot.channel(mainChannelId), text))),
+    reply: personas.speaking(
+      mainPersona,
+      messageLinkUnfurl.allowing((threadId: string, text: string) => postMarkdown(bot.thread(threadId), text)),
+    ),
   },
   isMainThread: (threadId) => isThreadInChannel(threadId, mainChannelId),
 });
@@ -437,7 +447,9 @@ process.on("SIGINT", () => void shutdown("SIGINT"));
 
 await bot.initialize();
 try {
-  slackTeamId = (await slack.client.auth.test({ token: config.slack.botToken })).team_id;
+  const identity = await slack.client.auth.test({ token: config.slack.botToken });
+  slackTeamId = identity.team_id;
+  slackWorkspaceUrl = identity.url;
 } catch (error) {
   console.warn("could not resolve the Slack team; worker progress cards are disabled", { error });
 }
