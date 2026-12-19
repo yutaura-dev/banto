@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FileSessionStore } from "../../src/worker/session-store";
+import { FileSessionStore, sessionStoreCorruptionNotice } from "../../src/worker/session-store";
 
 const SESSION = { sessionId: "session-1", cwd: "/worktrees/some-org/some-repo/session-1" };
 
@@ -51,6 +51,15 @@ describe("FileSessionStore", () => {
       expect(await readFile(backupPath, "utf8")).toBe(content);
       expect(await Bun.file(path).exists()).toBe(false);
       expect(reported).toEqual([expect.objectContaining({ backupPath })]);
+    });
+
+    it("番頭への知らせは、決まった文に退避先のファイル名だけを載せ、ディレクトリや中身を載せない", () => {
+      const notice = sessionStoreCorruptionNotice({ path: "/secret/dir/sessions.json", backupPath: "/secret/dir/sessions.json.corrupt-2026-12-19T01-02-03-456Z", error: new Error("{not json") });
+
+      expect(notice).toContain("sessions.json.corrupt-2026-12-19T01-02-03-456Z");
+      expect(notice).toContain("返信しても続きません");
+      expect(notice).not.toContain("/secret/dir");
+      expect(notice).not.toContain("{not json");
     });
 
     it("退避したあとに保存しても、退避した中身は上書きしない", async () => {

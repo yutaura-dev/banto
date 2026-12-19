@@ -105,4 +105,22 @@ describe("backfillDelegatedRuns（前の版の記録を補う、ADR-0028）", ()
 
     expect(context.logs).toEqual([{ threadId: "t-1", filled: ["target", "delegated"] }]);
   });
+
+  it("1 件の保存に失敗しても投げず、ほかの件を補い、失敗をスレッドと段の決まった名前でログに出す", async () => {
+    const context = setup(
+      [
+        { threadId: "t-1", origin: "delegate", resumes: 0 },
+        { threadId: "t-2", origin: "delegate", resumes: 0, target: TARGET },
+      ],
+      { "t-1": { sessionId: "s-1", cwd: `${ROOT}/Some-Org/some-repo/s-1` }, "t-2": { sessionId: "s-2", cwd: `${ROOT}/Some-Org/some-repo/s-2` } },
+    );
+    context.deps.runs.add = async () => {
+      throw new Error("ENOSPC");
+    };
+
+    await backfillDelegatedRuns(context.deps);
+
+    expect(context.delegated.get("t-2")).toEqual(TARGET);
+    expect(context.logs).toContainEqual({ threadId: "t-1", failed: "target", error: expect.stringContaining("ENOSPC") });
+  });
 });

@@ -27,15 +27,23 @@ export async function backfillDelegatedRuns({ runs, sessions, allowedOrgs, workt
   for (const record of runs.list()) {
     if (record.origin !== "delegate") continue;
     const filled: string[] = [];
-    let target = record.target;
-    if (target === undefined) {
-      const session = sessions.get(record.threadId);
-      target = session === undefined ? undefined : targetFromWorktree(worktreesRoot, session.cwd, allowedOrgs);
-      if (target === undefined) continue;
-      await runs.add({ ...record, target });
-      filled.push("target");
+    let step = "target";
+    // 1 件ごとに受ける理由: 1 件の保存の失敗で、ほかのスレッドを補えないまま起動を進めないため
+    try {
+      let target = record.target;
+      if (target === undefined) {
+        const session = sessions.get(record.threadId);
+        target = session === undefined ? undefined : targetFromWorktree(worktreesRoot, session.cwd, allowedOrgs);
+        if (target === undefined) continue;
+        await runs.add({ ...record, target });
+        filled.push("target");
+      }
+      step = "delegated";
+      if (await sessions.markDelegated(record.threadId, target)) filled.push("delegated");
+    } catch (error) {
+      log({ threadId: record.threadId, failed: step, error: error instanceof Error ? error.message : String(error) });
+      continue;
     }
-    if (await sessions.markDelegated(record.threadId, target)) filled.push("delegated");
     if (filled.length > 0) log({ threadId: record.threadId, filled });
   }
 }

@@ -67,7 +67,9 @@ describe("mainPermissionSettings", () => {
   const settings = mainPermissionSettings({
     stateDir: "/home/someone/.local/state/banto",
     supervisorDir: "/home/someone/.local/state/banto/supervisor",
-    unitsDir: "/home/someone/.config/systemd/user",
+    installDir: "/home/someone/.local/state/banto",
+    configDir: "/home/someone/.config/banto",
+    unitsDirs: ["/home/someone/.config/systemd/user", "/home/someone/.config/systemd/user.control", "/home/someone/.local/share/systemd/user"],
   });
 
   it("番頭にも .env*.local を読ませず、書き換えさせない", () => {
@@ -94,17 +96,38 @@ describe("mainPermissionSettings", () => {
 
   it("state を丸ごとは止めず、番頭の作業ディレクトリ（画像の置き場を含む）に当たるルールを置かない", () => {
     const rules = settings.permissions.deny.join("\n");
-    expect(rules).not.toContain("banto/**");
+    expect(rules).not.toContain("/.local/state/banto/**");
     expect(rules).not.toContain("/main");
   });
 
-  it("systemd のユーザー unit の置き場を書き換えさせない", () => {
-    expect(settings.permissions.deny).toContain("Edit(//home/someone/.config/systemd/user/**)");
-    expect(settings.permissions.deny).toContain("Write(//home/someone/.config/systemd/user/**)");
+  it("systemd のユーザー unit の置き場を、どの検索パスでも書き換えさせない", () => {
+    for (const dir of ["/home/someone/.config/systemd/user", "/home/someone/.config/systemd/user.control", "/home/someone/.local/share/systemd/user"]) {
+      expect(settings.permissions.deny).toContain(`Edit(/${dir}/**)`);
+      expect(settings.permissions.deny).toContain(`Write(/${dir}/**)`);
+    }
+  });
+
+  it("unit が起こす bun とリリースの置き場を、state とは別に、unit と同じ場所で止める", () => {
+    const moved = mainPermissionSettings({
+      stateDir: "/srv/banto",
+      supervisorDir: "/home/someone/.local/state/banto/supervisor",
+      installDir: "/home/someone/.local/state/banto",
+      configDir: "/home/someone/.config/banto",
+      unitsDirs: [],
+    });
+    for (const dir of ["tools", "current", "releases"]) {
+      expect(moved.permissions.deny).toContain(`Edit(//home/someone/.local/state/banto/${dir}/**)`);
+    }
+  });
+
+  it("banto の env ファイルの置き場を、読ませも書き換えさせもしない", () => {
+    expect(settings.permissions.deny).toContain("Read(//home/someone/.config/banto/**)");
+    expect(settings.permissions.deny).toContain("Edit(//home/someone/.config/banto/**)");
+    expect(settings.permissions.deny).toContain("Write(//home/someone/.config/banto/**)");
   });
 
   it("監督役が state の外にあるときは、その場所を止める", () => {
-    const outside = mainPermissionSettings({ stateDir: "/srv/banto", supervisorDir: "/home/someone/.local/state/banto/supervisor", unitsDir: "/home/someone/.config/systemd/user" });
+    const outside = mainPermissionSettings({ stateDir: "/srv/banto", supervisorDir: "/home/someone/.local/state/banto/supervisor", installDir: "/srv/banto", configDir: "/home/someone/.config/banto", unitsDirs: [] });
     expect(outside.permissions.deny).toContain("Write(//home/someone/.local/state/banto/supervisor/**)");
     expect(outside.permissions.deny).not.toContain("Write(//srv/banto/supervisor/**)");
   });

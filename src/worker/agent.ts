@@ -18,8 +18,9 @@ import { ASK_USER_QUESTION, parseQuestions, unansweredMessage, type QuestionOutc
 export type ApprovalRequest = { id: string; toolName: string; input: Record<string, unknown> };
 
 export type RunHooks = {
-  /** 手代のスレッド。安全網などのログに載せ、どのスレッドで起きたかを追えるようにする */
-  threadId?: string;
+  /** 手代のスレッドと段。安全網などのログに載せ、どのスレッドのどの段で起きたかを追えるようにする。省けないようにして、ログから落ちないようにする */
+  threadId: string;
+  stage: WorkerStage;
   onEvent: (event: WorkerEvent) => void;
   askApproval: (request: ApprovalRequest, signal: AbortSignal) => Promise<ApprovalOutcome>;
   /** 相談を答える側に回す。回す先が無ければ undefined を返し、承認として尋ねる。 */
@@ -31,6 +32,8 @@ export type RunHooks = {
 /** code は、失敗のうち router が扱いを変えるもの。background-tasks-left は ADR-0027 の安全網で止めたこと */
 export type WorkerOutcome = { ok: true; result: string } | { ok: false; error: string; code?: WorkerFailureCode };
 export type WorkerFailureCode = "background-tasks-left";
+/** work は手代の作業、review-fix は PR のレビューの段で指摘を直す run（ADR-0026） */
+export type WorkerStage = "work" | "review-fix";
 
 type PermissionDecision = { behavior: "allow"; updatedInput?: Record<string, unknown> } | { behavior: "deny"; message: string };
 
@@ -180,7 +183,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       },
     });
 
-    const where = { threadId: hooks.threadId, sessionId: run.sessionId };
+    const where = { threadId: hooks.threadId, stage: hooks.stage, sessionId: run.sessionId };
     // 安全網（ADR-0027）。SDK の、生きている背景の仕事の一覧。届くたびに置き換える
     let liveBackgroundTasks: string[] = [];
     // 2 つ目の信号。背景で始まり、終わりがまだ届いていない仕事。食い違いを warn に出すだけで、run の成否には使わない

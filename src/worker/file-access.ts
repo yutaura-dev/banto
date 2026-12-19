@@ -57,10 +57,12 @@ export function workerPermissionSettings({
 }
 
 /**
- * 番頭に書き換えさせない banto の状態の置き場所。stateDir は state の根、supervisorDir は監督役の置き場所、
- * unitsDir は監督役と banto を起こす systemd のユーザー unit の置き場所（ADR-0017）
+ * 番頭に書き換えさせない banto の置き場所。
+ * stateDir は banto が状態ファイルを置く根（BANTO_STATE_DIR に従う）、supervisorDir は監督役の置き場所（ADR-0017）、
+ * installDir は unit が bun とリリースを起こす根（unit と install.sh と同じく XDG_STATE_HOME から決まり、BANTO_STATE_DIR に従わない）、
+ * configDir は unit が読む env ファイルの置き場所、unitsDirs は systemd のユーザー unit と drop-in を探す場所
  */
-export type MainStateLocations = { stateDir: string; supervisorDir: string; unitsDir: string };
+export type MainStateLocations = { stateDir: string; supervisorDir: string; installDir: string; configDir: string; unitsDirs: string[] };
 
 /**
  * 番頭のファイルの道具の範囲。.env*.local を読ませないことと、banto の状態ファイルを書き換えさせないことを足す（ADR-0028）。
@@ -71,7 +73,10 @@ export type MainStateLocations = { stateDir: string; supervisorDir: string; unit
  * auto の分類器が通すかどうかを決める。決めきれないときだけ主人のカードが出る
  */
 export function mainPermissionSettings(locations: MainStateLocations): PermissionSettings {
-  return { permissions: { deny: [...SECRET_ENV_FILE_DENY_RULES, ...stateWriteDenyRules(locations)] } };
+  // env ファイルの置き場を読ませない理由: Slack のトークンがあり、.env*.local の名前でないので既存のルールに当たらないため。
+  // Bash の sandbox の denyRead は Bash にしか効かず、Read の道具は権限のルールで決まる
+  const secretConfig = `Read(/${resolve(locations.configDir)}/**)`;
+  return { permissions: { deny: [...SECRET_ENV_FILE_DENY_RULES, secretConfig, ...stateWriteDenyRules(locations)] } };
 }
 
 /**
@@ -83,23 +88,24 @@ export function mainPermissionSettings(locations: MainStateLocations): Permissio
  * （test/worker/main-state-deny.sdk.test.ts）。それでも Write を並べる理由: 版が上がって Write の名前で当たるようになっても止まるようにするため。
  * Bash からの書き込みは止められない。Bash の sandbox が書き込みを作業ディレクトリに限るときだけ、全体で守られる
  */
-function stateWriteDenyRules({ stateDir, supervisorDir, unitsDir }: MainStateLocations): string[] {
+function stateWriteDenyRules({ stateDir, supervisorDir, installDir, configDir, unitsDirs }: MainStateLocations): string[] {
   const state = resolve(stateDir);
+  const install = resolve(installDir);
   const targets = [
     `${state}/*.json`,
     `${state}/*.json.tmp`,
     `${resolve(supervisorDir)}/**`,
     `${state}/source.git/**`,
-    `${state}/releases/**`,
-    // current はリリースを指す symlink。名前で当たるルールなので、current 経由の書き込みも止める
-    `${state}/current/**`,
+    // state と unit の根の両方を挙げる理由: BANTO_STATE_DIR を変えると、監督役が書くリリースと unit が起こすものの場所がずれうるため
+    ...[state, install].flatMap((root) => [`${root}/releases/**`, `${root}/current/**`, `${root}/tools/**`]),
     // レビュー役の材料の元と使い捨ての checkout。書き換えられると、レビュー役が見る差分を偽れるため
     `${state}/review-mirrors/**`,
     `${state}/reviews/**`,
     // 手代の worktree。番頭は手代の作業を読んで確かめる役で、書き換えると手代の PR に番頭の手が入るため
     `${state}/worktrees/**`,
-    // unit を書き換えられると、次の再起動で banto や監督役の代わりに別のものを動かせるため
-    `${resolve(unitsDir)}/**`,
+    // unit・drop-in・env ファイル・bun を書き換えられると、次の再起動で banto や監督役の代わりに別のものを、別の設定で動かせるため
+    ...unitsDirs.map((dir) => `${resolve(dir)}/**`),
+    `${resolve(configDir)}/**`,
   ];
   // `//` で始める理由は SECRET_ENV_FILE_DENY_RULES と同じ（根からの絶対パスにするため）
   return [...new Set(targets)].flatMap((path) => [`Edit(/${path})`, `Write(/${path})`]);

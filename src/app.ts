@@ -61,7 +61,7 @@ import { REVIEWER_PLUGIN_NAME } from "./worker/reviewer-guard";
 import { WorkerRouter, type RecoveredRun } from "./worker/router";
 import { backfillDelegatedRuns } from "./worker/backfill";
 import { FileRunJournal } from "./worker/run-journal";
-import { FileSessionStore } from "./worker/session-store";
+import { FileSessionStore, sessionStoreCorruptionNotice, type SessionStoreCorruption } from "./worker/session-store";
 import { WorkQueue } from "./worker/work-queue";
 import { WorkspacePreparer } from "./worker/workspace";
 import { summarizeSweep, WorktreeSweeper, type SweepResult } from "./worker/worktree-sweeper";
@@ -93,7 +93,14 @@ if (config.bashSandbox !== undefined) {
   const missing = missingSandboxCommands((name) => Bun.which(name));
   if (missing.length > 0) throw new Error(sandboxUnavailableMessage(missing));
 }
-const sessions = await FileSessionStore.open(config.sessionStorePath);
+// 退避したことを覚える理由: 起動は正常に見えるので、番頭が動き出したあとに知らせ、主人が気づけるようにするため
+let sessionStoreCorruption: SessionStoreCorruption | undefined;
+const sessions = await FileSessionStore.open(config.sessionStorePath, {
+  onCorrupt: (report) => {
+    console.error("worker sessions file is broken; moved it aside and started empty", { event: "session-store-corrupt", ...report });
+    sessionStoreCorruption = report;
+  },
+});
 const mainState = await FileMainState.open(config.main.statePath);
 const workerRuns = await FileRunJournal.open(join(dirname(config.sessionStorePath), "worker-runs.json"), {
   // 前の版は番頭の側に、番頭が頼んだ run だけを残していた（ADR-0016）。入れ替えの直前に止まった run を取りこぼさないよう取り込む
@@ -459,7 +466,14 @@ const mainSession = new MainSession({
   query: query as unknown as MainQuery,
   env: process.env,
   cwd: config.main.cwd,
-  stateLocations: { stateDir: dirname(config.sessionStorePath), supervisorDir: config.supervisor.dir, unitsDir: config.supervisor.unitsDir },
+  stateLocations: {
+    stateDir: dirname(config.sessionStorePath),
+    supervisorDir: config.supervisor.dir,
+    installDir: dirname(config.supervisor.dir),
+    // unitsDir は <XDG_CONFIG_HOME>/systemd/user。env ファイルは unit と同じく <XDG_CONFIG_HOME>/banto/env
+    configDir: join(dirname(dirname(config.supervisor.unitsDir)), "banto"),
+    unitsDirs: [config.supervisor.unitsDir, `${config.supervisor.unitsDir}.control`, join(homedir(), ".local", "share", "systemd", "user")],
+  },
   state: { sessionId: mainState.sessionId, saveSessionId: (sessionId) => mainState.saveSessionId(sessionId) },
   newSessionId: () => crypto.randomUUID(),
   mcpServers: { banto: bantoTools },
@@ -609,7 +623,10 @@ process.on("SIGINT", () => void shutdown("SIGINT"));
 
 // Slack の受信より前に、待って補う理由: 補う前に continue や主人の返信が届くと、前の版のスレッドを印が無いまま扱うため。
 // 補いを continue の確かめの経路に入れない理由は backfill.ts に書いた
-await backfillDelegatedRuns({ runs: workerRuns, sessions, allowedOrgs: config.allowedOrgs, worktreesRoot: config.worktreesRoot });
+// 失敗しても起動を止めない理由: 止めると監督役が再起動を繰り返すだけで、補えなかった分は次の起動でまた補えるため
+await backfillDelegatedRuns({ runs: workerRuns, sessions, allowedOrgs: config.allowedOrgs, worktreesRoot: config.worktreesRoot }).catch((error: unknown) =>
+  console.error("backfilling worker runs failed", { error }),
+);
 await bot.initialize();
 try {
   slackTeamId = (await slack.client.auth.test({ token: config.slack.botToken })).team_id;
@@ -627,6 +644,7 @@ await router
   .recover()
   .then((recovered) => recovered.forEach(logRecoveredRun))
   .catch((error: unknown) => console.error("recovering interrupted workers failed", { error }));
+if (sessionStoreCorruption !== undefined) mainSession.push(sessionStoreCorruptionNotice(sessionStoreCorruption), mainChannelId);
 caughtUp = catchUpMain().catch((error: unknown) => console.error("main catch-up failed", { error }));
 void keepMainRunning();
 // 起動時に一度読むだけにしない理由: 監督役が結果を書くのは本体が ready を書いて 30 秒様子を見たあとで、起動した時点ではまだ無いため。

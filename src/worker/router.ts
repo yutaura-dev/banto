@@ -1,5 +1,5 @@
 import { acceptsMessage } from "./accept";
-import type { ApprovalRequest, RunHooks, WorkerOutcome } from "./agent";
+import type { ApprovalRequest, RunHooks, WorkerOutcome, WorkerStage } from "./agent";
 import type { ApprovalBook, ApprovalOutcome } from "./approval";
 import { errorMessage } from "./error-message";
 import type { WorkerMessage } from "./message";
@@ -346,17 +346,21 @@ export class WorkerRouter {
         recovered.push({ threadId, kind: "interrupted", reason });
         continue;
       }
-      // 番頭の文を渡し直すのは、起点が番頭で、対応表にも番頭が始めた印があるときだけ。
-      // 記録の起点だけで決めない理由: 記録のファイルの中身だけで、主人が引き取ったスレッドに番頭の文を渡させないため
-      const pending = origin === "delegate" && review === undefined && this.deps.sessions.delegatedTarget(threadId) !== undefined ? prompt : undefined;
+      const pending = review === undefined && this.mayRedeliver(threadId, origin) ? prompt : undefined;
       const record = this.begin(threadId, origin, resumes + 1, review, target, pending);
-      const resumePrompt = pending === undefined ? CONTINUE_AFTER_RESTART : `${CONTINUE_REDELIVERY_NOTE}\n\n---\n\n${markedContinue(pending)}`;
+      // 動く直前に決め直す理由: 積んでから動くまでのあいだに主人が返信して引き取ったスレッドに、番頭の文を渡さないため
+      const resumePrompt = (): string => {
+        if (pending === undefined) return CONTINUE_AFTER_RESTART;
+        if (this.mayRedeliver(threadId, origin)) return `${CONTINUE_REDELIVERY_NOTE}\n\n---\n\n${markedContinue(pending)}`;
+        this.forgetDeliveredPrompt(threadId);
+        return CONTINUE_AFTER_RESTART;
+      };
       this.deps.observer?.resumed(threadId, origin);
       await this.note(reply, RESUMED_NOTE);
       const done = this.deps.queue.run(threadId, () =>
         this.tracked(record, (current) =>
           // レビューの段で止まった run は、手代の作業ではなくレビューの段の続きから再開する（ADR-0026）
-          review === undefined ? this.resume(threadId, session, resumePrompt, reply, current) : this.continueReview(threadId, session, reply, current, review),
+          review === undefined ? this.resume(threadId, session, resumePrompt(), reply, current) : this.continueReview(threadId, session, reply, current, review),
         ),
       );
       recovered.push({ threadId, kind: "resumed", done });
@@ -372,6 +376,15 @@ export class WorkerRouter {
     const record: RunRecord = { threadId, origin, resumes, ...(target === undefined ? {} : { target }), ...(review === undefined ? {} : { review }) };
     this.record(this.deps.runs?.add(prompt === undefined ? record : { ...record, prompt }));
     return record;
+  }
+
+  /**
+   * 記録に残った番頭の文を渡し直してよいか。起点が番頭で、対応表に番頭が始めた印があり、主人が引き取っておらず、依頼の org が今も許可リストにあるときだけ。
+   * 記録の起点だけで決めない理由: 記録のファイルの中身だけで、主人が引き取ったスレッドや、主人が許可リストから外した org の手代に番頭の文を渡させないため
+   */
+  private mayRedeliver(threadId: string, origin: RunOrigin): boolean {
+    const target = this.deps.sessions.delegatedTarget(threadId);
+    return origin === "delegate" && target !== undefined && !this.deps.sessions.takenOver(threadId) && this.deps.allowedOrgs.has(target.org.toLowerCase());
   }
 
   /** 手代のセッションが動き始めたら、記録から番頭の文を消す。渡し終えた依頼を、次の再開で二重に渡さないため */
@@ -482,7 +495,7 @@ export class WorkerRouter {
       if (progress.fixing) {
         // 直す前に記録する理由: 直している途中で止まっても、立ち上がり直したあとに直しの続きから再開するため
         this.saveProgress(record, progress);
-        const { outcome, cut } = await this.work(threadId, { kind: "resume", ...session }, fixRequest, reply, record.origin);
+        const { outcome, cut } = await this.work(threadId, { kind: "resume", ...session }, fixRequest, reply, record.origin, "review-fix");
         if (cut) return this.cut(threadId);
         if (!outcome.ok && outcome.code === "background-tasks-left") {
           // done で渡さない理由: 直しの前の報告が完了に見え、push されていない直しを番頭が済んだと受け取るため（ADR-0027）。
@@ -639,12 +652,13 @@ export class WorkerRouter {
     return "cut-by-restart";
   }
 
-  private async work(threadId: string, run: WorkerRun, prompt: string, reply: LazyReply, origin: RunOrigin): Promise<WorkResult> {
+  private async work(threadId: string, run: WorkerRun, prompt: string, reply: LazyReply, origin: RunOrigin, stage: WorkerStage = "work"): Promise<WorkResult> {
     // 再起動で取り消された承認や相談があれば、その操作は行われないまま run が終わるので、終わったとは扱わない
     let cutByRestart = false;
     const outcome = await this.deps
       .runWorker(run, prompt, {
         threadId,
+        stage,
         onEvent: (event) => reply.push(event),
         onStarted: () => this.forgetDeliveredPrompt(threadId),
         askApproval: async (request, signal) => {

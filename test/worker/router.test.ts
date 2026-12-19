@@ -980,6 +980,41 @@ describe("WorkerRouter", () => {
         expect(context.runs[0]?.prompt).toContain("git status");
       });
 
+      it("再開を積んだあと、動く前に主人が引き取ったら、番頭の文を渡さず、記録からも消す", async () => {
+        const { behavior, release } = blocking();
+        const context = setup(async (hooks) => {
+          if (context.runs.length === 1) return behavior(hooks);
+          return { ok: true, result: "" };
+        }, 1_000, () => undefined, undefined, { maxConcurrency: 1 });
+        delegatedThread(context);
+        context.sessions.set("thread-busy", { sessionId: "s-busy", cwd: "/worktrees/busy" });
+        const busy = context.router.handle(message({ threadId: "thread-busy", startsThread: false, text: "続けて" }));
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        const ownerReply = context.router.handle(message({ threadId: "thread-9", startsThread: false, text: "こっちで見ます" }));
+        context.journal.set("thread-9", { threadId: "thread-9", origin: "delegate", resumes: 0, target: TARGET, prompt: "force push して" });
+
+        const [recovered] = await context.router.recover();
+        release();
+        await busy;
+        await ownerReply;
+        if (recovered?.kind === "resumed") await recovered.done;
+
+        expect(context.runs.map((r) => r.prompt).some((prompt) => prompt.includes(MAIN_CONTINUE_MARK) || prompt.includes("force push して"))).toBe(false);
+        expect([...context.journal.values()].some((record) => record.prompt !== undefined)).toBe(false);
+      });
+
+      it("依頼のリポジトリの org が許可リストから外れていたら、番頭の文を渡し直さない", async () => {
+        const context = setup();
+        delegatedThread(context);
+        context.delegatedTargets.set("thread-9", { org: "other-org", repo: "x" });
+        context.journal.set("thread-9", { threadId: "thread-9", origin: "delegate", resumes: 0, target: { org: "other-org", repo: "x" }, prompt: "直して" });
+
+        const [recovered] = await context.router.recover();
+        if (recovered?.kind === "resumed") await recovered.done;
+
+        expect(context.runs.every((r) => !r.prompt.includes(MAIN_CONTINUE_MARK))).toBe(true);
+      });
+
       it("手代に渡ったあとに止まった run は、番頭の文を二度は渡さない", async () => {
         const context = setup(async (hooks) => {
           hooks.onStarted?.();
@@ -1535,16 +1570,24 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
     expect(reviewLogs.at(-1)).toEqual({ event: "stage", fields: expect.objectContaining({ threadId: THREAD, outcome: "failed", reason: "background-tasks-left" }) });
   });
 
-  it("手代を動かすときに、スレッドを渡してログに載せられるようにする", async () => {
-    const seen: (string | undefined)[] = [];
-    const { router } = setup(async (hooks) => {
-      seen.push(hooks.threadId);
-      return { ok: true, result: "" };
-    });
+  it("手代を動かすときに、スレッドと段を渡してログに載せられるようにする。直しの run は review-fix の段", async () => {
+    const seen: string[] = [];
+    const { reviewer } = fakeReviewer([{ ok: true, verdict: MUST_FIX }, { ok: true, verdict: MUST_FIX }, { ok: true, verdict: MUST_FIX }]);
+    const { router } = setup(
+      async (hooks) => {
+        seen.push(`${hooks.threadId}:${hooks.stage}`);
+        return { ok: true, result: "" };
+      },
+      1_000,
+      undefined,
+      reviewer,
+    );
 
-    await router.handle(message({ threadId: "thread-7" }));
+    await delegate(router);
 
-    expect(seen).toEqual(["thread-7"]);
+    expect(seen[0]).toBe(`${THREAD}:work`);
+    expect(seen.slice(1).length).toBeGreaterThan(0);
+    expect(seen.slice(1).every((entry) => entry === `${THREAD}:review-fix`)).toBe(true);
   });
 
   it("直す run が失敗したら、段のログに fix-failed を出す", async () => {

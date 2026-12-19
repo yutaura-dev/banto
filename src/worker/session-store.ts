@@ -1,5 +1,5 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
 import type { SessionLookup, WorkerSession } from "./plan";
 import type { RunTarget } from "./run-journal";
 
@@ -191,5 +191,17 @@ function readDelegated(value: unknown): RunTarget | undefined {
 }
 
 function reportCorruption({ path, backupPath, error }: SessionStoreCorruption): void {
-  console.error("worker sessions file is broken; moved it aside and started empty", { path, backupPath, error });
+  console.error("worker sessions file is broken; moved it aside and started empty", { event: "session-store-corrupt", path, backupPath, error });
+}
+
+/**
+ * 対応表を退避して空で起動したことの、番頭への知らせ。起動は正常に見えるので、journald だけでは主人が気づけないため。
+ * 退避先はファイル名だけを載せる理由: state のディレクトリの場所（ホームのパス）を会話の場に出さないため。壊れた中身も載せない
+ */
+export function sessionStoreCorruptionNotice({ backupPath }: SessionStoreCorruption): string {
+  return (
+    `<banto-notice kind="session-store-corrupt">手代の対応表（worker-sessions.json）が壊れていたので、${basename(backupPath)} に退避して空で起動しました。` +
+    "これまでの手代のスレッドは、返信しても続きません（新しい依頼として扱われ、continue も断られます）。主人に伝えてください。" +
+    "退避したファイルを直して戻せば、続きを再開できます。</banto-notice>"
+  );
 }

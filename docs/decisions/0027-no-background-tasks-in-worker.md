@@ -48,7 +48,7 @@ CLI 自身も、ターンのあとに背景の仕事を待つ。ただし待つ�
 - `result` が届いたとき、一覧が空でなければ、その run を `done` にしない。query を止め、`failed` として「背景の仕事を残したままターンを終えたので止めた」と返す。番頭への worker-report は `status="failed"` になる
 - 失敗の文には、手代に何を伝えて続ければよいかを書く（背景の実行は使えないので、結果が要る仕事は同期でやり直す）。番頭は `continue`（ADR-0028）でそのスレッドを続けさせられる
 - 失敗には決まったコード（`background-tasks-left`）を付ける。PR のレビューの段（ADR-0026）で手代に指摘を直させている途中に安全網が働いたときも、段の終わり（直しの前の報告を `done` で渡す）にせず、`status="failed"` で番頭に渡す。直しが push されていないのに完了に見えないようにするため
-- 安全網が働いたら、スレッド・セッション ID と残っていた背景の仕事の数・種類を journald に出す（`worker run` の `background-tasks-left`）。SDK を上げたあとに働いた回数を数えられるようにする
+- 安全網が働いたら、スレッド・段（手代の作業 `work` か、レビューの段の直し `review-fix` か）・セッション ID と残っていた背景の仕事の数・種類を journald に出す（`worker run` の `background-tasks-left`）。SDK を上げたあとに働いた回数を数えられるようにする
 - レビューの段で働いたときは、段の理由を `background-tasks-left` にして段のログに出し、レビューの結果（PR、何回目か）を付けて `failed` で渡す。番頭への `<worker-report>` には、決まったコードだけを `reason` の属性として載せる（`reason="background-tasks-left"`）
 
 ### 安全網が黙って効かなくならないようにする

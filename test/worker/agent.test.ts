@@ -32,6 +32,7 @@ function recordingHooks(outcome: ApprovalOutcome = { kind: "allow", by: "owner-1
   const questions: QuestionRequest[] = [];
   const hooks: RunHooks = {
     threadId: "thread-1",
+    stage: "work",
     onEvent: (event) => void events.push(event),
     askApproval: async (request) => {
       approvals.push({ toolName: request.toolName, input: request.input });
@@ -319,7 +320,7 @@ describe("createAgentRunner", () => {
 
       await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
 
-      expect(logs).toEqual([{ event: "background-tasks-left", threadId: "thread-1", sessionId: "s-1", count: 1, taskTypes: ["local_agent"] }]);
+      expect(logs).toEqual([{ event: "background-tasks-left", threadId: "thread-1", stage: "work", sessionId: "s-1", count: 1, taskTypes: ["local_agent"] }]);
     });
 
     it("init の道具の一覧に知らない道具があれば、スレッドとともに 1 回だけ warn を出し、run は止めない", async () => {
@@ -333,7 +334,7 @@ describe("createAgentRunner", () => {
       const outcome = await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
 
       expect(outcome.ok).toBe(true);
-      expect(logs).toEqual([{ event: "unknown-tools", threadId: "thread-1", sessionId: "s-1", tools: ["BackgroundPoller", "Sleeper"] }]);
+      expect(logs).toEqual([{ event: "unknown-tools", threadId: "thread-1", stage: "work", sessionId: "s-1", tools: ["BackgroundPoller", "Sleeper"] }]);
     });
 
     it("init の道具がどれも知っているものなら、warn を出さない", async () => {
@@ -365,7 +366,7 @@ describe("createAgentRunner", () => {
       const outcome = await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
 
       expect(outcome).toEqual({ ok: true, result: "できました" });
-      expect(logs).toEqual([{ event: "background-signal-mismatch", threadId: "thread-1", sessionId: "s-1", openTasks: 2 }]);
+      expect(logs).toEqual([{ event: "background-signal-mismatch", threadId: "thread-1", stage: "work", sessionId: "s-1", openTasks: 2 }]);
     });
 
     it("背景で始まった仕事がどれも終わっていれば、warn を出さない", async () => {
