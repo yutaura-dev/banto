@@ -64,7 +64,11 @@ describe("workerPermissionSettings（Bash が sandbox の外で動くとき）",
 });
 
 describe("mainPermissionSettings", () => {
-  const settings = mainPermissionSettings({ stateDir: "/home/someone/.local/state/banto", supervisorDir: "/home/someone/.local/state/banto/supervisor" });
+  const settings = mainPermissionSettings({
+    stateDir: "/home/someone/.local/state/banto",
+    supervisorDir: "/home/someone/.local/state/banto/supervisor",
+    unitsDir: "/home/someone/.config/systemd/user",
+  });
 
   it("番頭にも .env*.local を読ませず、書き換えさせない", () => {
     expect(settings.permissions.deny).toEqual(expect.arrayContaining(["Read(//**/.env*.local)", "Edit(//**/.env*.local)"]));
@@ -82,7 +86,7 @@ describe("mainPermissionSettings", () => {
   });
 
   it("監督役・監督役の bare repo・リリースの置き場を書き換えさせない", () => {
-    for (const dir of ["supervisor", "source.git", "releases", "current"]) {
+    for (const dir of ["supervisor", "source.git", "releases", "current", "review-mirrors"]) {
       expect(settings.permissions.deny).toContain(`Edit(//home/someone/.local/state/banto/${dir}/**)`);
       expect(settings.permissions.deny).toContain(`Write(//home/someone/.local/state/banto/${dir}/**)`);
     }
@@ -94,8 +98,13 @@ describe("mainPermissionSettings", () => {
     expect(rules).not.toContain("/main");
   });
 
+  it("systemd のユーザー unit の置き場を書き換えさせない", () => {
+    expect(settings.permissions.deny).toContain("Edit(//home/someone/.config/systemd/user/**)");
+    expect(settings.permissions.deny).toContain("Write(//home/someone/.config/systemd/user/**)");
+  });
+
   it("監督役が state の外にあるときは、その場所を止める", () => {
-    const outside = mainPermissionSettings({ stateDir: "/srv/banto", supervisorDir: "/home/someone/.local/state/banto/supervisor" });
+    const outside = mainPermissionSettings({ stateDir: "/srv/banto", supervisorDir: "/home/someone/.local/state/banto/supervisor", unitsDir: "/home/someone/.config/systemd/user" });
     expect(outside.permissions.deny).toContain("Write(//home/someone/.local/state/banto/supervisor/**)");
     expect(outside.permissions.deny).not.toContain("Write(//srv/banto/supervisor/**)");
   });

@@ -58,7 +58,7 @@ async function tryWrite(relativePath: string): Promise<{ written: boolean }> {
       // acceptEdits にする理由: 作業ディレクトリの中の書き込みを分類器に回さずに通し、deny のルールの効き目だけを見るため
       permissionMode: "acceptEdits",
       settingSources: [],
-      settings: mainPermissionSettings({ stateDir, supervisorDir: join(stateDir, "supervisor") }),
+      settings: mainPermissionSettings({ stateDir, supervisorDir: join(stateDir, "supervisor"), unitsDir: join(stateDir, "units") }),
       env: { ...process.env, ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.port}`, ANTHROPIC_API_KEY: "test", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
       canUseTool: async (_name, input) => ({ behavior: "allow", updatedInput: input }),
       maxTurns: 3,

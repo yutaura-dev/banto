@@ -56,8 +56,11 @@ export function workerPermissionSettings({
   };
 }
 
-/** 番頭に書き換えさせない banto の状態の置き場所。stateDir は state の根、supervisorDir は監督役の置き場所（ADR-0017） */
-export type MainStateLocations = { stateDir: string; supervisorDir: string };
+/**
+ * 番頭に書き換えさせない banto の状態の置き場所。stateDir は state の根、supervisorDir は監督役の置き場所、
+ * unitsDir は監督役と banto を起こす systemd のユーザー unit の置き場所（ADR-0017）
+ */
+export type MainStateLocations = { stateDir: string; supervisorDir: string; unitsDir: string };
 
 /**
  * 番頭のファイルの道具の範囲。.env*.local を読ませないことと、banto の状態ファイルを書き換えさせないことを足す（ADR-0028）。
@@ -72,7 +75,7 @@ export function mainPermissionSettings(locations: MainStateLocations): Permissio
 }
 
 /**
- * state の直下の JSON（手代の対応表、run の記録、番頭の状態など）と、監督役・リリースの置き場への書き込みを拒む。
+ * state の直下の JSON（手代の対応表、run の記録、番頭の状態など）と、監督役・リリース・unit の置き場への書き込みを拒む。
  * 番頭は外から届く文（手代の報告など）を読むので、誘導されて continue の印や再開の記録を書き換えないようにするため。
  * state を丸ごと（stateDir/**）止めない理由: 番頭の作業ディレクトリ（stateDir/main、画像の置き場を含む）も止まるため。
  * 直下の JSON を `*.json` で当てる理由: `*` は `/` をまたがないので、main/ の下の JSON には当たらない（ADR-0028 で確かめた）。
@@ -80,7 +83,7 @@ export function mainPermissionSettings(locations: MainStateLocations): Permissio
  * （test/worker/main-state-deny.sdk.test.ts）。それでも Write を並べる理由: 版が上がって Write の名前で当たるようになっても止まるようにするため。
  * Bash からの書き込みは止められない。Bash の sandbox が書き込みを作業ディレクトリに限るときだけ、全体で守られる
  */
-function stateWriteDenyRules({ stateDir, supervisorDir }: MainStateLocations): string[] {
+function stateWriteDenyRules({ stateDir, supervisorDir, unitsDir }: MainStateLocations): string[] {
   const state = resolve(stateDir);
   const targets = [
     `${state}/*.json`,
@@ -90,6 +93,10 @@ function stateWriteDenyRules({ stateDir, supervisorDir }: MainStateLocations): s
     `${state}/releases/**`,
     // current はリリースを指す symlink。名前で当たるルールなので、current 経由の書き込みも止める
     `${state}/current/**`,
+    // レビュー役の材料の元。書き換えられると、レビュー役が見る差分を偽れるため
+    `${state}/review-mirrors/**`,
+    // unit を書き換えられると、次の再起動で banto や監督役の代わりに別のものを動かせるため
+    `${resolve(unitsDir)}/**`,
   ];
   // `//` で始める理由は SECRET_ENV_FILE_DENY_RULES と同じ（根からの絶対パスにするため）
   return [...new Set(targets)].flatMap((path) => [`Edit(/${path})`, `Write(/${path})`]);
