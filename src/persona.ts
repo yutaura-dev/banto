@@ -144,11 +144,11 @@ export type PersonaFilesDeps = {
   /** 書き換えを退けたとき、レビューできなかったとき、ファイルが壊れていたときに呼ぶ。届くまで、間を置いて呼び直す */
   onReject?: (role: PersonaRole, rejection: PersonaRejection) => void | Promise<void>;
   now?: () => number;
-  /** 知らせ 1 回の期限。超えたら送れなかったとして、間を置いて送り直す */
+  /** 知らせ 1 回が届くのを待つ目安。超えたら warn を出す。送信は打ち切らず、終わるまで次を始めない */
   notifyTimeoutMs?: number;
 };
 
-// 知らせに期限を付ける理由: Slack の投稿は打ち切りなしで待ち続けることがあり、返らないと送り中の印が残って、再起動まで送り直せないため
+// Slack の投稿は打ち切りなしで待ち続けることがあるので、目安を過ぎたら warn で気づけるようにする
 const NOTIFY_TIMEOUT_MS = 2 * 60 * 1000;
 
 // レビューや知らせに失敗したら、この間を置いてからやり直す。失敗が続くたびに倍にし、上限で止める。
@@ -193,8 +193,8 @@ export class PersonaFiles {
   private saving: Promise<void> = Promise.resolve();
   // 知らせを送っているあいだの人格。送っているあいだに読み直しても、同じ書き換えを二度知らせないため
   private readonly pending = new Map<PersonaRole, string>();
-  // 退けた知らせを送っているあいだの中身
-  private readonly pendingRejects = new Set<string>();
+  // 送っている知らせ。鍵は知らせの種類と中身。同じ知らせを同時に 1 本までにするため
+  private readonly sending = new Set<string>();
   // いまのファイルから読んだ人格の hash。届いた知らせを記録してよいかを、これと比べて決める
   private readonly latest = new Map<PersonaRole, string>();
   private inflight: Promise<unknown>[] = [];
@@ -337,31 +337,51 @@ export class PersonaFiles {
 
   private sendReject(role: PersonaRole, key: string, rejection: PersonaRejection, onDelivered: () => void | Promise<void> = () => {}): void {
     const onReject = this.deps.onReject;
-    if (onReject === undefined || this.pendingRejects.has(key) || this.waiting(this.notifyFailures.get(key))) return;
-    this.pendingRejects.add(key);
-    this.track(
-      this.withTimeout(async () => onReject(role, rejection)).then(
-        async () => {
-          this.pendingRejects.delete(key);
-          this.notifyFailures.delete(key);
-          await onDelivered();
-        },
-        (error: unknown) => {
-          this.pendingRejects.delete(key);
-          this.failed(this.notifyFailures, key);
-          this.deps.warn("notifying the rejected persona failed; will notify again later", { role, kind: rejection.kind, error: errorText(error) });
-        },
-      ),
-    );
+    if (onReject === undefined || this.waiting(this.notifyFailures.get(key))) return;
+    this.deliver(`reject:${key}`, async () => onReject(role, rejection), {
+      delivered: async () => {
+        this.notifyFailures.delete(key);
+        await onDelivered();
+      },
+      failed: (error) => {
+        this.failed(this.notifyFailures, key);
+        this.deps.warn("notifying the rejected persona failed; will notify again later", { role, kind: rejection.kind, error: errorText(error) });
+      },
+    });
   }
 
-  private withTimeout(send: () => Promise<unknown>): Promise<unknown> {
+  /**
+   * 知らせを送る。同じ鍵の知らせが送っている途中なら、新しく送らない。
+   * 目安の時間を過ぎても打ち切らない理由: Promise.race で打ち切っても送信は裏で生き残り、つながった時点で
+   * 送り直した分まで積み上がって出るため。送信が終わってから、その結果で成否を決める（遅れて届いたものも届いたとする）
+   */
+  private deliver(key: string, send: () => Promise<unknown>, outcome: { delivered: () => Promise<void>; failed: (error: unknown) => void }): void {
+    if (this.sending.has(key)) return;
+    this.sending.add(key);
+    const settled = send().then(
+      async () => {
+        this.sending.delete(key);
+        await outcome.delivered();
+      },
+      (error: unknown) => {
+        this.sending.delete(key);
+        outcome.failed(error);
+      },
+    );
+    this.track(this.untilDue(settled, key));
+  }
+
+  // 目安の時間までだけ待つ Promise を返す。idle が、返らない送信を待ち続けないようにするため
+  private untilDue(settled: Promise<void>, key: string): Promise<void> {
     const timeoutMs = this.deps.notifyTimeoutMs ?? NOTIFY_TIMEOUT_MS;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const timedOut = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => reject(new Error(`知らせが期限（${Math.round(timeoutMs / 1000)} 秒）までに届きませんでした`)), timeoutMs);
+    const due = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        this.deps.warn("a persona notice is still not delivered; waiting for it before sending again", { key, waitedMs: timeoutMs });
+        resolve();
+      }, timeoutMs);
     });
-    return Promise.race([send(), timedOut]).finally(() => clearTimeout(timer));
+    return Promise.race([settled, due]).finally(() => clearTimeout(timer));
   }
 
   private failed(failures: Map<string, Failure>, key: string): void {
@@ -398,8 +418,8 @@ export class PersonaFiles {
    */
   private notify(role: PersonaRole, persona: Persona): void {
     const hash = personaHash(persona);
-    const sent = this.withTimeout(async () => this.deps.onChange?.(role, persona)).then(
-      async () => {
+    this.deliver(`change:${hash}`, async () => this.deps.onChange?.(role, persona), {
+      delivered: async () => {
         this.notifyFailures.delete(hash);
         if (this.pending.get(role) === hash) this.pending.delete(role);
         // いまのファイルの人格のときだけ記録する理由: 知らせは並んで飛び、届く順は前後するので、
@@ -409,13 +429,12 @@ export class PersonaFiles {
         seen.approved[role] = persona;
         await this.saveSeen(seen);
       },
-      (error: unknown) => {
+      failed: (error) => {
         this.failed(this.notifyFailures, hash);
         if (this.pending.get(role) === hash) this.pending.delete(role);
         this.deps.warn("notifying the persona change failed; will notify again later", { role, error: errorText(error) });
       },
-    );
-    this.track(sent);
+    });
   }
 
   private loadSeen(): Promise<SeenRecord> {
