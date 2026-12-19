@@ -42,7 +42,7 @@ banto の開発そのものを、Slack から番頭と手代に任せたい（#w
 
 ### Negative
 
-- 監督役そのものが壊れると、Slack からは直せない。監督役は小さく保ち、変更は主人が手元で入れる。最後の逃げ道は SSH と Claude Code の Remote Control
+- 監督役そのものが壊れると、Slack からは直せない。監督役は小さく保ち、変更は主人が手元で入れる。最後の逃げ道は SSH と Claude Code の Remote Control（監督役の変更の入れ方は [ADR-0017](0017-replace-supervisor-on-owner-approval.md) で、デプロイのカードで主人が承認する形に改めた）
 - リリースごとに依存を入れるので、ディスクを使う。古いリリースの片づけが要る
 
 ### Neutral
@@ -53,3 +53,4 @@ banto の開発そのものを、Slack から番頭と手代に任せたい（#w
 
 - [ADR-0006: 番頭も Agent SDK で、1 つの長いセッションとして動かす](0006-main-runs-as-long-lived-agent-sdk-session.md)
 - [ADR-0008: Slack app は番頭と手代で 1 つにする](0008-single-slack-app.md)
+- [ADR-0017: 監督役の入れ替えも、deploy の道具が主人のカードの承認を受けて行う](0017-replace-supervisor-on-owner-approval.md)

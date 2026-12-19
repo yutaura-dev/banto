@@ -14,10 +14,28 @@ banto の本体は systemd のユーザー unit `banto.service` で、`~/.local/
 ## 最初に入れる
 
 ```sh
-deploy/install.sh                  # 監督役・unit・bun を入れる。監督役を変えたときも実行する
+deploy/install.sh                  # 監督役・unit・bun を入れる。入れ替える前のものは .prev に残す
 $EDITOR ~/.config/banto/env        # .env と .env.local の値、BANTO_SLACK_BOT_TOKEN / BANTO_SLACK_APP_TOKEN（chmod 600）
 systemctl --user start banto-deploy@$(git ls-remote https://github.com/yutaura-dev/banto.git refs/heads/main | cut -f1).service
 systemctl --user enable banto.service
 ```
 
-以後のデプロイは #main で番頭に頼む（主人のボタンで承認する）。ログは `journalctl --user -u banto -u 'banto-deploy@*'`。
+以後のデプロイは #main で番頭に頼む（主人のボタンで承認する）。
+
+## 監督役の入れ替え
+
+監督役（`deploy/banto-deploy` と `deploy/systemd/` の unit）は、デプロイのときに番頭の `deploy` の道具が入れ替える（[ADR-0017](../docs/decisions/0017-replace-supervisor-on-owner-approval.md)）。
+
+1. 入っている監督役と unit を、デプロイする sha の中身（`source.git` から取り出したもの）と比べる
+2. 違えば、デプロイのカードに「監督役も入れ替えます」と変わるファイルを書く。主人が許したときだけ、変わったファイルを入れ替えて `systemctl --user daemon-reload` し、それから `banto-deploy@<sha>` を始める
+3. 入れ替えに失敗したら、デプロイは始めない
+
+入れ替える前のファイルは `<ファイル>.prev` に 1 世代だけ残る。新しい監督役がおかしいときは、手で戻す。
+
+```sh
+mv ~/.local/state/banto/supervisor/banto-deploy.prev ~/.local/state/banto/supervisor/banto-deploy
+mv ~/.config/systemd/user/banto.service.prev ~/.config/systemd/user/banto.service   # unit も戻すとき
+systemctl --user daemon-reload
+```
+
+bun（`~/.local/state/banto/tools/bun`）は道具では入れ替えない。`flake.nix` の bun を替えたときは、主人が `deploy/install.sh` を実行する。ログは `journalctl --user -u banto -u 'banto-deploy@*'`。

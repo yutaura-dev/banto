@@ -15,8 +15,9 @@ describe("番頭の役割の文", () => {
     expect(MAIN_INSTRUCTIONS).toContain("ほかのリポジトリの PR は、マージしてよいか主人に聞いてください");
   });
 
-  it("監督役を変えた PR は、マージのあと主人に install.sh を頼むと伝える", () => {
-    expect(MAIN_INSTRUCTIONS).toContain("deploy/install.sh");
+  it("監督役を変えた PR でも主人に install.sh を頼まず、deploy の道具が監督役の入れ替えもカードで尋ねると伝える", () => {
+    expect(MAIN_INSTRUCTIONS).not.toContain("マージのあと主人が deploy/install.sh を実行する必要があります");
+    expect(MAIN_INSTRUCTIONS).toContain("監督役の入れ替えも同じカードで主人に尋ねます");
   });
 
   it("番頭に渡すデプロイの知らせの形と、同じ属性で受け取り方を書いている", () => {

@@ -35,6 +35,19 @@ describe("loadWorkerConfig", () => {
       },
       readyPath: "/home/someone/.local/state/banto/ready.json",
       deployResultPath: "/home/someone/.local/state/banto/deploy-result.json",
+      supervisor: {
+        dir: "/home/someone/.local/state/banto/supervisor",
+        unitsDir: "/home/someone/.config/systemd/user",
+        sourceGitDir: "/home/someone/.local/state/banto/source.git",
+      },
+    });
+  });
+
+  it("監督役と unit の置き場所は deploy/install.sh と同じく XDG_STATE_HOME と XDG_CONFIG_HOME に従い、BANTO_STATE_DIR には従わない", () => {
+    expect(loadWorkerConfig({ ...REQUIRED, XDG_STATE_HOME: "/xdg-state", XDG_CONFIG_HOME: "/xdg-config", BANTO_STATE_DIR: "/state" }).supervisor).toEqual({
+      dir: "/xdg-state/banto/supervisor",
+      unitsDir: "/xdg-config/systemd/user",
+      sourceGitDir: "/state/source.git",
     });
   });
 
