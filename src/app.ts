@@ -14,6 +14,7 @@ import { APPROVE_ACTION_ID, DENY_ACTION_ID } from "./adapters/chat/render";
 import { postInPieces, splitForMessage } from "./adapters/chat/split-text";
 import { isThreadInChannel, toMainMessage, toWorkerMessage, type IncomingChatMessage } from "./adapters/chat/translate";
 import { asPersonaChatApi, chatSdkWebClient, SlackPersonas, type Persona } from "./adapters/slack/persona";
+import { slackOutgoingMessage } from "./adapters/slack/message-link";
 import { planStatusSurface } from "./adapters/slack/status-message";
 import { nativeStreamReply } from "./adapters/slack/stream";
 import { createDelegateHandler } from "./main/delegate";
@@ -99,6 +100,12 @@ function postMarkdown(where: { post(message: { markdown: string }): Promise<unkn
   return postInPieces(text, DEFAULT_MESSAGE_LIMIT, async (piece) => void (await where.post({ markdown: piece })));
 }
 
+// 番頭の post / reply だけに使う理由: 主人がスマホで押すリンク（承認のカードへのリンクなど）を書くのは番頭の返事で、
+// 手代への依頼やログは markdown のまま見た目を保ちたいため
+function postMainText(where: { post(message: { markdown: string } | { raw: string }): Promise<unknown> }, text: string): Promise<void> {
+  return postInPieces(text, DEFAULT_MESSAGE_LIMIT, async (piece) => void (await where.post(slackOutgoingMessage(piece))));
+}
+
 function threadAs(persona: Persona, threadId: string): ChatThread {
   const thread = bot.thread(threadId);
   return { post: personas.speaking(persona, (content: Parameters<ChatThread["post"]>[0]) => thread.post(content)) };
@@ -176,8 +183,8 @@ const mainChannelConversation = new ChatConversation(() => {
 }, config.ownerId);
 const mainTools = createMainToolHandlers({
   conversation: {
-    post: personas.speaking(mainPersona, (text: string) => postMarkdown(bot.channel(mainChannelId), text)),
-    reply: personas.speaking(mainPersona, (threadId: string, text: string) => postMarkdown(bot.thread(threadId), text)),
+    post: personas.speaking(mainPersona, (text: string) => postMainText(bot.channel(mainChannelId), text)),
+    reply: personas.speaking(mainPersona, (threadId: string, text: string) => postMainText(bot.thread(threadId), text)),
   },
   isMainThread: (threadId) => isThreadInChannel(threadId, mainChannelId),
 });
