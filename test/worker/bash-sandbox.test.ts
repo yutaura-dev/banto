@@ -36,9 +36,18 @@ describe("workerSandboxSettings", () => {
     expect(settings.filesystem.allowWrite).toEqual(["/home/someone/work/org/repo/.git", "/home/someone/.bun/install/cache"]);
   });
 
+  it("元の checkout の .git のうち、banto の git が読む設定・hook・info は書けなくする", () => {
+    expect(settings.filesystem.denyWrite).toEqual([
+      "/home/someone/work/org/repo/.git/config",
+      "/home/someone/work/org/repo/.git/hooks",
+      "/home/someone/work/org/repo/.git/info",
+    ]);
+  });
+
   it("元の checkout が分からなければ、.git への書き込みは足さない", () => {
     const { checkout, ...rest } = base;
     expect(workerSandboxSettings(rest).filesystem.allowWrite).toEqual(["/home/someone/.bun/install/cache"]);
+    expect(workerSandboxSettings(rest).filesystem.denyWrite).toEqual([]);
   });
 
   it("ホームの下は隠し、見つけた .env*.local も隠す", () => {
@@ -98,6 +107,14 @@ describe("mainSandboxSettings", () => {
       "/home/someone/.local/state/banto/main/images",
       "/home/someone/work/org/repo/.git",
       "/home/someone/.bun/install/cache",
+    ]);
+  });
+
+  it("checkout の .git のうち、banto の git が読む設定・hook・info は書けなくする", () => {
+    expect(settings.filesystem.denyWrite).toEqual([
+      "/home/someone/work/org/repo/.git/config",
+      "/home/someone/work/org/repo/.git/hooks",
+      "/home/someone/work/org/repo/.git/info",
     ]);
   });
 

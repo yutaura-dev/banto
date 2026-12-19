@@ -2,8 +2,18 @@ import { execFile } from "node:child_process";
 import { chmod, copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
+import { defaultGitTimeout, hardenedGitArgs, hardenedGitEnv } from "../git";
 
 const run = promisify(execFile);
+
+// src/git.ts の createGit を使わない理由: show でファイルの中身をバイト列のまま受け取るため。設定と環境変数は同じものを付ける
+function git(args: string[]) {
+  return run("git", hardenedGitArgs(args), { env: hardenedGitEnv(process.env), timeout: defaultGitTimeout(args) });
+}
+
+function gitBytes(args: string[]) {
+  return run("git", hardenedGitArgs(args), { encoding: "buffer", env: hardenedGitEnv(process.env), timeout: defaultGitTimeout(args) });
+}
 
 const SUPERVISOR_PATH = "deploy/banto-deploy";
 const UNITS_PATH = "deploy/systemd";
@@ -79,15 +89,15 @@ export class SupervisorInstaller {
   private async fetch(): Promise<void> {
     const { repo, sourceGitDir } = this.options;
     try {
-      await run("git", ["-C", sourceGitDir, "rev-parse", "--git-dir"]);
+      await git(["-C", sourceGitDir, "rev-parse", "--git-dir"]);
     } catch {
-      await run("git", ["clone", "--bare", "--quiet", repo, sourceGitDir]);
+      await git(["clone", "--bare", "--quiet", repo, sourceGitDir]);
     }
-    await run("git", ["-C", sourceGitDir, "fetch", "--quiet", repo, "+refs/heads/main:refs/heads/main"]);
+    await git(["-C", sourceGitDir, "fetch", "--quiet", repo, "+refs/heads/main:refs/heads/main"]);
   }
 
   private async files(sha: string): Promise<SupervisorFile[]> {
-    const { stdout } = await run("git", ["-C", this.options.sourceGitDir, "ls-tree", "--name-only", `${sha}:${UNITS_PATH}`]);
+    const { stdout } = await git(["-C", this.options.sourceGitDir, "ls-tree", "--name-only", `${sha}:${UNITS_PATH}`]);
     const units = stdout
       .split("\n")
       .filter((name) => name !== "")
@@ -97,7 +107,7 @@ export class SupervisorInstaller {
   }
 
   private async show(sha: string, path: string): Promise<Buffer> {
-    const { stdout } = await run("git", ["-C", this.options.sourceGitDir, "show", `${sha}:${path}`], { encoding: "buffer" });
+    const { stdout } = await gitBytes(["-C", this.options.sourceGitDir, "show", `${sha}:${path}`]);
     return stdout;
   }
 

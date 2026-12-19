@@ -1,11 +1,38 @@
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { parseVerdict, type PullRequestRef, type ReviewVerdict } from "./review";
 
 /** run を始めたのが番頭の依頼か、主人の投稿か。 */
 export type RunOrigin = "delegate" | "owner";
 
-/** 終わっていない手代の run の記録。resumes は banto が止まったあとに自動で再開した回数（ADR-0018）。 */
-export type RunRecord = { threadId: string; origin: RunOrigin; resumes: number };
+/** 番頭が頼んだ run のリポジトリ。PR が依頼のリポジトリのものかを確かめるのに使う（ADR-0026） */
+export type RunTarget = { org: string; repo: string };
+
+/**
+ * 手代の run が終わり、PR のレビューの段に進んだあとの進み具合（ADR-0026）。
+ * report は手代の最初の報告、reviews は終えたレビューの回数、fixes は手代に直させ終えた回数、
+ * fixing は手代に直させている途中か、verdict は最後に終えたレビューの結果、files はその PR の diff にあるファイル、
+ * alerts は banto が差分から見つけた相談の理由、sensitiveFixPaths は手代に直させた機微なパスへの指摘のパス。
+ */
+export type ReviewProgress = {
+  report: string;
+  reviews: number;
+  fixes: number;
+  fixing: boolean;
+  /** 段に入った時刻（ミリ秒）。段全体の期限を再起動をまたいで測る */
+  startedAt: number;
+  pr?: PullRequestRef;
+  verdict?: ReviewVerdict;
+  files?: string[];
+  alerts?: string[];
+  sensitiveFixPaths?: string[];
+};
+
+/**
+ * 終わっていない手代の run の記録。resumes は banto が止まったあとに自動で再開した回数（ADR-0018）。
+ * target は番頭が頼んだ run のリポジトリ。review があるのは、手代の作業を終えてレビューの段にいる run（ADR-0026）。
+ */
+export type RunRecord = { threadId: string; origin: RunOrigin; resumes: number; target?: RunTarget; review?: ReviewProgress };
 
 export type RunJournal = {
   list(): readonly RunRecord[];
@@ -70,7 +97,10 @@ export class FileRunJournal implements RunJournal {
     const write = async () => {
       await mkdir(dirname(this.path), { recursive: true });
       const temporaryPath = `${this.path}.tmp`;
-      await writeFile(temporaryPath, content);
+      // 0600 にする理由: 手代の報告とレビューの指摘（直していない弱点を含む）が入るため
+      await writeFile(temporaryPath, content, { mode: 0o600 });
+      // 前に落ちて残った一時ファイルは mode が効かないので、念のため合わせる
+      await chmod(temporaryPath, 0o600);
       await rename(temporaryPath, this.path);
     };
     this.writing = this.writing.then(write, write);
@@ -92,7 +122,17 @@ async function readRecords(path: string, onCorrupt: (error: unknown) => void): P
   const records = new Map<string, RunRecord>();
   if (content === undefined) return records;
   for (const value of parseArray(content, path, onCorrupt)) {
-    if (isRunRecord(value)) records.set(value.threadId, { threadId: value.threadId, origin: value.origin, resumes: value.resumes });
+    if (!isRunRecord(value)) continue;
+    const review = readReviewProgress((value as { review?: unknown }).review);
+    const target = readTarget((value as { target?: unknown }).target);
+    // 読めない進み具合を捨てて残す理由: 手代の run として続ければ、終わったあとにもう一度レビューの段に進めるため
+    records.set(value.threadId, {
+      threadId: value.threadId,
+      origin: value.origin,
+      resumes: value.resumes,
+      ...(target === undefined ? {} : { target }),
+      ...(review === undefined ? {} : { review }),
+    });
   }
   return records;
 }
@@ -112,4 +152,41 @@ function parseArray(content: string, path: string, onCorrupt: (error: unknown) =
 function isRunRecord(value: unknown): value is RunRecord {
   const { threadId, origin, resumes } = (value ?? {}) as Record<string, unknown>;
   return typeof threadId === "string" && (origin === "delegate" || origin === "owner") && typeof resumes === "number" && Number.isInteger(resumes) && resumes >= 0;
+}
+
+function readReviewProgress(value: unknown): ReviewProgress | undefined {
+  const { report, reviews, fixes, fixing, startedAt, pr, verdict, files, alerts, sensitiveFixPaths } = (value ?? {}) as Record<string, unknown>;
+  if (typeof report !== "string" || !isCount(reviews) || !isCount(fixes) || typeof fixing !== "boolean" || !isCount(startedAt)) return undefined;
+  const parsedPr = isPullRequestRef(pr) ? { number: pr.number, url: pr.url, headSha: pr.headSha } : undefined;
+  const parsedVerdict = verdict === undefined ? undefined : parseVerdict(verdict);
+  return {
+    report,
+    reviews,
+    fixes,
+    fixing,
+    startedAt,
+    ...(parsedPr === undefined ? {} : { pr: parsedPr }),
+    ...(parsedVerdict === undefined ? {} : { verdict: parsedVerdict }),
+    ...(isStrings(files) ? { files } : {}),
+    ...(isStrings(alerts) ? { alerts } : {}),
+    ...(isStrings(sensitiveFixPaths) ? { sensitiveFixPaths } : {}),
+  };
+}
+
+function readTarget(value: unknown): RunTarget | undefined {
+  const { org, repo } = (value ?? {}) as Record<string, unknown>;
+  return typeof org === "string" && typeof repo === "string" ? { org, repo } : undefined;
+}
+
+function isStrings(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isPullRequestRef(value: unknown): value is PullRequestRef {
+  const { number, url, headSha } = (value ?? {}) as Record<string, unknown>;
+  return typeof number === "number" && typeof url === "string" && typeof headSha === "string";
 }

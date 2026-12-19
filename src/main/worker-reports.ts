@@ -1,3 +1,4 @@
+import { errorLine, escalationReasons, findingLine, oneLine, reviewOutcome, type ReviewReport } from "../worker/review";
 import { MAIN_ANSWER_MARK, visibleText, type QuestionOutcome, type QuestionRequest, type WorkerQuestion } from "../worker/question";
 import type { QuestionDesk, WorkerObserver } from "../worker/router";
 import { escape } from "./prompt";
@@ -54,9 +55,13 @@ export class DelegatedWorkers {
       if (origin !== "delegate") return;
       this.deps.push(report(threadId, "interrupted", INTERRUPTED_REPORT));
     },
-    finished: (threadId, outcome) => {
+    stoppedInReview: (threadId, origin, outcome, review) => {
+      if (origin !== "delegate") return;
+      this.deps.push(outcome.ok ? report(threadId, "done", outcome.result, review) : report(threadId, "failed", outcome.error));
+    },
+    finished: (threadId, outcome, review) => {
       if (!this.delegated.has(threadId)) return;
-      this.deps.push(outcome.ok ? report(threadId, "done", outcome.result) : report(threadId, "failed", outcome.error));
+      this.deps.push(outcome.ok ? report(threadId, "done", outcome.result, review) : report(threadId, "failed", outcome.error));
     },
     awaitingApproval: (threadId, request, cardUrl) => {
       if (!this.delegated.has(threadId)) return;
@@ -145,8 +150,36 @@ export class DelegatedWorkers {
   }
 }
 
-function report(threadId: string, status: "done" | "failed" | "interrupted", body: string): string {
-  return `<worker-report thread_id="${escape(threadId)}" status="${status}">\n${escape(body)}\n</worker-report>`;
+function report(threadId: string, status: "done" | "failed" | "interrupted", body: string, review?: ReviewReport): string {
+  const reviewed = review === undefined ? "" : `${formatReview(review)}\n`;
+  return `<worker-report thread_id="${escape(threadId)}" status="${status}">\n${escape(body)}\n${reviewed}</worker-report>`;
+}
+
+function formatReview(review: ReviewReport): string {
+  const outcome = reviewOutcome(review);
+  const reasons = escalationReasons(review);
+  const attributes = [
+    ...(review.pr === undefined ? [] : [`pr="${escape(review.pr.url)}"`]),
+    // head を載せる理由: 番頭が gh pr merge --match-head-commit に、レビューした SHA そのものを使えるようにするため。
+    // 失敗では載せない理由: 失敗した回の pr は、まだレビューしていない新しい head を指していることがあるため
+    ...(review.pr === undefined || outcome === "failed" ? [] : [`head="${escape(review.pr.headSha)}"`]),
+    ...(review.verdict === undefined ? [] : [`temperature="${escape(review.verdict.temperature)}"`]),
+    `rounds="${review.rounds}"`,
+    `fixes="${review.fixes}"`,
+    `outcome="${outcome}"`,
+    `escalate="${reasons.length > 0}"`,
+    // 決まったコードなのでそのまま載せる。番頭が、何で止まったかを文を読まずに分けられるようにするため
+    ...(review.error === undefined || review.reason === undefined ? [] : [`reason="${escape(review.reason)}"`]),
+  ].join(" ");
+  const lines = [
+    // 失敗の文も gh やレビュー役の出力を含むので、指摘と同じく 1 行にして切り詰め、エスケープする
+    ...(review.error === undefined ? [] : [`レビューを終えられませんでした: ${escape(errorLine(review.error))}`]),
+    // 理由もレビュー役が書いた文を含むので、指摘と同じく 1 行にしてエスケープする
+    ...reasons.map((reason) => `相談する理由: ${escape(oneLine(reason))}`),
+    // 指摘はレビュー役が書いた文で、信頼できない diff を読んでいる。改行を消してエスケープし、別の要素を装えないようにする
+    ...(review.verdict?.findings ?? []).map((finding) => `- ${escape(findingLine(finding))}`),
+  ];
+  return `<review ${attributes}>\n${lines.map((line) => `${line}\n`).join("")}</review>`;
 }
 
 function formatQuestion(threadId: string, request: QuestionRequest): string {

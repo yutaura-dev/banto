@@ -15,4 +15,16 @@ describe("手代の役割の文", () => {
     expect(WORKER_INSTRUCTIONS).toContain("sandbox");
     expect(WORKER_INSTRUCTIONS).toContain("dangerouslyDisableSandbox");
   });
+
+  it("直していないレビューの指摘や弱点の中身を、PR の本文・コメント・コミットに書かないと伝える", () => {
+    expect(WORKER_INSTRUCTIONS).toContain(
+      "レビューの指摘のうち直さずに残したものや、まだ直していない弱点の中身（どこに何の弱点があるか）は、PR の本文やコメント、コミットのメッセージ、ファイルに書かないでください",
+    );
+    expect(WORKER_INSTRUCTIONS).toContain("直さなかった理由は、最後の報告にだけ書いてください");
+  });
+
+  it("PR のブランチは、ローカルのブランチと同じ名前で push するよう伝える", () => {
+    expect(WORKER_INSTRUCTIONS).toContain("ローカルのブランチと同じ名前で push してください");
+    expect(WORKER_INSTRUCTIONS).toContain("git push origin HEAD");
+  });
 });

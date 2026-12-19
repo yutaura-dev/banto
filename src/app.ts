@@ -51,12 +51,18 @@ import {
 import { loadWorkerConfig } from "./worker/config";
 import { createEnvKeysHandler } from "./worker/env-keys";
 import type { WorkerRun } from "./worker/plan";
+import { createGit, remoteMainHead } from "./git";
+import { fetchReviewMaterials, findPullRequest, isBranchPushed, type CommandRunner, type WorkerWorktree } from "./worker/pull-request";
+import { createReviewRunner, type ReviewQuery } from "./worker/review-agent";
+import { onReviewMirror, syncReviewMirror } from "./worker/review-mirror";
+import { cleanupReviewLeftovers, createReviewWorkspace, installedPluginPath, listReviewLeftovers, removeReviewWorkspace } from "./worker/review-workspace";
+import { REVIEWER_PLUGIN_NAME } from "./worker/reviewer-guard";
 import { WorkerRouter, type RecoveredRun } from "./worker/router";
 import { FileRunJournal } from "./worker/run-journal";
 import { FileSessionStore } from "./worker/session-store";
 import { WorkQueue } from "./worker/work-queue";
 import { WorkspacePreparer } from "./worker/workspace";
-import { WorktreeSweeper, type SweepResult } from "./worker/worktree-sweeper";
+import { summarizeSweep, WorktreeSweeper, type SweepResult } from "./worker/worktree-sweeper";
 import { installProcessGuards } from "./process-guard";
 
 // 承認待ちの手代は同時実行の枠を使い続けるので、主人が離れている間に枠が埋まりきらない長さにする
@@ -159,7 +165,9 @@ const delegatedWorkers = new DelegatedWorkers({
   isMainRunning: () => mainSession.isRunning(),
 });
 
-const workspaces = new WorkspacePreparer({ reposRoot: config.reposRoot, worktreesRoot: config.worktreesRoot });
+// banto のプロセスで動く git は、すべてこの固めた git を通す（ADR-0026）。手代が書ける .git の設定や hook を動かさないため
+const git = createGit();
+const workspaces = new WorkspacePreparer({ reposRoot: config.reposRoot, worktreesRoot: config.worktreesRoot, git });
 const workQueue = new WorkQueue(config.maxConcurrency);
 
 function workerTools(run: WorkerRun): WorkerTools {
@@ -200,14 +208,39 @@ const workerSandbox =
 const mainSandbox =
   bashSandbox === undefined
     ? undefined
-    : async () =>
-        mainSandboxSettings({
+    : async () => {
+        const gitDirs = await findCheckoutGitDirs(config.reposRoot);
+        return mainSandboxSettings({
           home: homedir(),
-          gitDirs: await findCheckoutGitDirs(config.reposRoot),
+          gitDirs,
           imagesDir,
           secretEnvFiles: await findSecretEnvFiles([config.reposRoot, config.worktreesRoot, process.cwd()]),
           ...bashSandbox.main,
         });
+      };
+// 64 MB にする理由: 大きな PR の差分でも execFile の既定（1 MB）で切れて、差分を読めないまま失敗にならないようにするため
+const GH_MAX_BUFFER = 64 * 1024 * 1024;
+const runGh: CommandRunner = (command, args, options) => run(command, args, { ...options, encoding: "utf8", maxBuffer: GH_MAX_BUFFER });
+/** 手代の worktree を、元の checkout と、git に探させずに名指した場所に引く。置き場所の形でなければ投げる */
+function workerWorktree(cwd: string): WorkerWorktree {
+  const location = workspaces.locate(cwd);
+  if (location === undefined) throw new Error(`${cwd} は worktree の置き場所の中にありません`);
+  return { checkout: location.checkout, repo: workspaces.worktreeRepo(location) };
+}
+const reviewPullRequest = createReviewRunner({
+  env: process.env,
+  query: query as unknown as ReviewQuery,
+  claudeExecutable: config.claudeExecutable,
+  workspaces: {
+    create: async (pr, signal) =>
+      createReviewWorkspace(config.reviewsRoot, await syncReviewMirror(config.reviewMirrorsRoot, pr, git, signal === undefined ? {} : { signal }), pr.headSha, git),
+    remove: (dir) => removeReviewWorkspace(dir, git),
+  },
+  // git の操作を mirror の鎖に並べる理由: base の fetch が、同じ mirror の sync が消す fetch の残骸と取り違えられないようにするため
+  materials: (source, pr, signal) =>
+    fetchReviewMaterials(source, pr, runGh, git, { ...(signal === undefined ? {} : { signal }), onMirror: (task) => onReviewMirror(source, task, signal) }),
+  pluginSource: () => installedPluginPath(join(homedir(), ".claude", "plugins", "installed_plugins.json"), REVIEWER_PLUGIN_NAME),
+});
 const router = new WorkerRouter({
   trustedAuthorIds,
   allowedOrgs: config.allowedOrgs,
@@ -229,6 +262,16 @@ const router = new WorkerRouter({
   observer: delegatedWorkers.observer,
   questions: delegatedWorkers.questions,
   runs: workerRuns,
+  // 番頭が頼んだ手代の PR は、番頭に渡す前に webapp-review にかけ、直させる（ADR-0026）。BANTO_WORKER_REVIEW=off なら通らない
+  ...(config.reviewEnabled
+    ? {
+        reviewer: {
+          find: async (cwd: string, target: { org: string; repo: string }) => findPullRequest(workerWorktree(cwd), target, runGh, git),
+          pushed: async (cwd: string) => isBranchPushed(workerWorktree(cwd), git),
+          review: reviewPullRequest,
+        },
+      }
+    : {}),
 });
 
 // 番頭の承認カードをチャンネルに出す理由: 主人は #main をチャンネルのまま読むので、スレッドの中のカードは見落とされるため
@@ -268,7 +311,7 @@ const deploy =
   deployRepo === undefined
     ? undefined
     : createDeployHandler({
-        mainHead: async () => (await run("git", ["ls-remote", deployRepo, "refs/heads/main"])).stdout.split("\t")[0] ?? "",
+        mainHead: () => remoteMainHead(git, deployRepo),
         // --no-block で頼むだけにする理由: 監督役は banto 自身を再起動するので、終わりを待つと自分の停止を待つことになるため
         startDeploy: async (sha) => void (await run("systemctl", ["--user", "start", "--no-block", `banto-deploy@${sha}.service`])),
         supervisor: new SupervisorInstaller({
@@ -318,7 +361,7 @@ const nixosSwitch =
   nixosRepo === undefined || nixosSwitchWatcher === undefined
     ? undefined
     : createNixosSwitchHandler({
-        mainHead: async () => (await run("git", ["ls-remote", nixosRepo, "refs/heads/main"])).stdout.split("\t")[0] ?? "",
+        mainHead: () => remoteMainHead(git, nixosRepo),
         askOwner: (sha) =>
           askOwner(
             mainChannelConversation,
@@ -495,11 +538,18 @@ function logSweepResult({ threadId, cwd, result }: SweepResult): void {
 function sweepWorktrees(): void {
   worktreeSweeper
     .sweep()
-    .then((results) => results.forEach(logSweepResult))
+    .then((results) => {
+      results.forEach(logSweepResult);
+      if (results.length > 0) console.log("worktree sweep finished", summarizeSweep(results));
+    })
     .catch((error: unknown) => console.error("worktree sweep failed", { error }));
 }
 
 function logRecoveredRun(run: RecoveredRun): void {
+  if (run.kind === "reported") {
+    console.warn("worker stopped in review; reported without resuming", { threadId: run.threadId });
+    return;
+  }
   if (run.kind === "interrupted") {
     console.warn("interrupted worker not resumed", { threadId: run.threadId, reason: run.reason });
     return;
@@ -547,6 +597,12 @@ try {
 } catch (error) {
   console.warn("could not resolve the Slack team; worker progress cards are disabled", { error });
 }
+// 前の banto がレビューの途中で止まると、使い捨ての checkout と git の worktree の登録が残る。
+// 再開より先に一覧だけ取る理由: 再開したレビューが作る置き場所を、片付けに巻き込まないため
+const reviewLeftovers = await listReviewLeftovers(config.reviewsRoot).catch((error: unknown) => {
+  console.error("listing review leftovers failed", { error });
+  return [];
+});
 // 番頭を動かす前に再開する理由: 番頭が動き出してすぐ、待っていた手代を再開したか止まったかを踏まえて主人と話せるようにするため
 await router
   .recover()
@@ -574,3 +630,7 @@ worktreeSweepTimer = setInterval(() => {
 await mkdir(dirname(config.readyPath), { recursive: true });
 await writeFile(config.readyPath, JSON.stringify({ pid: process.pid, cwd: process.cwd(), startedAt: new Date().toISOString() }));
 console.log("banto started");
+// ready のあとで片付ける理由: git が止まると片付けが長引き、監督役が ready を待つ期限を超えて、起動の失敗とみなされうるため
+void cleanupReviewLeftovers(reviewLeftovers, git)
+  .then((removed) => removed > 0 && console.log("review leftovers removed", { count: removed }))
+  .catch((error: unknown) => console.error("cleaning up review leftovers failed", { error }));

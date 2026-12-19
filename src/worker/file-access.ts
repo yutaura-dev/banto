@@ -7,7 +7,7 @@ export const SECRET_ENV_FILE_PATTERN = /^\.env(\.[^/]+)?\.local$/;
 // `//` で始める理由: Claude Code の権限ルールでは `/` 始まりが設定ファイルからの相対になり、
 // `//` 始まりだけがファイルシステムの根からの絶対パスになるため。`//**/` でどの深さの .env*.local にも当てる。
 // Edit も拒む理由: Edit の道具は書き換えた箇所の前後を返すので、書き換えさせると値が見えるため
-const SECRET_ENV_FILE_DENY_RULES = ["Read(//**/.env*.local)", "Edit(//**/.env*.local)"];
+export const SECRET_ENV_FILE_DENY_RULES = ["Read(//**/.env*.local)", "Edit(//**/.env*.local)"];
 
 /** Agent SDK の settings（--settings の層）に渡す、権限の設定のうち banto が使うもの。 */
 export type PermissionSettings = {
