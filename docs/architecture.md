@@ -1,6 +1,6 @@
 > **Stability**: 🌊 living
 > **最終更新**: 2026-12-19
-> **直近の変更 ADR**: [ADR-0013](decisions/0013-show-progress-while-working.md)
+> **直近の変更 ADR**: [ADR-0016](decisions/0016-survive-slack-errors-and-report-interrupted-workers.md)
 
 # Architecture — banto
 
@@ -38,7 +38,7 @@
 | 言語 / ランタイム | TypeScript on Bun | [ADR-0003](decisions/0003-typescript-on-bun.md) |
 | 会話の場 | Slack（Socket Mode）を Chat SDK（`chat`、`@chat-adapter/slack`）越しに使う | 外向きの接続だけで受け取れ、マシンにポートを開けなくてよい。会話の場の固有の扱いを adapter に任せられる（[ADR-0004](decisions/0004-agent-sdk-and-chat-sdk-for-worker.md)） |
 | 頭脳と手足 | Claude Code（番頭も手代も Claude Agent SDK） | サブスクリプションの枠で動く。agent 実行基盤は自作しない（charter）。番頭も手代も、主人の user の設定（`~/.claude`）とプロジェクトの設定を読む。`permissionMode` は `auto` を明示し、分類器が決めきれない操作だけを主人にカードで尋ねる。デプロイだけは道具の中で毎回主人に尋ねる（[ADR-0010](decisions/0010-auto-permission-mode.md)） |
-| データストア | JSON ファイル。手代はスレッドと、セッションと worktree の組と最後に動いた時刻の対応表（`$XDG_STATE_HOME/banto/worker-sessions.json`）、番頭はセッション ID と #main で最後に受け取った投稿の位置（`$XDG_STATE_HOME/banto/main-state.json`。作業ディレクトリは `$XDG_STATE_HOME/banto/main`）。worktree は `$XDG_STATE_HOME/banto/worktrees/<org>/<repo>/<セッション ID>`。監督役とのやりとりは、起動できたことを知らせる `ready.json` と、デプロイの結果の `deploy-result.json`（どちらも `$XDG_STATE_HOME/banto/`） | 件数が少なく、検索も要らないため。一時ファイルへ書いて rename し、途中で落ちても壊れないようにしている |
+| データストア | JSON ファイル。手代はスレッドと、セッションと worktree の組と最後に動いた時刻の対応表（`$XDG_STATE_HOME/banto/worker-sessions.json`）、番頭はセッション ID と #main で最後に受け取った投稿の位置（`$XDG_STATE_HOME/banto/main-state.json`。作業ディレクトリは `$XDG_STATE_HOME/banto/main`）と、頼んでまだ終わっていない手代のスレッド（`$XDG_STATE_HOME/banto/delegated-runs.json`）。worktree は `$XDG_STATE_HOME/banto/worktrees/<org>/<repo>/<セッション ID>`。監督役とのやりとりは、起動できたことを知らせる `ready.json` と、デプロイの結果の `deploy-result.json`（どちらも `$XDG_STATE_HOME/banto/`） | 件数が少なく、検索も要らないため。一時ファイルへ書いて rename し、途中で落ちても壊れないようにしている |
 | ホスティング | 作者の NixOS マシン（systemd のユーザー unit。M4 で NixOS module に移す） | [ADR-0009](decisions/0009-self-deploy-with-rollback.md) |
 | 開発環境 | nix flake + direnv | 版を `flake.lock` で固定し、手元・worktree を揃える |
 
@@ -70,6 +70,7 @@
 - [ADR-0013: 番頭と手代が動いているあいだ、会話の場に様子を出す](decisions/0013-show-progress-while-working.md)
 - [ADR-0014: 番頭と手代の投稿を、名前とアイコンで見分けられるようにする](decisions/0014-separate-names-for-main-and-worker.md)
 - [ADR-0015: 動きの無いスレッドの worktree を片付け、返信が来たら作り直す](decisions/0015-sweep-idle-worker-worktrees.md)
+- [ADR-0016: Slack の投稿の失敗で banto を落とさず、途中で止まった手代を番頭に知らせる](decisions/0016-survive-slack-errors-and-report-interrupted-workers.md)
 
 ## 外部依存
 

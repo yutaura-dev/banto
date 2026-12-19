@@ -4,6 +4,7 @@ import type { ApprovalCard, Conversation, ReplyStream } from "../../worker/route
 import { ChunkChannel, realPacing, type Pacing } from "./chunk-channel";
 import { ProgressCard } from "./progress-card";
 import { approvalCard, settledApprovalCard } from "./render";
+import { splitForMessage } from "./split-text";
 
 /** Chat SDK の Thread のうち、banto が使う部分。 */
 export type ChatThread = {
@@ -16,14 +17,25 @@ export type StreamReply = (threadId: string, chunks: AsyncIterable<StreamChunk>)
 export type ChatConversationOptions = {
   streamReply?: StreamReply;
   pacing?: Pacing;
+  /** 1 通の返信に積む文字数の上限。超える分は次の投稿に流す */
+  messageLimit?: number;
+  /** 投稿に失敗したときの知らせ。手代は止めない */
+  onError?: (error: unknown, threadId: string) => void;
 };
 
 // カードの更新のあいだにあける時間。手代が 3 人同時に動いても、chat.appendStream の Tier 4（毎分 100 回ほど）に収まる長さ
 const CARD_UPDATE_INTERVAL_MS = 2_000;
+// Slack の markdown_text は 1 通 12,000 文字まで。超えると msg_too_long で断られる。
+// 上限ちょうどにしない理由: Chat SDK が流すときに markdown を書き換えて文字が増えることがあり、カードの文字も同じ 1 通に積まれるため
+export const DEFAULT_MESSAGE_LIMIT = 8_000;
+
+type Segment = { chunks: ChunkChannel; posting: Promise<void>; used: number; failed: boolean };
 
 export class ChatConversation implements Conversation {
   private readonly streamReply: StreamReply;
   private readonly pacing: Pacing;
+  private readonly messageLimit: number;
+  private readonly onError: (error: unknown, threadId: string) => void;
 
   constructor(
     private readonly thread: (threadId: string) => ChatThread,
@@ -32,26 +44,79 @@ export class ChatConversation implements Conversation {
   ) {
     this.streamReply = options.streamReply ?? ((threadId, chunks) => this.thread(threadId).post(chunks));
     this.pacing = options.pacing ?? realPacing(CARD_UPDATE_INTERVAL_MS);
+    this.messageLimit = options.messageLimit ?? DEFAULT_MESSAGE_LIMIT;
+    this.onError = options.onError ?? ((error, threadId) => console.error("posting a reply failed", { threadId, error }));
   }
 
   openReply(threadId: string): ReplyStream {
-    const chunks = new ChunkChannel(this.pacing);
     const card = new ProgressCard();
-    const posting = this.streamReply(threadId, chunks);
+    let segment = this.openSegment(threadId, Promise.resolve());
+    const nextSegment = () => {
+      segment.chunks.close();
+      segment = this.openSegment(threadId, segment.posting);
+    };
+    const place = (chunk: StreamChunk) => {
+      const size = chunkSize(chunk);
+      // 失敗した投稿に積まない理由: 流し手はもう読んでおらず、積んだ分は主人に届かないため
+      if (segment.failed || (segment.used > 0 && segment.used + size > this.messageLimit)) nextSegment();
+      segment.used += size;
+      segment.chunks.push(chunk);
+    };
+    const send = (chunk: StreamChunk) => {
+      if (chunk.type !== "markdown_text") return place(chunk);
+      splitForMessage(chunk.text, this.messageLimit).forEach((text, i) => {
+        if (i > 0) nextSegment();
+        place({ ...chunk, text });
+      });
+    };
     return {
       push: (event) => {
-        for (const chunk of card.push(event)) chunks.push(chunk);
+        for (const chunk of card.push(event)) send(chunk);
       },
       finish: async () => {
-        for (const chunk of card.finish()) chunks.push(chunk);
-        chunks.close();
-        await posting;
+        for (const chunk of card.finish()) send(chunk);
+        segment.chunks.close();
+        await segment.posting;
       },
     };
   }
 
   async postApprovalRequest(threadId: string, request: ApprovalRequest): Promise<ApprovalCard> {
     const sent = await this.thread(threadId).post(approvalCard(request, this.ownerId));
-    return { settle: async (outcome) => void (await sent.edit(settledApprovalCard(request, outcome))) };
+    return {
+      settle: async (outcome) => {
+        // 書き換えの失敗で決着を失敗させない理由: 判断はもう決まっており、カードの見た目のために手代の操作を止めることはないため
+        await sent.edit(settledApprovalCard(request, outcome)).catch((error: unknown) => this.onError(error, threadId));
+      },
+    };
+  }
+
+  private openSegment(threadId: string, after: Promise<void>): Segment {
+    const chunks = new ChunkChannel(this.pacing);
+    const segment: Segment = { chunks, posting: Promise.resolve(), used: 0, failed: false };
+    // 前の投稿が終わってから流す理由: 並べて流すと、続きの投稿が前の投稿より上に出ることがあるため。
+    // ここで失敗を受け止める理由: finish で待つまで受け手がいないと、そのあいだの失敗が unhandled rejection になってプロセスごと落ちるため
+    segment.posting = after
+      .then(() => this.streamReply(threadId, chunks))
+      .then(
+        () => undefined,
+        (error: unknown) => {
+          segment.failed = true;
+          this.onError(error, threadId);
+        },
+      );
+    return segment;
+  }
+}
+
+/** 1 通の枠をどれだけ使うか。カードの details は更新ごとに書き足されるので、足していく。 */
+function chunkSize(chunk: StreamChunk): number {
+  switch (chunk.type) {
+    case "markdown_text":
+      return chunk.text.length;
+    case "task_update":
+      return chunk.title.length + (chunk.details?.length ?? 0) + (chunk.output?.length ?? 0);
+    default:
+      return JSON.stringify(chunk).length;
   }
 }

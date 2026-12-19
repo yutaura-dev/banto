@@ -70,3 +70,107 @@ describe("ChatConversation", () => {
     expect(JSON.stringify(posted[0]?.edits[0])).not.toContain("a-1");
   });
 });
+
+function recordingStreams(fail: (index: number) => Error | undefined = () => undefined) {
+  const messages: unknown[][] = [];
+  const streamReply = async (_threadId: string, chunks: AsyncIterable<unknown>) => {
+    const index = messages.length;
+    const record: unknown[] = [];
+    messages.push(record);
+    const error = fail(index);
+    if (error !== undefined) throw error;
+    for await (const chunk of chunks) record.push(chunk);
+  };
+  return { messages, streamReply };
+}
+
+function markdownLength(chunks: unknown[]): number {
+  return chunks
+    .filter((chunk): chunk is { type: "markdown_text"; text: string } => (chunk as { type?: string }).type === "markdown_text")
+    .reduce((sum, chunk) => sum + chunk.text.length, 0);
+}
+
+describe("ChatConversation の長い返信と失敗", () => {
+  it("1 通の上限を超える文章は、上限に収まるように分けて、続けて別の投稿で流す", async () => {
+    const { thread } = fakeThreads();
+    const { messages, streamReply } = recordingStreams();
+    const conversation = new ChatConversation(thread, "U-owner", { pacing: NO_WAIT, streamReply, messageLimit: 100 });
+    const report = Array.from({ length: 12 }, (_, i) => `報告${i}`.padEnd(20, "。")).join("\n\n");
+
+    const reply = conversation.openReply("slack:C:1");
+    reply.push({ kind: "text", text: report });
+    await reply.finish();
+
+    expect(messages.length).toBeGreaterThan(1);
+    for (const chunks of messages) expect(markdownLength(chunks)).toBeLessThanOrEqual(100);
+    const all = messages.flat().map((chunk) => (chunk as { text?: string }).text ?? "").join("");
+    for (let i = 0; i < 12; i++) expect(all).toContain(`報告${i}`);
+  });
+
+  it("前の投稿が積んだ分と合わせて上限を超えるときは、次の投稿に移る", async () => {
+    const { thread } = fakeThreads();
+    const { messages, streamReply } = recordingStreams();
+    const conversation = new ChatConversation(thread, "U-owner", { pacing: NO_WAIT, streamReply, messageLimit: 100 });
+
+    const reply = conversation.openReply("slack:C:1");
+    reply.push({ kind: "text", text: "あ".repeat(60) });
+    reply.push({ kind: "text", text: "い".repeat(60) });
+    await reply.finish();
+
+    expect(messages).toHaveLength(2);
+  });
+
+  it("流すのに失敗しても finish は失敗せず、失敗を知らせ、捕まえられない reject を残さない", async () => {
+    const { thread } = fakeThreads();
+    const { streamReply } = recordingStreams(() => Object.assign(new Error("An API error occurred: msg_too_long"), { code: "slack_webapi_platform_error" }));
+    const errors: unknown[] = [];
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => void unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const conversation = new ChatConversation(thread, "U-owner", { pacing: NO_WAIT, streamReply, onError: (error) => void errors.push(error) });
+
+      const reply = conversation.openReply("slack:C:1");
+      reply.push({ kind: "text", text: "とても長い報告" });
+      // finish を呼ぶ前に失敗が起きる順にする。本番ではこの間に reject が受け手なしで残り、プロセスが落ちた
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await reply.finish();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+
+    expect(errors).toHaveLength(1);
+    expect(unhandled).toEqual([]);
+  });
+
+  it("流すのに失敗したあとに届いた文章は、新しい投稿で流す", async () => {
+    const { thread } = fakeThreads();
+    const { messages, streamReply } = recordingStreams((index) => (index === 0 ? new Error("msg_too_long") : undefined));
+    const conversation = new ChatConversation(thread, "U-owner", { pacing: NO_WAIT, streamReply, onError: () => {} });
+
+    const reply = conversation.openReply("slack:C:1");
+    reply.push({ kind: "text", text: "失敗する文" });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    reply.push({ kind: "text", text: "あとの文" });
+    await reply.finish();
+
+    expect(messages[1]).toEqual([{ type: "markdown_text", text: "あとの文\n\n" }]);
+  });
+
+  it("承認のカードの書き換えに失敗しても、決着そのものは失敗させず、失敗を知らせる", async () => {
+    const errors: unknown[] = [];
+    const thread = (): ChatThread => ({
+      post: async () => ({
+        edit: async () => {
+          throw new Error("msg_too_long");
+        },
+      }),
+    });
+    const conversation = new ChatConversation(thread, "U-owner", { pacing: NO_WAIT, onError: (error) => void errors.push(error) });
+
+    const card = await conversation.postApprovalRequest("slack:C:1", { id: "a-1", toolName: "Write", input: {} });
+    await card.settle({ kind: "allow", by: "U-owner" });
+
+    expect(errors).toHaveLength(1);
+  });
+});
