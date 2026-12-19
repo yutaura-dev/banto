@@ -8,6 +8,13 @@ import { formatNixosSwitchReport, type NixosSwitchOutcome } from "../../src/main
 const OUTCOMES: DeployOutcome[] = ["deployed", "check-failed", "rolled-back", "broken"];
 
 describe("チーフの役割の文", () => {
+  it("delegate と continue の依頼文に、担当の自己レビューを書かないと伝え、理由も添える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain(
+      "delegate と continue の依頼文に、自己レビュー（専門レビュワーの Agent を回させる、webapp-review を通させる、指摘が無くなるまで直させる、など）を書かないでください",
+    );
+    expect(MAIN_INSTRUCTIONS).toContain("同じ観点のレビューを二重に回すことになり、担当の仕事が大きく遅くなります");
+  });
+
   it("自分が delegate で始めたスレッドは continue で続けられ、動いているあいだは断られると伝える", () => {
     expect(MAIN_INSTRUCTIONS).toContain("mcp__banto__continue");
     expect(MAIN_INSTRUCTIONS).toContain("あなたが delegate で始めたスレッドだけ");
