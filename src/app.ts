@@ -33,6 +33,15 @@ import { createMainToolHandlers } from "./main/tools";
 import { DelegatedWorkers } from "./main/worker-reports";
 import { createAgentRunner, type ApprovalRequest, type WorkerTools } from "./worker/agent";
 import { ApprovalBook, type ApprovalOutcome } from "./worker/approval";
+import {
+  commandDirsToReveal,
+  findCheckoutGitDirs,
+  findSecretEnvFiles,
+  mainSandboxSettings,
+  missingSandboxCommands,
+  sandboxUnavailableMessage,
+  workerSandboxSettings,
+} from "./worker/bash-sandbox";
 import { loadWorkerConfig } from "./worker/config";
 import { createEnvKeysHandler } from "./worker/env-keys";
 import type { WorkerRun } from "./worker/plan";
@@ -62,6 +71,11 @@ const WORKTREE_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 const run = promisify(execFile);
 
 const config = loadWorkerConfig(process.env);
+// 起動の前に確かめる理由: 無いまま動き出すと、番頭も手代も Claude Code が sandbox を作れずに断り、原因が分かりにくいため
+if (config.bashSandbox !== undefined) {
+  const missing = missingSandboxCommands((name) => Bun.which(name));
+  if (missing.length > 0) throw new Error(sandboxUnavailableMessage(missing));
+}
 const sessions = await FileSessionStore.open(config.sessionStorePath);
 const mainState = await FileMainState.open(config.main.statePath);
 const workerRuns = await FileRunJournal.open(join(dirname(config.sessionStorePath), "worker-runs.json"), {
@@ -147,6 +161,34 @@ function workerTools(run: WorkerRun): WorkerTools {
   // env_keys を尋ねずに使わせる理由: 値を返さず、読める範囲も worktree と元の checkout に限っているため
   return { mcpServers: { banto: server }, allowedTools: ["mcp__banto__env_keys"] };
 }
+const bashSandbox = config.bashSandbox;
+// banto の PATH にあるコマンド（bun など）を、ホームを隠した手代の sandbox でも動かせるようにする
+const pathDirs = bashSandbox === undefined ? [] : await commandDirsToReveal((process.env.PATH ?? "").split(":").filter((dir) => dir.startsWith("/")), homedir());
+const workerSandbox =
+  bashSandbox === undefined
+    ? undefined
+    : async (run: WorkerRun) => {
+        const checkout = workspaces.checkoutOf(run.cwd);
+        return workerSandboxSettings({
+          cwd: run.cwd,
+          ...(checkout === undefined ? {} : { checkout }),
+          reposRoot: config.reposRoot,
+          home: homedir(),
+          pathDirs,
+          secretEnvFiles: await findSecretEnvFiles(checkout === undefined ? [run.cwd] : [run.cwd, checkout]),
+          ...bashSandbox.worker,
+        });
+      };
+const mainSandbox =
+  bashSandbox === undefined
+    ? undefined
+    : async () =>
+        mainSandboxSettings({
+          home: homedir(),
+          gitDirs: await findCheckoutGitDirs(config.reposRoot),
+          secretEnvFiles: await findSecretEnvFiles([config.reposRoot, config.worktreesRoot, process.cwd()]),
+          ...bashSandbox.main,
+        });
 const router = new WorkerRouter({
   trustedAuthorIds,
   allowedOrgs: config.allowedOrgs,
@@ -159,6 +201,7 @@ const router = new WorkerRouter({
     claudeExecutable: config.claudeExecutable,
     fileAccess: { reposRoot: config.reposRoot, home: homedir() },
     tools: workerTools,
+    ...(workerSandbox === undefined ? {} : { sandbox: workerSandbox }),
   }),
   conversation,
   queue: workQueue,
@@ -317,6 +360,7 @@ const mainSession = new MainSession({
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),
   claudeExecutable: config.claudeExecutable,
   status: mainStatus,
+  ...(mainSandbox === undefined ? {} : { sandbox: mainSandbox }),
 });
 const inbox = new MainInbox({ trustedAuthorIds, session: mainSession, state: mainState });
 const deployResults = new DeployResultWatcher({ path: config.deployResultPath, push: (text) => mainSession.push(text, mainChannelId) });

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { ApprovalOutcome } from "../../src/worker/approval";
+import { mainSandboxSettings } from "../../src/worker/bash-sandbox";
 import { mainPermissionSettings } from "../../src/worker/file-access";
 import { MainSession, type MainQueryOptions, type MainSessionDeps } from "../../src/main/session";
 
@@ -258,6 +259,98 @@ describe("MainSession", () => {
       await running;
 
       expect(seen.at(-1)).toBe("ended");
+    });
+  });
+  describe("Bash の sandbox（ADR-0021）", () => {
+    const sandboxFor = (denied: string) =>
+      mainSandboxSettings({ home: "/home/someone", gitDirs: [], secretEnvFiles: [denied], extraDomains: [] });
+
+    /** applyFlagSettings を受け付け、届いた順に記録する偽の query。 */
+    function fakeQueryWithFlags() {
+      const calls: MainQueryOptions[] = [];
+      const applied: unknown[] = [];
+      const turns: string[] = [];
+      const query: MainSessionDeps["query"] = ({ prompt, options }) => {
+        calls.push(options);
+        const messages = (async function* () {
+          yield INIT("session-new");
+          for await (const input of prompt) {
+            turns.push(input.message.content);
+            yield { type: "result", subtype: "success" };
+          }
+        })();
+        return Object.assign(messages, { applyFlagSettings: async (settings: unknown) => void applied.push(settings) });
+      };
+      return { query, calls, applied, turns };
+    }
+
+    function setupWithSandbox(query: MainSessionDeps["query"], sandbox: MainSessionDeps["sandbox"]) {
+      return new MainSession({
+        query,
+        env: {},
+        cwd: "/state/main",
+        state: { sessionId: undefined, saveSessionId: async () => {} },
+        newSessionId: () => "session-new",
+        mcpServers: {},
+        allowedTools: [],
+        appendSystemPrompt: "あなたは番頭です",
+        askApproval: async (): Promise<ApprovalOutcome> => ({ kind: "allow", by: "owner-1" }),
+        sandbox,
+      });
+    }
+
+    it("始めるときに組み立てた sandbox の設定を、権限の設定に添えて渡す", async () => {
+      const { query, calls } = fakeQueryWithFlags();
+      const session = setupWithSandbox(query, async () => sandboxFor("/a/.env.local"));
+
+      const running = session.run();
+      await until(() => calls.length > 0);
+      session.stop();
+      await running;
+
+      expect(calls[0]?.settings).toEqual({ ...mainPermissionSettings(), sandbox: sandboxFor("/a/.env.local") });
+    });
+
+    it("投稿を渡す前に sandbox の設定を組み立て直して差し替え、あとからできた .env*.local も隠す", async () => {
+      const { query, applied, turns } = fakeQueryWithFlags();
+      const denied = ["/a/.env.local", "/a/.env.local", "/b/.env.local"];
+      let built = 0;
+      const session = setupWithSandbox(query, async () => sandboxFor(denied[built++] ?? "/c/.env.local"));
+
+      const running = session.run();
+      session.push("一つ目", "t-1");
+      await until(() => turns.length === 1);
+      session.push("二つ目", "t-1");
+      await until(() => turns.length === 2);
+      session.stop();
+      await running;
+
+      expect(applied).toEqual([{ sandbox: sandboxFor("/a/.env.local") }, { sandbox: sandboxFor("/b/.env.local") }]);
+    });
+
+    it("組み立て直せなかったら、古い設定のまま投稿を渡さずにセッションを終える", async () => {
+      const { query, turns } = fakeQueryWithFlags();
+      let built = 0;
+      const session = setupWithSandbox(query, async () => {
+        if (built++ > 0) throw new Error("走査できません");
+        return sandboxFor("/a/.env.local");
+      });
+
+      const running = session.run();
+      session.push("一つ目", "t-1");
+
+      expect(await running).toEqual({ kind: "failed", error: expect.stringContaining("走査できません") });
+      expect(turns).toEqual([]);
+    });
+
+    it("始めるときに組み立てられなければ、sandbox なしで動かさずに失敗として返す", async () => {
+      const { query, calls } = fakeQueryWithFlags();
+      const session = setupWithSandbox(query, async () => {
+        throw new Error("走査できません");
+      });
+
+      expect(await session.run()).toEqual({ kind: "failed", error: expect.stringContaining("走査できません") });
+      expect(calls).toEqual([]);
     });
   });
 });

@@ -1,6 +1,6 @@
 > **Stability**: 🌊 living
 > **最終更新**: 2026-12-19
-> **直近の変更 ADR**: [ADR-0020](decisions/0020-nixos-switch-on-owner-approval.md)
+> **直近の変更 ADR**: [ADR-0021](decisions/0021-bash-sandbox-per-session.md)
 
 # Architecture — banto
 
@@ -76,6 +76,7 @@
 - [ADR-0018: banto が止まって途中で切れた手代を、立ち上がり直したあとに 1 回だけ自動で再開する](decisions/0018-resume-interrupted-workers-after-restart.md)
 - [ADR-0019: 手代のファイルの届く範囲を Claude Code の権限設定で絞り、.env*.local の値を見せない](decisions/0019-limit-file-access-with-claude-code-permissions.md)
 - [ADR-0020: 主人のカードの承認を受けて、番頭が NixOS の switch を始める](decisions/0020-nixos-switch-on-owner-approval.md)
+- [ADR-0021: Bash を Claude Code の sandbox（bubblewrap）で動かし、番頭と手代に別々の設定を渡す](decisions/0021-bash-sandbox-per-session.md)
 
 ## 外部依存
 
@@ -91,10 +92,11 @@
   - 会話の場から受け付けるのは主人の投稿だけ（ユーザー ID で判定）。番頭からの依頼は会話の場を経由せず、プロセスの中で受け渡す
   - 承認は主人だけが出せる。番頭が手代の承認を代行する経路を作らない
   - 承認の要求と、そこに含まれるツールの入力は、決められた場所（そのスレッド）以外に投稿しない
-  - 常駐プロセス（`deploy/systemd/` の `banto.service` と `banto-deploy@.service`）には、systemd の sandbox の設定（`ProtectSystem`、`InaccessiblePaths`、`NoNewPrivileges` など）を入れない（主人が重すぎると判断した。ADR-0019）。どちらも主人のユーザー unit として主人の権限で動く。守りは、会話の場で受け付ける送り手の判定、手代に任せる org の許可リスト（`BANTO_WORKER_ALLOWED_ORGS`）、auto モードの分類器と主人の承認（ADR-0010）、次の Claude Code の権限設定に頼っている
+  - 常駐プロセス（`deploy/systemd/` の `banto.service` と `banto-deploy@.service`）には、systemd の sandbox の設定（`ProtectSystem`、`InaccessiblePaths`、`NoNewPrivileges` など）を入れない（主人が重すぎると判断した。番頭と手代は同じプロセスで動くので、プロセスの単位では両者の権限を分けられない。ADR-0019、ADR-0021）。どちらも主人のユーザー unit として主人の権限で動く。守りは、会話の場で受け付ける送り手の判定、手代に任せる org の許可リスト（`BANTO_WORKER_ALLOWED_ORGS`）、auto モードの分類器と主人の承認（ADR-0010）、次の Claude Code の権限設定に頼っている
   - 手代のファイルの道具（Read / Write / Edit / Grep / Glob）は、書き込みを自分の worktree の中に、読み込みを worktree と主人の作業場所（`BANTO_WORKER_REPOS_ROOT`）と `~/.claude/skills`・`~/.claude/plugins` に限る。Agent SDK の `settings` で渡し、主人の設定ファイルは書き換えない（`src/worker/file-access.ts`。ADR-0019）
   - 番頭と手代は `.env*.local` を読めない（Read と Edit の deny ルール）。手代は key の一覧と値が空かどうかだけを `mcp__banto__env_keys` で確かめられる。値は返さず、worktree と元の checkout の中のファイルに限る
-  - Bash は塞ぎきれていない。`cat` や `head` のように Claude Code が読み解ける形は deny ルールで止まるが、`python3` などのスクリプトや `grep -r` で `.env*.local` を読むこと、worktree の外を読み書きすることはできる。ここは分類器と手代の役割の文に頼る。Claude Code の bash sandbox（bubblewrap）は、ホストへの導入とネットワークの許可リストが要るので見送った（ADR-0019）
+  - Bash は、`BANTO_BASH_SANDBOX=on` のときだけ Claude Code の sandbox（bubblewrap）で動く。既定は off で、そのあいだは `cat` や `head` のように Claude Code が読み解ける形だけが deny ルールで止まり、`python3` や `grep -r` で `.env*.local` を読むこと、worktree の外を読み書きすることは、分類器と役割の文に頼る（ADR-0019）
+  - sandbox は番頭と手代で別々の設定を Agent SDK の `settings.sandbox` で渡す（`src/worker/bash-sandbox.ts`。ADR-0021）。手代の Bash は worktree（と元の checkout の `.git`、bun のキャッシュ、一時の場所）にだけ書け、ホームの下では作業場所・worktree・skill と plugin・git と gh の設定などだけを読める。番頭の Bash は作業ディレクトリと checkout の `.git` などにだけ書け、読み込みは広いまま。どちらも `.env*.local` の実際のパス（とよく作られる名前）と、番頭は `~/.config/banto` を読めない。ネットワークは許可ドメイン（GitHub と npm のレジストリ。env で足せる）の外を、auto の分類器がコマンドごとに審査する
 - **可用性**: 常駐プロセスは落ちても自動で再起動する（`Restart=always`）。止めるときは動いている手代を最大 10 分待つ（`SHUTDOWN_GRACE_MS`。unit の `TimeoutStopSec` はそれより長い 15 分）。再起動しても、スレッドとセッションの対応は失わない
 - **コスト**: 同時に動く手代の数に上限を設ける（`BANTO_WORKER_MAX_CONCURRENCY`。既定 3）
 

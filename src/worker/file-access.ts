@@ -1,4 +1,5 @@
 import { join, resolve } from "node:path";
+import type { BashSandboxSettings } from "./bash-sandbox";
 
 /** 値を見せない .env のファイル（.env.local、.env.development.local など）の名前。 */
 export const SECRET_ENV_FILE_PATTERN = /^\.env(\.[^/]+)?\.local$/;
@@ -18,6 +19,9 @@ export type PermissionSettings = {
     blockReadsExemptPaths?: string[];
   };
 };
+
+/** セッションに渡す settings。権限の設定に、Bash の sandbox を使うときはその設定を添える（ADR-0021）。 */
+export type SessionSettings = PermissionSettings & { sandbox?: BashSandboxSettings };
 
 export type WorkerFileAccessOptions = { reposRoot: string; home: string };
 

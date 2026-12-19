@@ -128,4 +128,42 @@ describe("loadWorkerConfig", () => {
   it("アイコンの絵文字が :name: の形でなければエラーにする", () => {
     expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_SLACK_ICON_EMOJI: "boy" })).toThrow(/BANTO_WORKER_SLACK_ICON_EMOJI/);
   });
+  describe("Bash の sandbox（ADR-0021）", () => {
+    it("BANTO_BASH_SANDBOX が無ければ、今までどおり sandbox を使わない", () => {
+      expect(loadWorkerConfig(REQUIRED).bashSandbox).toBeUndefined();
+      expect(loadWorkerConfig({ ...REQUIRED, BANTO_BASH_SANDBOX: "off" }).bashSandbox).toBeUndefined();
+    });
+
+    it("on なら有効にし、主人が足すドメインと読み込み先を番頭と手代それぞれで読む", () => {
+      const config = loadWorkerConfig({
+        ...REQUIRED,
+        BANTO_BASH_SANDBOX: "on",
+        BANTO_MAIN_BASH_SANDBOX_DOMAINS: "example.com, *.example.org",
+        BANTO_WORKER_BASH_SANDBOX_DOMAINS: "pypi.org",
+        BANTO_WORKER_BASH_SANDBOX_READ_PATHS: "/home/someone/.cargo,/opt/sdk",
+      });
+
+      expect(config.bashSandbox).toEqual({
+        main: { extraDomains: ["example.com", "*.example.org"] },
+        worker: { extraDomains: ["pypi.org"], extraReadPaths: ["/home/someone/.cargo", "/opt/sdk"] },
+      });
+    });
+
+    it("足すものが無ければ空にする", () => {
+      expect(loadWorkerConfig({ ...REQUIRED, BANTO_BASH_SANDBOX: "on" }).bashSandbox).toEqual({
+        main: { extraDomains: [] },
+        worker: { extraDomains: [], extraReadPaths: [] },
+      });
+    });
+
+    it("on と off 以外の値はエラーにする", () => {
+      expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_BASH_SANDBOX: "yes" })).toThrow(/BANTO_BASH_SANDBOX/);
+    });
+
+    it("読み込み先が絶対パスでなければエラーにする", () => {
+      expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_BASH_SANDBOX: "on", BANTO_WORKER_BASH_SANDBOX_READ_PATHS: "~/.cargo" })).toThrow(
+        /BANTO_WORKER_BASH_SANDBOX_READ_PATHS/,
+      );
+    });
+  });
 });

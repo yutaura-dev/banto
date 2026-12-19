@@ -48,7 +48,7 @@ Claude Code の権限設定（Agent SDK 0.3.347 / Claude Code 2.1.352）で何�
 - `.env*.local` の deny ルールだけを渡す。番頭は手代の報告など外から届く文も読むので、値を読めると漏らす経路になる
 - 読み書きの範囲は絞らない。番頭は手代のブランチや PR を読んで確かめ、レビューするので、作業ディレクトリ（banto の状態の置き場所）だけでは役目を果たせない。書き換えをしない役であることは役割の文で決めてある
 
-**Bash の残りの抜け道は塞がない**（今は bash sandbox を入れない）。上の表のとおり、権限設定では次が通る。
+**Bash の残りの抜け道は塞がない**（今は bash sandbox を入れない。のちに [ADR-0021](0021-bash-sandbox-per-session.md) で、`BANTO_BASH_SANDBOX=on` のときに塞ぐようにした）。上の表のとおり、権限設定では次が通る。
 
 - `python3` や `bun` などのスクリプト、`grep -r`、`cp` などで `.env*.local` を読む
 - worktree の外のファイルを読む・書く（`echo >`、`sed -i`、`git -C <外>` など）
@@ -58,7 +58,7 @@ Claude Code の権限設定（Agent SDK 0.3.347 / Claude Code 2.1.352）で何�
 ## Alternatives Considered
 
 - **systemd の sandbox**: 主人が重すぎると判断した
-- **Claude Code の bash sandbox（bubblewrap）を有効にする**: Bash の外への書き込みは本当に止まる。ただし、ホストに bubblewrap と socat を入れる必要がある（NixOS の設定は別リポジトリ）。ネットワークの許可リストが空から始まり、`gh`・`git push`・`bun install` の行き先を並べて持ち続ける必要がある。`.env*.local` の glob の deny は sandbox に効かず、実際のパスを run の始めに並べる必要もある。今回は見送り、要るようになったら次の段で検討する
+- **Claude Code の bash sandbox（bubblewrap）を有効にする**: Bash の外への書き込みは本当に止まる。ただし、ホストに bubblewrap と socat を入れる必要がある（NixOS の設定は別リポジトリ）。ネットワークの許可リストが空から始まり、`gh`・`git push`・`bun install` の行き先を並べて持ち続ける必要がある。`.env*.local` の glob の deny は sandbox に効かず、実際のパスを run の始めに並べる必要もある。今回は見送り、要るようになったら次の段で検討する（[ADR-0021](0021-bash-sandbox-per-session.md) で入れた）
 - **PreToolUse フックで Bash のコマンド文字列を調べて断る**: `python3 -c "open('.env.local')"` のような直書きは止まるが、文字列を組み立てれば抜けられる。気休めにしかならず、誤って断る操作も増えるので入れない
 - **権限を PreToolUse フック（SDK の `hooks`）だけで実装する**: ファイルの道具の範囲は Claude Code の設定が同じことをし、Bash の一部（`cat` など）や Grep / Glob にも効く。自前で書き直す理由が無い
 - **env_keys をスクリプトにする**: Bash で動かすと、手代が同じ権限で中身も読めてしまう。banto のプロセスで動く MCP の道具なら、返す形を banto が決められる
@@ -85,4 +85,5 @@ Claude Code の権限設定（Agent SDK 0.3.347 / Claude Code 2.1.352）で何�
 
 - [ADR-0005: 手代はスレッドごとに、指定したリポジトリの worktree で動く](0005-worker-runs-in-per-thread-worktree.md)
 - [ADR-0010: 番頭と手代の承認を auto モードにし、デプロイだけは道具の中で主人に尋ねる](0010-auto-permission-mode.md)
+- [ADR-0021: Bash を Claude Code の sandbox（bubblewrap）で動かし、番頭と手代に別々の設定を渡す](0021-bash-sandbox-per-session.md)
 - Claude Code の権限設定と sandbox: https://code.claude.com/docs/en/permissions 、https://code.claude.com/docs/en/sandboxing

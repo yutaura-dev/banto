@@ -61,4 +61,9 @@ describe("番頭の役割の文", () => {
     for (const attribute of attributes) expect(MAIN_INSTRUCTIONS).toContain(`${attribute}="`);
     for (const outcome of outcomes) expect(MAIN_INSTRUCTIONS).toContain(`${outcome}:`);
   });
+
+  it("レビューの一時の worktree は一時の場所に切り、主人の checkout の作業ツリーは書き換えないと書いている", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("mktemp -d");
+    expect(MAIN_INSTRUCTIONS).toContain("git pull");
+  });
 });

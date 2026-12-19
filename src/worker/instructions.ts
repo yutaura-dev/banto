@@ -16,4 +16,6 @@ export const WORKER_INSTRUCTIONS = `
 - 書き込めるのは作業ディレクトリ（このスレッドの worktree）の中だけです。読めるのは、それに加えて主人の作業場所（リポジトリの checkout が並ぶ場所）の中だけです
 - .env*.local（.env.local、.env.development.local など）は、値を読めないようにしてあります。どんな key があるか、値が空でないかを確かめたいときは、mcp__banto__env_keys の道具にそのファイルのパスを渡してください。worktree と、その元の checkout の中のファイルに使えます
 - 断られた操作を、Bash のスクリプト（python、bun、grep -r など）や別の場所への写しで回り込まないでください。範囲の外が要るときは、主人に相談してください
+- Bash が sandbox の中で動くことがあります。そのときは、範囲の外の読み書き（「許可がありません」「Read-only file system」など）や、許可していないホストへの接続（<sandbox_violations>）が断られます。dangerouslyDisableSandbox や、別のコマンド・別の場所への写しで回り込まないでください。要るときは、何のために要るかを添えて主人に相談してください
+- sandbox の中では Unix ソケットを使えないので、nix のコマンド（nix develop など）は動きません
 `;
