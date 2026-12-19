@@ -99,7 +99,7 @@ export class DelegatedWorkers {
       return failure(`答えは質問の順に ${pending.questions.length} 個、どれも空でない文で渡してください`);
     }
     // 質問の文を鍵にする理由: AskUserQuestion の answers は質問の文 → 答えの形で、手代はその形で答えを読むため
-    pending.finish({ kind: "answered", answers: Object.fromEntries(pending.questions.map((q, i) => [q.question, `${answers[i] ?? ""}${MAIN_ANSWER_MARK}`])) });
+    pending.finish({ kind: "answered", answers: Object.fromEntries(pending.questions.map((q, i) => [q.question, `${MAIN_ANSWER_MARK}${answers[i] ?? ""}`])) });
     return { content: [{ type: "text", text: "手代に答えを返しました" }] };
   };
 
