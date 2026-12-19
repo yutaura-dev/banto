@@ -732,7 +732,9 @@ async function shutdown(signal: string): Promise<void> {
     },
     SHUTDOWN_TIMINGS,
   );
-  console.log("banto stopped", { workers: result });
+  // 打ち切りを error にする理由: 終了コードは 0 のままなので、中断に応じない担当がいたことを journald の優先度で拾えるようにするため
+  if (result === "forced") console.error("banto stopped without waiting for some workers", { workers: result });
+  else console.log("banto stopped", { workers: result });
   process.exit(0);
 }
 

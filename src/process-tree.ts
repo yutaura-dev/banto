@@ -6,6 +6,8 @@ export type ProcessEntry = { pid: number; ppid: number; startTime: number };
 export type StopDescendantsOptions = {
   /** SIGTERM のあと、SIGKILL を送るまで待つ時間 */
   graceMs: number;
+  /** 待つあいだに、子孫が残っているかを確かめる間隔。みな終われば待ちを打ち切る */
+  pollMs?: number;
   readTable?: () => Promise<ProcessEntry[]>;
   kill?: (pid: number, signal: "SIGTERM" | "SIGKILL") => void;
   sleep?: (ms: number) => Promise<void>;
@@ -24,13 +26,18 @@ export function parseStat(line: string): ProcessEntry | undefined {
   return { pid, ppid, startTime };
 }
 
+/** 終わって親の回収を待つだけのプロセス。止める相手にも、待つ相手にも数えない */
+export function isZombie(line: string): boolean {
+  return line.slice(line.lastIndexOf(")") + 2, line.lastIndexOf(")") + 3) === "Z";
+}
+
 export async function readProcessTable(): Promise<ProcessEntry[]> {
   const names = await readdir("/proc");
   const entries = await Promise.all(
     names
       .filter((name) => /^\d+$/.test(name))
       // 読めないものを飛ばす理由: 一覧を取ってから読むまでに終わったプロセスは、stat が消えているため
-      .map((name) => readFile(`/proc/${name}/stat`, "utf8").then(parseStat, () => undefined)),
+      .map((name) => readFile(`/proc/${name}/stat`, "utf8").then((line) => (isZombie(line) ? undefined : parseStat(line)), () => undefined)),
   );
   return entries.filter((entry): entry is ProcessEntry => entry !== undefined);
 }
@@ -70,10 +77,17 @@ export async function stopDescendants(root: number, options: StopDescendantsOpti
   const targets = descendants(root, await readTable());
   if (targets.length === 0) return { terminated: 0, killed: 0 };
   for (const target of targets) send(target.pid, "SIGTERM");
-  await sleep(options.graceMs);
+  const pollMs = options.pollMs ?? 200;
+  const alive = async (): Promise<ProcessEntry[]> => {
+    const now = new Map((await readTable()).map((entry) => [entry.pid, entry.startTime]));
+    return targets.filter((target) => now.get(target.pid) === target.startTime);
+  };
+  for (let waited = 0; waited < options.graceMs; waited += pollMs) {
+    await sleep(Math.min(pollMs, options.graceMs - waited));
+    if ((await alive()).length === 0) break;
+  }
 
-  const now = new Map((await readTable()).map((entry) => [entry.pid, entry.startTime]));
-  const remaining = targets.filter((target) => now.get(target.pid) === target.startTime);
+  const remaining = await alive();
   for (const target of remaining) send(target.pid, "SIGKILL");
   return { terminated: targets.length, killed: remaining.length };
 }

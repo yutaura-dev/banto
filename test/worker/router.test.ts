@@ -1145,6 +1145,90 @@ describe("WorkerRouter", () => {
       expect(observed.filter((event) => event.event === "finished")).toHaveLength(1);
     });
 
+    it("止め始めたあとに枠が空いても、順番を待っていた主人の投稿では担当を動かさず、送り直すよう返す", async () => {
+      let finish: () => void = () => {};
+      const context = setup(() => new Promise((resolve) => (finish = () => resolve({ ok: true, result: "" }))), 1_000, undefined, undefined, { maxConcurrency: 1 });
+      const first = context.router.handle(message({ threadId: "thread-1" }));
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      const waiting = context.router.handle(message({ threadId: "thread-2" }));
+      await new Promise((resolve) => setTimeout(resolve, 1));
+
+      void context.router.shutdown();
+      finish();
+      await first;
+      await waiting;
+
+      expect(context.runs).toHaveLength(1);
+      expect(context.prepared).toHaveLength(1);
+      expect(context.journal.has("thread-2")).toBe(false);
+      const texts = context.replies.filter((reply) => reply.threadId === "thread-2").flatMap((reply) => reply.events);
+      expect(texts).toEqual([{ kind: "text", text: expect.stringContaining("再起動") }]);
+    });
+
+    it("止め始めたあとに枠が空いても、順番を待っていたチーフの依頼は作業場所を用意せず、記録を残して止まる", async () => {
+      let finish: () => void = () => {};
+      const context = setup(() => new Promise((resolve) => (finish = () => resolve({ ok: true, result: "" }))), 1_000, undefined, undefined, { maxConcurrency: 1 });
+      const first = context.router.handle(message({ threadId: "thread-1" }));
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      const { done } = context.router.delegate("thread-2", { org: "some-org", repo: "some-repo" }, "調べて") as { ok: true; done: Promise<void> };
+
+      void context.router.shutdown();
+      finish();
+      await first;
+      await done;
+
+      expect(context.runs).toHaveLength(1);
+      expect(context.prepared).toHaveLength(1);
+      expect(context.journal.has("thread-2")).toBe(true);
+      expect(context.observed.filter((event) => event.threadId === "thread-2")).toEqual([]);
+    });
+
+    it("止めるときに、作業場所を用意する git が止められて失敗したら、失敗として渡さず記録を残す", async () => {
+      const context = setup();
+      const prepare = context.router["deps"].workspaces.prepare;
+      context.router["deps"].workspaces.prepare = async (target, id) => {
+        void context.router.shutdown();
+        await prepare(target, id);
+        return { ok: false, error: "git was killed" };
+      };
+
+      const { done } = context.router.delegate("thread-2", { org: "some-org", repo: "some-repo" }, "調べて") as { ok: true; done: Promise<void> };
+      await done;
+
+      expect(context.journal.has("thread-2")).toBe(true);
+      expect(context.observed).toEqual([]);
+    });
+
+    it("止めるときに、作業場所を戻す git が止められて失敗したら、失敗として渡さず記録を残す", async () => {
+      const context = setup();
+      context.sessions.set("thread-1", { sessionId: "session-1", cwd: "/worktrees/x" });
+      context.delegatedTargets.set("thread-1", { org: "some-org", repo: "some-repo" });
+      context.router["deps"].workspaces.restore = async () => {
+        void context.router.shutdown();
+        return { ok: false, error: "git was killed" };
+      };
+
+      const result = context.router.continueDelegated("thread-1", "続けて");
+      if (result.ok) await result.done;
+
+      expect(context.journal.has("thread-1")).toBe(true);
+      expect(context.observed).toEqual([]);
+    });
+
+    it("中断した担当を、スレッドと段とともにログに出す", async () => {
+      const stopLogs: Record<string, unknown>[] = [];
+      const context = setup(stopsOnSignal);
+      context.router["deps"].stopLog = (fields) => void stopLogs.push(fields);
+      const handling = context.router.handle(message());
+      await new Promise((resolve) => setTimeout(resolve, 1));
+
+      void context.router.shutdown();
+      context.router.abortWorkers();
+      await handling;
+
+      expect(stopLogs).toEqual([{ event: "worker-aborted", threadId: "thread-1", stage: "work", sessionId: "session-new" }]);
+    });
+
     it("止める前は、担当に渡す止める合図は来ていない", async () => {
       let aborted: boolean | undefined;
       const { router } = setup(async (hooks) => {
@@ -1440,6 +1524,18 @@ describe("WorkerRouter の、チーフが頼んだ担当の PR のレビュー�
     await delegate(router);
 
     expect(reviews).toEqual([]);
+    expect(observed.filter(({ event }) => event === "finished")).toEqual([]);
+    expect(journal.get(THREAD)?.review).toMatchObject({ reviews: 0, fixing: false });
+  });
+
+  it("止めるときに PR を探す gh が止められて失敗したら、失敗として渡さず記録を残して止まる", async () => {
+    let routerRef: WorkerRouter | undefined;
+    const { reviewer } = fakeReviewer([], new Error("gh was killed"), undefined, false, () => void routerRef?.shutdown());
+    const { router, journal, observed } = setup(async () => ({ ok: true, result: "済みました" }), 1_000, undefined, reviewer);
+    routerRef = router;
+
+    await delegate(router);
+
     expect(observed.filter(({ event }) => event === "finished")).toEqual([]);
     expect(journal.get(THREAD)?.review).toMatchObject({ reviews: 0, fixing: false });
   });

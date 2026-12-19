@@ -130,6 +130,8 @@ export type WorkerRouterDeps = {
   reviewLog?: (event: ReviewLogEvent, fields: Record<string, unknown>) => void;
   /** 番頭の continue を受け付けたか、どの理由で断ったか。依頼の本文は渡さない */
   continueLog?: (fields: Record<string, unknown>) => void;
+  /** 止めるために担当を中断したことの記録。journald で、どの担当を中断したかを後から追えるようにする */
+  stopLog?: (fields: Record<string, unknown>) => void;
   /** レビューの段全体の期限。既定は REVIEW_STAGE_TIMEOUT_MS */
   reviewStageTimeoutMs?: number;
   now?: () => number;
@@ -229,8 +231,13 @@ export class WorkerRouter {
     // 始めるか続けるかをキューの中で決める理由: worktree を用意している間に届いた返信も、
     // 対応を保存したあとに同じスレッドの続きとして扱えるようにするため
     await this.deps.queue.run(message.threadId, async () => {
-      const plan = planRun(message, this.deps);
       const reply = new LazyReply(this.deps.conversation, message.threadId);
+      // 枠を待つあいだに止め始めたら記録を作らずに断る理由: 主人の依頼の文は記録に残らず、立ち上がり直したあとに渡し直せないため
+      if (this.stopping) {
+        reply.push({ kind: "text", text: RESTARTING });
+        return reply.finish();
+      }
+      const plan = planRun(message, this.deps);
       switch (plan.kind) {
         case "ignore":
           return;
@@ -426,7 +433,11 @@ export class WorkerRouter {
   }
 
   private async start(threadId: string, sessionId: string, target: RepoTarget, prompt: string, reply: LazyReply, record: RunRecord): Promise<RunEnd> {
+    // 枠を待つあいだに止め始めた依頼は、作業場所を用意せずに記録だけ残す。セッションが無いので、立ち上がり直したあとに止まったことをチーフに知らせ、チーフが頼み直す（ADR-0018）
+    if (this.stopping) return "cut-by-restart";
     const workspace = await this.deps.workspaces.prepare(target, sessionId);
+    // 止めるときの子の片付けで git が止められた失敗は、担当の失敗ではないので、上と同じく記録を残す（ADR-0031）
+    if (!workspace.ok && this.stopping) return "cut-by-restart";
     if (!workspace.ok) {
       // 伏字を通す理由: git の失敗の文は remote の URL をそのまま含み、スレッドと番頭に出るため
       const error = errorLine(workspace.error);
@@ -443,7 +454,9 @@ export class WorkerRouter {
   }
 
   private async resume(threadId: string, session: WorkerSession, prompt: string, reply: LazyReply, record: RunRecord): Promise<RunEnd> {
+    if (this.stopping) return this.cut(threadId);
     const restored = await this.deps.workspaces.restore(session.cwd);
+    if (!restored.ok && this.stopping) return this.cut(threadId);
     if (!restored.ok) {
       const error = errorLine(restored.error);
       reply.push({ kind: "text", text: `担当を動かせませんでした: ${error}` });
@@ -457,7 +470,9 @@ export class WorkerRouter {
   }
 
   private async continueReview(threadId: string, session: WorkerSession, reply: LazyReply, record: RunRecord, progress: ReviewProgress): Promise<RunEnd> {
+    if (this.stopping) return this.stopForRestart(threadId, record, progress);
     const restored = await this.deps.workspaces.restore(session.cwd);
+    if (!restored.ok && this.stopping) return this.stopForRestart(threadId, record, progress);
     if (!restored.ok) {
       return this.endStage(threadId, progress, new Set(), { reason: "restore-failed", error: `作業場所を戻せず、レビューを続けられませんでした: ${errorLine(restored.error)}` });
     }
@@ -528,6 +543,8 @@ export class WorkerRouter {
       try {
         pr = await reviewer.find(session.cwd, target);
       } catch (error) {
+        // 止めるときの子の片付けで gh が止められた失敗を、レビューの段の失敗としてチーフに渡さないため
+        if (this.stopping) return this.stopForRestart(threadId, record, progress);
         return end(progress, { reason: error instanceof PullRequestMismatchError ? "pr-mismatch" : "pr-lookup-failed", error: `PR を確かめられませんでした: ${errorMessage(error)}` });
       }
       // 探しているあいだに止める合図が来ていたら、レビューを始めない。ループの頭と同じ理由
@@ -538,6 +555,7 @@ export class WorkerRouter {
         try {
           pushed = await reviewer.pushed(session.cwd, target);
         } catch (error) {
+          if (this.stopping) return this.stopForRestart(threadId, record, progress);
           return end(progress, { reason: "pr-lookup-failed", error: `作業ブランチを push したかを確かめられませんでした: ${errorMessage(error)}` });
         }
         // push したのに PR が無いときを相談にする理由: PR を作り損ねたか別の場所に作った作業を、レビューを通さずに番頭が完了と受け取らないため。
@@ -702,6 +720,7 @@ export class WorkerRouter {
       .catch((error: unknown): WorkerOutcome => ({ ok: false, error: errorMessage(error) }));
     // 成功した run を切れたことにしない理由: 中断の合図より先に作業を終えていたら、その報告を捨てて同じ仕事を再開させないため
     const aborted = !outcome.ok && this.workerStopController.signal.aborted;
+    if (aborted) (this.deps.stopLog ?? ((fields) => console.warn("worker aborted for shutdown", fields)))({ event: "worker-aborted", threadId, stage, sessionId: run.sessionId });
     // 中断の失敗を出さない理由: 立ち上がり直したあとに再開するので、主人とチーフに担当の失敗と受け取らせないため
     if (!outcome.ok && !aborted) reply.push({ kind: "text", text: `担当が失敗しました: ${outcome.error}` });
     await reply.finish();

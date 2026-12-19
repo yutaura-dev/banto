@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { spawn } from "node:child_process";
-import { descendants, parseStat, readProcessTable, stopDescendants, type ProcessEntry } from "../src/process-tree";
+import { descendants, isZombie, parseStat, readProcessTable, stopDescendants, type ProcessEntry } from "../src/process-tree";
 
 const TABLE: ProcessEntry[] = [
   { pid: 1, ppid: 0, startTime: 1 },
@@ -36,6 +36,11 @@ describe("parseStat", () => {
     const stat = "4242 (npm exec (chrome) x) S 4200 4242 4242 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 987654 0 0";
 
     expect(parseStat(stat)).toEqual({ pid: 4242, ppid: 4200, startTime: 987654 });
+  });
+
+  it("終わって回収を待つだけのプロセスを見分ける", () => {
+    expect(isZombie("4242 (sleep) Z 4200 4242 4242 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 987654")).toBe(true);
+    expect(isZombie("4242 (a) Z) S 4200 4242 4242 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 987654")).toBe(false);
   });
 
   it("形の崩れた行は読まない", () => {
@@ -98,6 +103,22 @@ describe("stopDescendants", () => {
 
     expect(result).toEqual({ terminated: 0, killed: 0 });
     expect(slept).toBe(false);
+  });
+
+  it("SIGTERM のあと子孫がみな終われば、待ちを打ち切って SIGKILL を送らない", async () => {
+    const sent: string[] = [];
+    let reads = 0;
+    let slept = 0;
+    await stopDescendants(100, {
+      graceMs: 5_000,
+      pollMs: 100,
+      readTable: async () => (reads++ === 0 ? TABLE : TABLE.filter((entry) => ![101, 102, 103].includes(entry.pid))),
+      kill: (_pid, signal) => void sent.push(signal),
+      sleep: async (ms) => void (slept += ms),
+    });
+
+    expect(sent.filter((signal) => signal === "SIGKILL")).toEqual([]);
+    expect(slept).toBeLessThan(5_000);
   });
 
   it("実際に起こした孫のプロセスまで止める", async () => {
