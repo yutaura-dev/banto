@@ -53,7 +53,7 @@
 
 ### 基盤が守る線
 
-agent の定義に何を書いても越えられない上限を、基盤のコードに残す。定義に、ここに挙げたものを変える欄は置かない。定義の読み込みで、線を越えようとする欄（`permissionMode`、承認者、env の鍵など）は読まずに断り、主人に知らせる。
+agent の定義に何を書いても越えられない上限を、基盤のコードに残す。定義に、ここに挙げたものを変える欄は置かない。定義の読み込みで、線を越えようとする欄（`permissionMode`、承認者、env の鍵を名指しする欄、トークンの置き場所を名指しする欄など）は読まずに断り、主人に知らせる。
 
 今のコードのどこにある守りが、どの線になるかを仕分けた。
 
@@ -63,6 +63,7 @@ agent の定義に何を書いても越えられない上限を、基盤のコ�
 | 会話の場から受け付ける送り手は主人だけ | `acceptsMessage`（`src/worker/accept.ts`）と `MainInbox` の `trustedAuthorIds` | agent が何人になっても、会話の場から指示として受けるのは主人の投稿だけ。agent どうしの受け渡しは、会話の場を通さず基盤の中で行い、会話の場には記録として残す（ADR-0007 の一般化） |
 | 主人の文と、ほかの agent の文と、基盤の知らせを見分けて届ける | ターンを出どころごとに囲む（`src/worker/turn.ts`、`src/worker/agent.ts` の `workerPrompt`）。チーフの依頼と続きの依頼に印を付ける（`MAIN_DELEGATE_MARK`、`MAIN_CONTINUE_MARK`）。囲みの中の記号をエスケープする（ADR-0031） | 囲みを「主人」「agent（送り手の名前は基盤が付ける）」「基盤の知らせ」の三種にし、どの agent にも同じ形で届ける。送り手の名前を、送る側の agent が名乗れないようにする |
 | 秘匿値を読ませない | 担当の env から `BANTO_`・`SLACK_` と API の鍵を外す（`src/worker/env.ts`）。`.env*.local` の Read・Edit の deny（`SECRET_ENV_FILE_DENY_RULES`）と、sandbox の denyRead（`src/worker/bash-sandbox.ts`）。チーフは env ファイルの置き場所を読めない（`mainPermissionSettings`）。`env_keys` は値を返さない（`src/worker/env-keys.ts`） | どの agent にも、自分の app のトークンを含めて秘匿値を見せない。定義には秘匿値を書かず、参照（鍵の名前）だけを書く |
+| agent は自分の app でしか話せない | 今は app が一つで、トークンは env の `BANTO_SLACK_BOT_TOKEN` / `BANTO_SLACK_APP_TOKEN` の 1 組（ADR-0008）。チーフも担当もトークンを読めない（`src/worker/env.ts`、`mainPermissionSettings`） | 基盤は、agent のトークンを定義に書かれた鍵やパスからではなく、agent の `id` から決まった名前（例: `BANTO_AGENT_<ID>_SLACK_BOT_TOKEN`、または `<トークンの置き場所>/<id>/`）で読む。定義にトークンの鍵やパスを書く欄は置かない。管理用の banto の app のトークンと、ほかの agent の `id` のトークンは、どの agent にも結ばない。`id` は基盤が決めた形（小文字の英数字とハイフン）に限り、管理用の app の名前と同じ `id`、すでにほかの定義が使っている `id` は断る。定義の `id` を変えることは、新しい agent を雇うことと同じに扱い、主人のカードを通す（未決 3） |
 | 主人のカードを通らずに権限を広げない | `change_settings` は許可リストの鍵だけを、毎回カードで差分を見せてから書く（`src/main/settings-tool.ts`、`src/settings.ts` の `SETTING_KEYS`）。`BANTO_WORKER_ALLOWED_ORGS`・`BANTO_DEPLOY_REPO`・`BANTO_BASH_SANDBOX` は env ファイルだけ（ADR-0033） | 定義の変更のうち権限を広げるもの（道具・チャンネル・作業してよいリポジトリ・頼める相手・読める場所を増やす）は、主人のカードを通らないと効かない（未決 3）。信頼の範囲を決める鍵は、今までどおり env ファイルにだけ置く |
 | 書ける範囲の上限 | 担当の書き込みは自分の worktree だけ（`workerPermissionSettings`、`workerSandboxSettings`）。チーフは state・監督役・env・unit・主人の checkout に書けない（`stateWriteDenyRules`、`mainSandboxSettings`） | どの agent も、自分の作業場所と、定義で許した置き場所（画像・人格など）のほかには書けない。基盤の state・監督役・env ファイル・unit・定義の置き場所は、基盤の道具（承認を通る道）でしか書けない |
 | auto モードと分類器 | `permissionMode: "auto"` を明示（`src/main/session.ts`、`src/worker/agent.ts`。ADR-0010） | 定義から permission mode を変えられない。`bypassPermissions` などに広げる欄を置かない |
@@ -117,7 +118,7 @@ agent の定義に何を書いても越えられない上限を、基盤のコ�
 - `id`（定義の中で agent を指す名前。ファイル名と同じ）
 - `display_name`、`icon_emoji`、人格の文（今の人格ファイル）
 - 役割の文（別のファイルにするか、本文に続けるか）
-- Slack app の参照（トークンの値ではなく、どの鍵から読むか）
+- Slack app（トークンの値も鍵の名前も書かない。基盤が `id` から決まった名前で読む。基盤が守る線の「agent は自分の app でしか話せない」）
 - 話せるチャンネル（受け付けるチャンネルと投稿するチャンネル。ID の値ではなく参照）
 - 持つ基盤の道具（`delegate`・`post_image`・`deploy` など）と、外す Claude Code の道具
 - 使える skill
@@ -134,9 +135,9 @@ agent の定義に何を書いても越えられない上限を、基盤のコ�
 
 秘匿値（各 app のトークン）の置き場所:
 
-- **i. 今の env ファイル（`~/.config/banto/env`）に、agent ごとの鍵で置く**。定義には鍵の名前だけを書く。今の仕組みのまま足せる。agent が増えると env ファイルが長くなり、鍵の名前の決まりが要る
-- **ii. agent ごとのトークンのファイルを、banto だけが読める場所に置く**（主人の Nix の構成の秘匿値の仕組みで置くなど）。定義にはファイルの名前だけを書く。agent ごとに入れ替えやすい。置き場所を、どの agent の sandbox からも読めないようにする必要がある
-- どちらでも、定義には値を書かない。トークンを読むのは基盤だけで、agent には見せない（基盤が守る線）
+- **i. 今の env ファイル（`~/.config/banto/env`）に、agent ごとの鍵で置く**。鍵の名前は `id` から基盤が決める（`BANTO_AGENT_<ID>_SLACK_BOT_TOKEN` など）。定義には鍵の名前も書かない。今の仕組みのまま足せる。agent が増えると env ファイルが長くなる
+- **ii. agent ごとのトークンのファイルを、banto だけが読める場所に置く**（主人の Nix の構成の秘匿値の仕組みで置くなど）。ファイルの場所は `id` から基盤が決める（`<置き場所>/<id>/` など）。定義には場所を書かない。agent ごとに入れ替えやすい。置き場所を、どの agent の sandbox からも読めないようにする必要がある
+- どちらでも、定義には値も参照も書かない。定義が任意の鍵やパスを指せると、定義を書き換えるだけで、管理用の app（承認のカードを出す app）やほかの agent の名前で投稿できてしまうため。トークンを読むのは基盤だけで、agent には見せない（基盤が守る線）
 
 ### 3. 定義を変える道
 
