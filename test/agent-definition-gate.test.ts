@@ -214,15 +214,32 @@ describe("覚えた定義から変わったとき", () => {
     expect(changed.asked).toHaveLength(1);
   });
 
-  it("カードを出したあとに中身が変わっていたら、許されても新しい中身は効かせない", async () => {
-    const widened = { ...DEVELOPER, repos: ["*"], tools: { banto: ["env_keys"], disallow: [] }, delegatesTo: ["chief"] };
-    const { deps, warnings } = setup({ definitions: { developer: widened }, reload: { developer: { ...widened, skills: ["lint"] } } });
+  it("カードを出したあとに中身が変わっていたら、許しは新しい中身に及ばず、#main に知らせて新しい中身でカードを出し直す", async () => {
+    const widened = { ...DEVELOPER, delegatesTo: ["chief"] };
+    const changed = { ...widened, skills: ["lint"] };
+    const { deps, asked, notices } = setup({ definitions: { developer: widened }, reload: { developer: changed } });
 
     await (await DefinitionGate.open(deps)).review();
 
+    expect(notices.some((notice) => notice.text.includes("変わっていた"))).toBe(true);
+    expect(asked).toHaveLength(2);
+    expect(Object.keys(asked[1]?.input.changes as object).sort()).toEqual(["delegates_to", "skills"]);
+    const stored = JSON.parse(await readFile(storePath, "utf8"));
+    expect(stored.agents.developer.fields.skills).toEqual(["lint"]);
+  });
+
+  it("許したあとに定義を読み直せなければ、効かせずに #main に知らせる", async () => {
+    const { deps, asked, notices } = setup({ definitions: { developer: { ...DEVELOPER, delegatesTo: ["chief"] } } });
+    deps.reload = async () => {
+      throw new Error("読めません");
+    };
+
+    await (await DefinitionGate.open(deps)).review();
+
+    expect(asked).toHaveLength(1);
+    expect(notices.some((notice) => notice.text.includes("読めません"))).toBe(true);
     const stored = JSON.parse(await readFile(storePath, "utf8"));
     expect(stored.agents.developer.fields.delegates_to).toEqual([]);
-    expect(warnings.some((message) => message.includes("changed after the owner was asked"))).toBe(true);
   });
 
   it("線を越える欄は断って前の値のまま動き、#main への知らせは同じ中身で一度だけにする", async () => {

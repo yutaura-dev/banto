@@ -317,8 +317,14 @@ export class DefinitionGate {
       case "allow": {
         // 1 本ずつにする理由: 読み直しと引き当ての await のあいだに、ほかの agent の許しの記録と書き込みが重ならないようにするため
         const applied = this.applying.then(() => this.applyApproved(id, hash));
-        this.applying = applied.catch(() => {});
-        return applied;
+        this.applying = applied.then(
+          () => {},
+          () => {},
+        );
+        const result = await applied;
+        // 出し直しを 1 本ずつの鎖の外で行う理由: 鎖の中で尋ねると、許されたときに自分の終わりを待つことになるため
+        if (result.kind === "changed") await this.askToWiden(result.current, this.delegationGraph([result.current]));
+        return;
       }
       case "deny":
         this.data.denied[id] = hash;
@@ -335,23 +341,35 @@ export class DefinitionGate {
    * 許された中身を覚える。カードは中身（hash）に結ぶ: 定義を読み直し、チャンネルも引き当て直して、同じ中身のときだけ効かせる。
    * カードを出したあとに定義やチャンネルが変わっていたら、許しは新しい中身には及ばない
    */
-  private async applyApproved(id: AgentId, hash: string): Promise<void> {
+  private async applyApproved(id: AgentId, hash: string): Promise<{ kind: "applied" | "failed" } | { kind: "changed"; current: Inspected }> {
     let current: Inspected;
     try {
       current = this.inspect(id, await this.deps.reload(id), await this.lookupChannels());
     } catch (error) {
       this.deps.warn("reloading the agent definition after approval failed; the approval is not applied", { id, error: errorText(error) });
-      return;
+      // 知らせる理由: 主人は許したつもりでいるので、効いていないことを見えるようにするため。次に立ち上がったときにもう一度尋ねる
+      await this.tell(id, `${this.deps.labels[id]}の定義の変更は許されましたが、定義を読み直せなかったので効かせていません（${errorText(error)}）。前の値のまま動き、次に立ち上がったときにもう一度尋ねます。`);
+      return { kind: "failed" };
     }
     if (fieldsHash(current.fields) !== hash) {
       this.deps.warn("agent definition changed after the owner was asked; the approval does not cover the new content", { id });
-      return;
+      await this.tell(id, `${this.label(current.definition)}の定義が、カードを出したあとに変わっていたので（チャンネルの引き当ての結果が変わった場合を含む）、許しは新しい中身には及ばず、効かせていません。広げる変更が残っていれば、新しい中身でカードを出し直します。`);
+      return { kind: "changed", current };
     }
     const record = (this.data.agents[id] ??= { fields: {}, sources: {} });
     this.remember(record, current.fields);
     delete this.data.denied[id];
     await this.deps.store.save(this.data);
     await this.deps.onApplied?.(id);
+    return { kind: "applied" };
+  }
+
+  private async tell(id: AgentId, text: string): Promise<void> {
+    try {
+      await this.deps.notify(id, text);
+    } catch (error) {
+      this.deps.warn("notifying about the agent definition approval failed", { id, error: errorText(error) });
+    }
   }
 
   private cardInput(definition: AgentDefinition, record: AgentRecord | undefined, ask: PermissionFields, hash: string, graph: Record<string, readonly string[]>): Record<string, unknown> {
