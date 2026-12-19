@@ -44,15 +44,23 @@ const BRANCH_NAME = /^[A-Za-z0-9._/-]+$/;
 // 比べる項目の数と、1 つのファイルの大きさの上限。超えるものは、走査を期限の中に収めるため、違うものとして扱う
 const MAX_COMPARED_ENTRIES = 20_000;
 const MAX_CONFIG_FILE_BYTES = 8 * 1024 * 1024;
-// 作業場所の外でも、手代が書けず中身の変わらない場所。nix の build の結果（./result）や direnv がここを指す
-const READ_ONLY_STORES = ["/nix/store/"];
+// nix の build が作業場所の根に置く、/nix/store を指す結果の名前
+const NIX_RESULT_LINK = /^result(-[A-Za-z0-9._+-]+)?$/;
+const NIX_STORE = "/nix/store/";
+/**
+ * 既定のブランチに無ければ辿らない、道具が作る . で始まるディレクトリ。
+ * 名前で並べる理由: 辿ると走査が長引き、道具の中身の CLAUDE.md で手代が起動できなくなる一方、
+ * . で始まるディレクトリをまとめて外すと、手代が足したディレクトリの下の設定まで比べなくなるため
+ */
+const TOOL_DIRECTORIES = new Set([".venv", ".direnv", ".cache", ".next", ".nuxt", ".turbo", ".svelte-kit", ".terraform", ".gradle", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".parcel-cache"]);
 
 /**
  * Claude Code がプロジェクト設定として読むパスか。リポジトリの根からの / 区切りの相対パスで渡す。
  * .claude/ はまるごと比べる理由: hooks・skills・agents・commands・rules など、読むものは Claude Code の版で増えていくため。
  * settings.local.json を外す理由: 手代のセッションは local を読まず（agent.ts の settingSources）、.worktreeinclude で写されうるため。
  * .claude の外の node_modules の下を外す理由: 依存の中身で、含めると依存を入れただけで既定のブランチと違ってしまうため。
- * . で始まるディレクトリ（.github など）は外さない。追跡されていて、その下のファイルに触れたときに CLAUDE.md が読まれうるため
+ * . で始まるディレクトリ（.github など）は外さない。その下のファイルに触れたときに CLAUDE.md が読まれうるため。
+ * ただし作業場所の走査は、既定のブランチに無い道具のディレクトリ（TOOL_DIRECTORIES）を辿らない
  */
 export function isProjectConfigPath(path: string): boolean {
   const parts = path.split("/");
@@ -275,7 +283,7 @@ async function readWorktreeConfig(cwd: string, deadline: number, trackedDirs: Re
   };
   const visit = async (path: string, isLink: boolean): Promise<void> => {
     if (isProjectConfigPath(path)) return record(path);
-    if (isLink && (await linksToUnwalkedDirectory(root, path, inside))) config.escaping.push(path);
+    if (isLink && (await linksToUnwalkedDirectory(root, path, inside, trackedDirs, deadline))) config.escaping.push(path);
   };
   await walk(root, "", { everything: false, trackedDirs }, visit, deadline);
   for (let index = 0; index < links.length; index++) {
@@ -316,21 +324,56 @@ async function nextHop(root: string, link: string): Promise<string | typeof UNRE
   return parent === undefined ? undefined : join(parent, basename(pointed));
 }
 
-/** 設定でない symlink が、走査しないディレクトリ（作業場所の外、node_modules や .git の下）を指すか */
-async function linksToUnwalkedDirectory(root: string, link: string, inside: (absolute: string) => string | undefined): Promise<boolean> {
+/**
+ * 設定でない symlink が、走査しないディレクトリ（作業場所の外、node_modules・.git・既定のブランチに無い道具のディレクトリの下）を指すか。
+ * 指していれば、その下の CLAUDE.md を比べられないので違いとして扱う。
+ * 例外は根の nix の結果（result → /nix/store）で、行き先に設定の形のファイルが無いと確かめたときだけ許す
+ */
+async function linksToUnwalkedDirectory(
+  root: string,
+  link: string,
+  inside: (absolute: string) => string | undefined,
+  trackedDirs: ReadonlySet<string>,
+  deadline: number,
+): Promise<boolean> {
   const resolved = await realpath(join(root, link)).catch(() => undefined);
-  if (resolved === undefined || READ_ONLY_STORES.some((store) => resolved.startsWith(store))) return false;
+  if (resolved === undefined) return false;
   const isDirectory = await lstat(resolved).then((stats) => stats.isDirectory(), () => false);
   if (!isDirectory) return false;
+  if (resolved.startsWith(NIX_STORE) && NIX_RESULT_LINK.test(link)) return containsConfigShapedPath(resolved, deadline);
   const target = inside(resolved);
-  return target === undefined || target.split("/").some(skippedDirectory);
+  return target === undefined || isUnwalkedPath(target, trackedDirs);
+}
+
+async function containsConfigShapedPath(dir: string, deadline: number): Promise<boolean> {
+  let found = false;
+  await walk(dir, "", { everything: true, trackedDirs: new Set() }, async (path) => {
+    const parts = path.split("/");
+    if (parts.includes(".claude") || parts.at(-1) === "CLAUDE.md" || parts.at(-1) === "CLAUDE.local.md") found = true;
+  }, deadline);
+  return found;
+}
+
+/** 作業場所の走査が辿らないディレクトリか。dir はそのディレクトリのパス（root からの相対） */
+function isUnwalkedDirectory(dir: string, trackedDirs: ReadonlySet<string>): boolean {
+  const name = dir.slice(dir.lastIndexOf("/") + 1);
+  return skippedDirectory(name) || (TOOL_DIRECTORIES.has(name) && !trackedDirs.has(dir));
+}
+
+/** path の途中に、作業場所の走査が辿らないディレクトリがあるか。.claude の下は辿るので、そこで見るのをやめる */
+function isUnwalkedPath(path: string, trackedDirs: ReadonlySet<string>): boolean {
+  const parts = path.split("/");
+  for (let index = 0; index < parts.length; index++) {
+    if (parts[index] === ".claude") return false;
+    if (isUnwalkedDirectory(parts.slice(0, index + 1).join("/"), trackedDirs)) return true;
+  }
+  return false;
 }
 
 /**
  * dir の下のファイルと symlink を、root からの相対パスで visit に渡す。.git は辿らない。symlink の先は辿らない。
- * everything でなければ、.claude の外の node_modules（isProjectConfigPath と同じ線引き）と、既定のブランチに無い . で始まるディレクトリも辿らない。
- * 既定のブランチに無い . で始まるディレクトリを辿らない理由: .venv や .direnv のように道具が作る大きなディレクトリで、走査が期限を超えたり、
- * 道具の中身の CLAUDE.md で手代が起動できなくなったりするため。deadline を過ぎたら投げる
+ * everything でなければ、.claude の外の node_modules（isProjectConfigPath と同じ線引き）と、既定のブランチに無い道具のディレクトリ（TOOL_DIRECTORIES）も辿らない。
+ * deadline を過ぎたら投げる
  */
 async function walk(
   root: string,
@@ -357,7 +400,7 @@ async function walk(
     }
     if (entry.name === ".git") continue;
     const inside = insideClaude || entry.name === ".claude";
-    if (!scope.everything && !inside && (skippedDirectory(entry.name) || (entry.name.startsWith(".") && !scope.trackedDirs.has(path)))) continue;
+    if (!scope.everything && !inside && isUnwalkedDirectory(path, scope.trackedDirs)) continue;
     await walk(root, path, scope, visit, deadline, inside);
   }
 }

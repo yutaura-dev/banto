@@ -284,6 +284,36 @@ describe("createProjectConfigGuard", () => {
     expect(await guard()(cwd)).toEqual({ ok: true });
   });
 
+  it("既定のブランチに .claude が無くても、作業場所に足した .claude/settings.json は止める", async () => {
+    await rm(join(seed, ".claude"), { recursive: true });
+    await pushToDefault({});
+    const cwd = await worktreeFrom("origin/main");
+    await put(cwd, ".claude/settings.json", SETTINGS);
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain(".claude/settings.json");
+  });
+
+  it("既定のブランチに無い . で始まるディレクトリでも、道具の名前でなければ下の CLAUDE.md を比べる", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    await put(cwd, ".notes/CLAUDE.md", "# 足した指示\n");
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain(".notes/CLAUDE.md");
+  });
+
+  it("辿らない道具のディレクトリを指す symlink は止める", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    await put(cwd, ".venv/lib/CLAUDE.md", "# 道具の中の指示\n");
+    await symlink(".venv/lib", join(cwd, "docs"));
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain("docs");
+  });
+
   it("途中に .. を含む symlink の設定は、行き先を字面で決められないので止める", async () => {
     const cwd = await worktreeFrom("origin/main");
     await rm(join(cwd, "CLAUDE.md"));
