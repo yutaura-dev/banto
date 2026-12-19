@@ -19,8 +19,8 @@ export type ReviewProgress = {
   reviews: number;
   fixes: number;
   fixing: boolean;
-  /** 段に入った時刻（ミリ秒）。段全体の期限を再起動をまたいで測る。前の版の記録には無い */
-  startedAt?: number;
+  /** 段に入った時刻（ミリ秒）。段全体の期限を再起動をまたいで測る */
+  startedAt: number;
   pr?: PullRequestRef;
   verdict?: ReviewVerdict;
   files?: string[];
@@ -156,7 +156,7 @@ function isRunRecord(value: unknown): value is RunRecord {
 
 function readReviewProgress(value: unknown): ReviewProgress | undefined {
   const { report, reviews, fixes, fixing, startedAt, pr, verdict, files, alerts, sensitiveFixPaths } = (value ?? {}) as Record<string, unknown>;
-  if (typeof report !== "string" || !isCount(reviews) || !isCount(fixes) || typeof fixing !== "boolean") return undefined;
+  if (typeof report !== "string" || !isCount(reviews) || !isCount(fixes) || typeof fixing !== "boolean" || !isCount(startedAt)) return undefined;
   const parsedPr = isPullRequestRef(pr) ? { number: pr.number, url: pr.url, headSha: pr.headSha } : undefined;
   const parsedVerdict = verdict === undefined ? undefined : parseVerdict(verdict);
   return {
@@ -164,7 +164,7 @@ function readReviewProgress(value: unknown): ReviewProgress | undefined {
     reviews,
     fixes,
     fixing,
-    ...(isCount(startedAt) ? { startedAt } : {}),
+    startedAt,
     ...(parsedPr === undefined ? {} : { pr: parsedPr }),
     ...(parsedVerdict === undefined ? {} : { verdict: parsedVerdict }),
     ...(isStrings(files) ? { files } : {}),

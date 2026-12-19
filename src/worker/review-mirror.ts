@@ -2,10 +2,9 @@ import { randomBytes } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, readdir, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { bareRepo, GitExitError, GitTimeoutError, LOCAL_GIT_TIMEOUT_MS, type Git } from "../git";
-import { assertPullRequestNumber, GH_TIMEOUT_MS } from "./pull-request";
+import { errorMessage } from "./error-message";
+import { assertPullRequestNumber, GH_TIMEOUT_MS, parsePullRequestUrl } from "./pull-request";
 import type { PullRequestRef } from "./review";
-
-const PR_URL = /^https:\/\/github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/pull\/(\d+)$/;
 
 /**
  * まだ何も取れていない mirror の fetch の期限。
@@ -90,8 +89,8 @@ export function onReviewMirror<T>(mirror: string, task: () => Promise<T>, signal
  */
 export async function syncReviewMirror(root: string, pr: PullRequestRef, git: Git, options: ReviewMirrorOptions = {}): Promise<string> {
   assertPullRequestNumber(pr.number);
-  const [, owner, name] = PR_URL.exec(pr.url) ?? [];
-  if (owner === undefined || name === undefined || owner.startsWith(".") || name.startsWith(".")) throw new Error(`PR の URL の形を読めませんでした: ${pr.url}`);
+  const { owner, name } = parsePullRequestUrl(pr.url) ?? {};
+  if (owner === undefined || name === undefined) throw new Error(`PR の URL の形を読めませんでした: ${pr.url}`);
   const mirror = join(root, owner, `${name}.git`);
   const url = (options.originUrl ?? githubOriginUrl)(owner, name);
   return onReviewMirror(mirror, () => sync(root, mirror, url, pr, git, options.now ?? Date.now, options.signal), options.signal);
@@ -106,7 +105,7 @@ async function sync(root: string, mirror: string, url: string, pr: PullRequestRe
   await removeAbandonedCreations(mirror);
   const broken = await brokenMirrorReason(mirror, git, local);
   if (broken === undefined) {
-    // 毎回設定し直す理由: 前の版の banto が主人の checkout から写した URL や、書き換えられた URL を使い続けないため
+    // 毎回設定し直す理由: 書き換えられた URL を使い続けず、確かめた PR の URL から組み立てた URL で取るため
     await git(["config", "remote.origin.url", url], local);
   } else {
     if (broken !== MISSING) console.warn("review mirror recreated", { mirror, reason: broken });
@@ -126,7 +125,7 @@ async function sync(root: string, mirror: string, url: string, pr: PullRequestRe
     // 止める合図で切れたものは覚えない理由: repo の側の問題ではなく、立ち上げ直したあとすぐ取り直してよいため
     if (first && !signal?.aborted) {
       const elapsedMs = now() - fetchStartedAt;
-      const reason = error instanceof Error ? error.message : String(error);
+      const reason = errorMessage(error);
       const remembered = error instanceof GitTimeoutError || elapsedMs > MIRROR_FIRST_FETCH_SLOW_FAILURE_MS;
       if (remembered) failedFirstFetches.set(mirror, { at: now(), reason });
       console.warn("review mirror: first fetch failed", { mirror, elapsedMs, remembered, reason });

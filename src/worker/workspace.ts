@@ -1,6 +1,7 @@
 import { copyFile, mkdir, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { checkoutRepo, createGit, linkedWorktreeRepo, type Git, type GitRepo } from "../git";
+import { errorMessage } from "./error-message";
 import type { RepoTarget } from "./target";
 
 export type WorkspaceResult = { ok: true; cwd: string } | { ok: false; error: string };
@@ -155,10 +156,6 @@ export class WorkspacePreparer {
       await copyFile(join(checkout, path), join(worktree, path));
     }
   }
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 async function isDirectory(path: string): Promise<boolean> {

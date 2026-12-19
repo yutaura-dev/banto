@@ -174,18 +174,6 @@ describe("cleanupReviewLeftovers", () => {
     expect(removed).toBe(2);
     expect(await readdir(root)).toEqual([]);
   });
-
-  it("前の版が残した、主人の checkout から切り出した置き場所も、その checkout の登録まで片付ける", async () => {
-    const dir = join(root, "review-old");
-    await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, "source"), worker);
-    await git(worker, "worktree", "add", "--quiet", "--detach", join(dir, "checkout"), head);
-
-    await cleanupReviewLeftovers(await listReviewLeftovers(root), run);
-
-    expect(await readdir(root)).toEqual([]);
-    expect((await git(worker, "worktree", "list", "--porcelain")).split("\n").filter((line) => line.startsWith("worktree "))).toHaveLength(1);
-  });
 });
 
 describe("installedPluginPath", () => {

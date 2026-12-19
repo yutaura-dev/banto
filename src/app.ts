@@ -232,7 +232,7 @@ const reviewPullRequest = createReviewRunner({
   query: query as unknown as ReviewQuery,
   claudeExecutable: config.claudeExecutable,
   workspaces: {
-    create: async (_cwd, pr, signal) =>
+    create: async (pr, signal) =>
       createReviewWorkspace(config.reviewsRoot, await syncReviewMirror(config.reviewMirrorsRoot, pr, git, signal === undefined ? {} : { signal }), pr.headSha, git),
     remove: (dir) => removeReviewWorkspace(dir, git),
   },

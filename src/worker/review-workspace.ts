@@ -1,6 +1,6 @@
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { bareRepo, checkoutRepo, type Git, type GitRepo } from "../git";
+import { bareRepo, type Git } from "../git";
 import { GH_TIMEOUT_MS } from "./pull-request";
 
 /**
@@ -64,16 +64,10 @@ export async function removeReviewWorkspace(dir: string, git: Git): Promise<void
     await rm(dir, { recursive: true, force: true });
     if (source === undefined) return;
     // remove ではなく prune にする理由: ディレクトリはもう消したので、残った登録だけを片付ければよいため
-    await git(["worktree", "prune"], { cwd: source, repo: await leftoverSourceRepo(source), timeout: GH_TIMEOUT_MS });
+    await git(["worktree", "prune"], { cwd: source, repo: bareRepo(source), timeout: GH_TIMEOUT_MS });
   } catch (error) {
     console.warn("removing review workspace failed", { dir, error });
   }
-}
-
-/** 前の版の banto は、主人の作業場所の checkout から切り出していた。その置き場所が残っていても、元の登録を片付けられるようにする */
-async function leftoverSourceRepo(source: string): Promise<GitRepo> {
-  const isCheckout = await stat(join(source, ".git")).then((s) => s.isDirectory(), () => false);
-  return isCheckout ? checkoutRepo(source) : bareRepo(source);
 }
 
 /**

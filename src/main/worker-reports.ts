@@ -1,4 +1,4 @@
-import { errorLine, escalationReasons, findingLine, needsFix, oneLine, type ReviewReport } from "../worker/review";
+import { errorLine, escalationReasons, findingLine, oneLine, reviewOutcome, type ReviewReport } from "../worker/review";
 import { MAIN_ANSWER_MARK, visibleText, type QuestionOutcome, type QuestionRequest, type WorkerQuestion } from "../worker/question";
 import type { QuestionDesk, WorkerObserver } from "../worker/router";
 import { escape } from "./prompt";
@@ -156,11 +156,13 @@ function report(threadId: string, status: "done" | "failed" | "interrupted", bod
 }
 
 function formatReview(review: ReviewReport): string {
-  const outcome = review.error !== undefined ? "failed" : review.verdict !== undefined && needsFix(review.verdict) ? "unresolved" : "passed";
+  const outcome = reviewOutcome(review);
   const reasons = escalationReasons(review);
   const attributes = [
-    // head を載せる理由: 番頭が gh pr merge --match-head-commit に、レビューした SHA そのものを使えるようにするため
-    ...(review.pr === undefined ? [] : [`pr="${escape(review.pr.url)}"`, `head="${escape(review.pr.headSha)}"`]),
+    ...(review.pr === undefined ? [] : [`pr="${escape(review.pr.url)}"`]),
+    // head を載せる理由: 番頭が gh pr merge --match-head-commit に、レビューした SHA そのものを使えるようにするため。
+    // 失敗では載せない理由: 失敗した回の pr は、まだレビューしていない新しい head を指していることがあるため
+    ...(review.pr === undefined || outcome === "failed" ? [] : [`head="${escape(review.pr.headSha)}"`]),
     ...(review.verdict === undefined ? [] : [`temperature="${escape(review.verdict.temperature)}"`]),
     `rounds="${review.rounds}"`,
     `fixes="${review.fixes}"`,

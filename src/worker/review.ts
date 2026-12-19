@@ -21,7 +21,7 @@ export type PullRequestRef = { number: number; url: string; headSha: string };
 /**
  * レビューの段を終えられなかった理由の決まったコード。journald で数えて、どこで止まりやすいかを追えるようにする。
  * レビュー役の 1 回: checkout-failed・materials-failed・plugin-missing・timeout・aborted・skill-not-used・not-structured・reviewer-error・api-key。
- * 段: no-target・pr-lookup-failed・pr-mismatch・pr-missing・no-pr・fix-failed・restore-failed・stage-timeout
+ * 段: no-target・pr-lookup-failed・pr-mismatch・pr-missing・no-pr・fix-failed・restore-failed・stage-timeout・resume-limit
  */
 export type ReviewFailureReason =
   | "checkout-failed"
@@ -40,7 +40,8 @@ export type ReviewFailureReason =
   | "no-pr"
   | "fix-failed"
   | "restore-failed"
-  | "stage-timeout";
+  | "stage-timeout"
+  | "resume-limit";
 
 /**
  * レビュー役の 1 回の結果。files は PR の diff にあるファイル、alerts は banto が差分から見つけた相談の理由、
@@ -130,7 +131,7 @@ export const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
  */
 export const SENSITIVE_SEGMENT_PATTERNS: readonly RegExp[] = [/^\./, /^(CLAUDE|AGENTS)\.md$/i];
 
-const FIX_SEVERITIES: ReadonlySet<Severity> = new Set(["Critical", "High", "Medium"]);
+export const FIX_SEVERITIES: ReadonlySet<Severity> = new Set(["Critical", "High", "Medium"]);
 const ESCALATE_SEVERITIES: ReadonlySet<Severity> = new Set(["Critical", "High"]);
 
 const REVIEW_FAILED_REASON = "banto のレビューを終えられなかったので、番頭だけで判断せず、主人に相談してください";
@@ -157,6 +158,14 @@ export function temperatureOf(findings: readonly ReviewFinding[]): Temperature {
 
 export function needsFix(verdict: ReviewVerdict): boolean {
   return verdict.findings.some((finding) => FIX_SEVERITIES.has(finding.severity));
+}
+
+/** レビューの段の終わり方。failed は段を終えられなかった、unresolved は直すべき指摘が残った、passed はそれ以外 */
+export type StageOutcome = "failed" | "unresolved" | "passed";
+
+export function reviewOutcome(review: Pick<ReviewReport, "verdict" | "error">): StageOutcome {
+  if (review.error !== undefined) return "failed";
+  return review.verdict !== undefined && needsFix(review.verdict) ? "unresolved" : "passed";
 }
 
 /** 差分から、レビュー役の判断に関係なく主人に相談する理由を挙げる（ADR-0026） */

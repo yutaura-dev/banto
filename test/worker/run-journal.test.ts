@@ -96,14 +96,24 @@ describe("FileRunJournal", () => {
     expect(reopened.list()).toEqual([{ threadId: "slack:C:1", origin: "delegate", resumes: 0, target: { org: "o", repo: "r" }, review }]);
   });
 
-  it("head の SHA が無い古い PR の記録は、PR を捨てて読む", async () => {
+  it("head の SHA が無い PR の記録は、PR を捨てて読む", async () => {
     const path = join(await tempDir(), "worker-runs.json");
-    const review = { report: "r", reviews: 1, fixes: 0, fixing: false, pr: { number: 12, url: "https://github.com/o/r/pull/12" } };
+    const review = { report: "r", reviews: 1, fixes: 0, fixing: false, startedAt: 0, pr: { number: 12, url: "https://github.com/o/r/pull/12" } };
     await writeFile(path, JSON.stringify([{ threadId: "slack:C:1", origin: "delegate", resumes: 0, review }]));
 
     const journal = await FileRunJournal.open(path);
 
-    expect(journal.list()[0]?.review).toEqual({ report: "r", reviews: 1, fixes: 0, fixing: false });
+    expect(journal.list()[0]?.review).toEqual({ report: "r", reviews: 1, fixes: 0, fixing: false, startedAt: 0 });
+  });
+
+  it("段に入った時刻が無いレビューの段の記録は、進み具合を捨てて手代の run として残す", async () => {
+    const path = join(await tempDir(), "worker-runs.json");
+    const review = { report: "r", reviews: 0, fixes: 0, fixing: false };
+    await writeFile(path, JSON.stringify([{ threadId: "slack:C:1", origin: "delegate", resumes: 0, review }]));
+
+    const journal = await FileRunJournal.open(path);
+
+    expect(journal.list()).toEqual([{ threadId: "slack:C:1", origin: "delegate", resumes: 0 }]);
   });
 
   it("記録のファイルは本人だけが読み書きできる（0600）", async () => {

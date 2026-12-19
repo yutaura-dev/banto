@@ -22,7 +22,17 @@ export function assertPullRequestNumber(number: number): void {
 export class PullRequestMismatchError extends Error {}
 
 const NO_PULL_REQUEST = /no pull requests found/i;
-const PR_URL = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)$/;
+const PR_URL = /^https:\/\/github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/pull\/(\d+)$/;
+
+/**
+ * GitHub の PR の URL から owner・repo の名前・番号を読む。形が違えば undefined。
+ * . で始まる名前を断る理由: owner と名前は mirror の置き場所のパスに組み込むので、.. で外へ出させないため
+ */
+export function parsePullRequestUrl(url: string): { owner: string; name: string; number: number } | undefined {
+  const [, owner, name, number] = PR_URL.exec(url) ?? [];
+  if (owner === undefined || name === undefined || number === undefined || owner.startsWith(".") || name.startsWith(".")) return undefined;
+  return { owner, name, number: Number(number) };
+}
 
 /**
  * worktree の今のブランチに紐づく、開いた PR を引く（ADR-0026）。
@@ -52,8 +62,8 @@ export async function findPullRequest(worktree: WorkerWorktree, target: Pick<Rep
   }
   assertPullRequestNumber(number);
   if (state !== "OPEN") return undefined;
-  const [, owner, repo] = PR_URL.exec(url) ?? [];
-  if (owner?.toLowerCase() !== target.org.toLowerCase() || repo?.toLowerCase() !== target.repo.toLowerCase()) {
+  const parsed = parsePullRequestUrl(url);
+  if (parsed?.owner.toLowerCase() !== target.org.toLowerCase() || parsed.name.toLowerCase() !== target.repo.toLowerCase()) {
     throw new PullRequestMismatchError(`PR（${url}）が依頼のリポジトリ（${target.org}/${target.repo}）のものではありません`);
   }
   if (isCrossRepository) throw new PullRequestMismatchError(`PR（${url}）の head が fork にあります`);
@@ -107,7 +117,7 @@ export async function fetchReviewMaterials(mirror: string, pr: PullRequestRef, r
   assertPullRequestNumber(pr.number);
   const { signal } = options;
   const inCheckout = (args: string[]) => gitOrThrow(git, args, mirror, bareRepo(mirror), signal);
-  const [, owner, name] = PR_URL.exec(pr.url) ?? [];
+  const { owner, name } = parsePullRequestUrl(pr.url) ?? {};
   if (owner === undefined || name === undefined) throw new Error(`PR の URL の形を読めませんでした: ${pr.url}`);
   // --repo で名指す理由: gh に checkout の remote を git で読ませないため
   const detailsText = await runOrThrow(run, "gh", ["pr", "view", String(pr.number), "--repo", `${owner}/${name}`, "--json", "title,body,baseRefName,baseRefOid,headRefName,headRefOid"], mirror, signal);

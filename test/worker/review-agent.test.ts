@@ -7,7 +7,7 @@ import type { ReviewMaterials } from "../../src/worker/pull-request";
 import type { WorkerEvent } from "../../src/worker/progress";
 
 const PR = { number: 12, url: "https://github.com/some-org/some-repo/pull/12", headSha: "abc123" };
-const CWD = "/worktrees/some-org/some-repo/s-1";
+const MIRROR = "/state/review-mirrors/some-org/some-repo.git";
 const INIT = { type: "system", subtype: "init", apiKeySource: "none", session_id: "r-1" };
 const CLEAN = { findings: [], escalate: false, escalation_reason: "" };
 const MATERIALS: ReviewMaterials = { diff: "diff --git a/src/a.ts b/src/a.ts\n+x\n", details: '{"title":"t"}', files: ["src/a.ts"], diffLines: 3 };
@@ -45,14 +45,14 @@ afterEach(async () => {
 type Extra = {
   materials?: (checkout: string, pr: typeof PR, signal?: AbortSignal) => Promise<ReviewMaterials>;
   timeoutMs?: number;
-  createWorkspace?: (cwd: string, pr: typeof PR, signal?: AbortSignal) => Promise<never>;
+  createWorkspace?: (pr: typeof PR, signal?: AbortSignal) => Promise<never>;
   pluginSource?: string | undefined;
   env?: Record<string, string>;
 };
 
 function runner(script: Script, extra: Extra = {}) {
   const calls: { prompt: string; options: ReviewQueryOptions }[] = [];
-  const workspaces: { source: string; headSha: string; dir: string }[] = [];
+  const workspaces: { headSha: string; dir: string }[] = [];
   const removed: string[] = [];
   const query = (params: { prompt: string; options: ReviewQueryOptions }) => {
     calls.push(params);
@@ -67,11 +67,11 @@ function runner(script: Script, extra: Extra = {}) {
     workspaces: {
       create:
         extra.createWorkspace ??
-        (async (cwd, pr) => {
+        (async (pr) => {
           const dir = await mkdtemp(join(reviewRoot, "review-"));
           await mkdir(join(dir, "checkout"));
-          workspaces.push({ source: cwd, headSha: pr.headSha, dir });
-          return { dir, checkout: join(dir, "checkout"), source: `${cwd}.mirror` };
+          workspaces.push({ headSha: pr.headSha, dir });
+          return { dir, checkout: join(dir, "checkout"), source: MIRROR };
         }),
       remove: async (dir) => {
         removed.push(dir);
@@ -110,9 +110,9 @@ describe("createReviewRunner", () => {
       },
     });
 
-    await review(CWD, PR, () => {});
+    await review(PR, () => {});
 
-    expect(seen).toEqual([`${CWD}.mirror`]);
+    expect(seen).toEqual([MIRROR]);
   });
 
   it("レビュー役の env から、設定や plugin を読み込ませる Claude Code の変数を外す", async () => {
@@ -129,7 +129,7 @@ describe("createReviewRunner", () => {
       },
     });
 
-    await review(CWD, PR, () => {});
+    await review(PR, () => {});
 
     expect(calls[0]?.options.env).toEqual({ HOME: "/home/someone" });
   });
@@ -138,7 +138,7 @@ describe("createReviewRunner", () => {
     await rm(join(pluginSource, "agents", `${name}.md`));
     const { review, calls } = runner(reviews({ structured_output: CLEAN }));
 
-    const outcome = await review(CWD, PR, () => {});
+    const outcome = await review(PR, () => {});
 
     expect(outcome).toMatchObject({ ok: false, reason: "plugin-missing", error: expect.stringContaining(name) });
     expect(calls).toEqual([]);
@@ -149,7 +149,7 @@ describe("createReviewRunner", () => {
     try {
       const { review } = runner(reviews({ structured_output: CLEAN }));
 
-      const outcome = await review(CWD, PR, () => {});
+      const outcome = await review(PR, () => {});
 
       expect(outcome.ok).toBe(true);
       expect(warn).toHaveBeenCalledWith("specialist reviewers missing from plugin", expect.objectContaining({ missing: expect.arrayContaining(["api-design-reviewer"]) }));
@@ -158,12 +158,12 @@ describe("createReviewRunner", () => {
     }
   });
 
-  it("手代の worktree から head を切り出した使い捨ての checkout で、新しいセッションのレビュー役に、webapp-review でその PR をレビューするよう頼み、終わったら消す", async () => {
+  it("PR の head を bare clone から切り出した使い捨ての checkout で、新しいセッションのレビュー役に、webapp-review でその PR をレビューするよう頼み、終わったら消す", async () => {
     const { review, calls, workspaces, removed } = runner(reviews({ structured_output: CLEAN }));
 
-    await review(CWD, PR, () => {});
+    await review(PR, () => {});
 
-    expect(workspaces).toEqual([{ source: CWD, headSha: PR.headSha, dir: expect.any(String) }]);
+    expect(workspaces).toEqual([{ headSha: PR.headSha, dir: expect.any(String) }]);
     expect(removed).toEqual([String(workspaces[0]?.dir)]);
     expect(calls[0]?.prompt).toContain(PR.url);
     expect(calls[0]?.prompt).toContain("yutaura-toolkit:webapp-review");
@@ -188,7 +188,7 @@ describe("createReviewRunner", () => {
       { materials: async () => ({ ...MATERIALS, projectInstructions: "# 指示" }) },
     );
 
-    await review(CWD, PR, () => {});
+    await review(PR, () => {});
 
     expect(calls).toHaveLength(1);
     expect(seen).toEqual({ diff: MATERIALS.diff, details: MATERIALS.details, instructions: "# 指示", mode: 0o400 });
@@ -202,7 +202,7 @@ describe("createReviewRunner", () => {
       },
     });
 
-    const outcome = await review(CWD, PR, () => {});
+    const outcome = await review(PR, () => {});
 
     expect(calls).toEqual([]);
     expect(outcome).toEqual({ ok: false, reason: "materials-failed", error: expect.stringContaining("HTTP 502") });
@@ -218,7 +218,7 @@ describe("createReviewRunner", () => {
       },
     });
 
-    const outcome = review(CWD, PR, () => {}, stop.signal);
+    const outcome = review(PR, () => {}, stop.signal);
     await Bun.sleep(10);
     stop.abort();
 
@@ -234,7 +234,7 @@ describe("createReviewRunner", () => {
       },
     });
 
-    const outcome = await review(CWD, PR, () => {});
+    const outcome = await review(PR, () => {});
 
     expect(calls).toEqual([]);
     expect(outcome).toEqual({ ok: false, reason: "checkout-failed", error: expect.stringContaining("invalid reference") });
@@ -247,7 +247,7 @@ describe("createReviewRunner", () => {
       },
     });
 
-    const outcome = await review(CWD, PR, () => {});
+    const outcome = await review(PR, () => {});
 
     expect(outcome.ok).toBe(false);
     expect(JSON.stringify(outcome)).not.toContain("s3cr3t-token");
@@ -257,11 +257,11 @@ describe("createReviewRunner", () => {
   it("checkout を作るあいだに止める合図が来たら、作るのを待たずに止めたことを返す", async () => {
     const stop = new AbortController();
     const { review, calls } = runner(reviews({ structured_output: CLEAN }), {
-      createWorkspace: (_cwd, _pr, signal) =>
+      createWorkspace: (_pr, signal) =>
         new Promise<never>((_resolve, reject) => signal?.addEventListener("abort", () => reject(new Error("中断しました")))),
     });
 
-    const outcome = review(CWD, PR, () => {}, stop.signal);
+    const outcome = review(PR, () => {}, stop.signal);
     stop.abort();
 
     expect(await outcome).toEqual({ ok: false, reason: "aborted", error: expect.any(String) });
@@ -271,7 +271,7 @@ describe("createReviewRunner", () => {
   it("主人の入れた webapp-review が見つからなければ、レビュー役を起こさずに失敗として返す", async () => {
     const { review, calls } = runner(reviews({ structured_output: CLEAN }), { pluginSource: undefined });
 
-    const outcome = await review(CWD, PR, () => {});
+    const outcome = await review(PR, () => {});
 
     expect(calls).toEqual([]);
     expect(outcome).toEqual({ ok: false, reason: "plugin-missing", error: expect.any(String), files: MATERIALS.files, alerts: expect.any(Array) });
@@ -280,7 +280,7 @@ describe("createReviewRunner", () => {
   it("差分を取れたあとに失敗したら、変えたファイルと banto が見つけた相談の理由を失敗に載せる", async () => {
     const { review } = runner(reviews({ result: "見ました" }), { materials: async () => ({ ...MATERIALS, files: ["deploy/x"] }) });
 
-    const outcome = await review(CWD, PR, () => {});
+    const outcome = await review(PR, () => {});
 
     expect(outcome).toEqual({ ok: false, reason: "not-structured", error: expect.any(String), files: ["deploy/x"], alerts: [expect.stringContaining("deploy/x")], deniedTools: [] });
   });
@@ -288,7 +288,7 @@ describe("createReviewRunner", () => {
   it("ファイルの設定を一つも読まない（主人の hook と plugin、PR のブランチの .claude の設定と CLAUDE.md を読み込まない）", async () => {
     const { review, calls } = runner(reviews({ structured_output: CLEAN }));
 
-    await review(CWD, PR, () => {});
+    await review(PR, () => {});
 
     expect(calls[0]?.options.settingSources).toEqual([]);
   });
@@ -306,7 +306,7 @@ describe("createReviewRunner", () => {
       yield* reviews({ structured_output: CLEAN })(options, prompt);
     });
 
-    await review(CWD, PR, () => {});
+    await review(PR, () => {});
 
     expect(seen.plugins).toEqual([{ type: "local", path: expect.any(String), skipMcpDiscovery: true }]);
     expect(seen.skills).toEqual(["yutaura-toolkit:webapp-review"]);
@@ -334,7 +334,7 @@ describe("createReviewRunner", () => {
       await new Promise(() => {});
     });
 
-    const outcome = await review(CWD, PR, () => {}, stop.signal);
+    const outcome = await review(PR, () => {}, stop.signal);
 
     expect(aborted).toBe(true);
     expect(outcome).toEqual({ ok: false, reason: "aborted", error: expect.any(String), files: MATERIALS.files, alerts: [], deniedTools: [] });
@@ -343,7 +343,7 @@ describe("createReviewRunner", () => {
   it("Bash と書き換える道具を道具の一覧から外し、主人に尋ねるモードにもしない", async () => {
     const { review, calls } = runner(reviews({ structured_output: CLEAN }));
 
-    await review(CWD, PR, () => {});
+    await review(PR, () => {});
 
     expect(calls[0]?.options.permissionMode).toBe("default");
     expect(calls[0]?.options.disallowedTools).toEqual(expect.arrayContaining(["Bash", "Edit", "Write", "NotebookEdit"]));
@@ -353,7 +353,7 @@ describe("createReviewRunner", () => {
   it("Bash の sandbox の設定を持たない（Bash を使わせないため）", async () => {
     const { review, calls } = runner(reviews({ structured_output: CLEAN }));
 
-    await review(CWD, PR, () => {});
+    await review(PR, () => {});
 
     expect(calls[0]?.options.settings.sandbox).toBeUndefined();
   });
@@ -361,7 +361,7 @@ describe("createReviewRunner", () => {
   it("banto の MCP の道具（delegate・post・deploy など）をレビュー役に見せない", async () => {
     const { review, calls } = runner(reviews({ structured_output: CLEAN }));
 
-    await review(CWD, PR, () => {});
+    await review(PR, () => {});
 
     expect(calls[0]?.options.mcpServers).toEqual({});
     expect(calls[0]?.options.strictMcpConfig).toBe(true);
@@ -382,7 +382,7 @@ describe("createReviewRunner", () => {
       yield { type: "result", subtype: "success", is_error: false, result: "", structured_output: CLEAN };
     });
 
-    await review(CWD, PR, () => {});
+    await review(PR, () => {});
 
     const deny = { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: expect.any(String) } };
     expect(decisions).toEqual([{}, {}, deny, deny, deny, {}, deny]);
@@ -398,7 +398,7 @@ describe("createReviewRunner", () => {
       yield { type: "result", subtype: "success", is_error: false, result: "", structured_output: CLEAN };
     });
 
-    const outcome = await review(CWD, PR, () => {});
+    const outcome = await review(PR, () => {});
 
     expect(outcome.deniedTools).toEqual(["Bash", "WebFetch"]);
   });
@@ -418,7 +418,7 @@ describe("createReviewRunner", () => {
       { materials: async () => ({ ...MATERIALS, files: ["src/a.ts", ".claude/settings.json"] }) },
     );
 
-    const outcome = await review(CWD, PR, () => {});
+    const outcome = await review(PR, () => {});
 
     expect(calls[0]?.options.outputFormat.type).toBe("json_schema");
     expect(outcome).toEqual({
@@ -442,13 +442,13 @@ describe("createReviewRunner", () => {
       yield { type: "result", subtype: "success", is_error: false, result: "", structured_output: CLEAN };
     });
 
-    expect(await review(CWD, PR, () => {})).toMatchObject({ ok: false, reason: "skill-not-used", error: expect.stringContaining("webapp-review"), deniedTools: [] });
+    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "skill-not-used", error: expect.stringContaining("webapp-review"), deniedTools: [] });
   });
 
   it("構造化の結果が無ければ、最後の文の中の JSON を読む", async () => {
     const { review } = runner(reviews({ result: '```json\n{"findings":[]}\n```' }));
 
-    const outcome = await review(CWD, PR, () => {});
+    const outcome = await review(PR, () => {});
 
     expect(outcome.ok && outcome.verdict).toEqual({ temperature: "問題なし", findings: [] });
   });
@@ -456,13 +456,13 @@ describe("createReviewRunner", () => {
   it("結果が読めなければ失敗として返す", async () => {
     const { review } = runner(reviews({ result: "見ました" }));
 
-    expect(await review(CWD, PR, () => {})).toMatchObject({ ok: false, reason: "not-structured", error: expect.stringContaining("決まった形"), deniedTools: [] });
+    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "not-structured", error: expect.stringContaining("決まった形"), deniedTools: [] });
   });
 
   it("レビュー役がエラーで終わったら失敗として返す", async () => {
     const { review } = runner(reviews({ is_error: true, subtype: "error_max_structured_output_retries", result: undefined }));
 
-    expect(await review(CWD, PR, () => {})).toMatchObject({ ok: false, reason: "reviewer-error", error: "error_max_structured_output_retries", deniedTools: [] });
+    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "reviewer-error", error: "error_max_structured_output_retries", deniedTools: [] });
   });
 
   it("期限までに終わらなければ止めて、期限切れの失敗として返す", async () => {
@@ -476,7 +476,7 @@ describe("createReviewRunner", () => {
       { timeoutMs: 5 },
     );
 
-    const outcome = await review(CWD, PR, () => {});
+    const outcome = await review(PR, () => {});
 
     expect(aborted).toBe(true);
     expect(outcome).toMatchObject({ ok: false, reason: "timeout", error: expect.stringContaining("期限"), deniedTools: [] });
@@ -492,7 +492,7 @@ describe("createReviewRunner", () => {
       expect(options.abortController.signal.aborted).toBe(true);
     });
 
-    expect(await review(CWD, PR, () => {})).toMatchObject({ ok: false, reason: "api-key", error: expect.stringContaining("サブスクリプション"), deniedTools: [] });
+    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "api-key", error: expect.stringContaining("サブスクリプション"), deniedTools: [] });
   });
 
   it("hook で決まらずに尋ねられた操作は、主人に回さずに断る", async () => {
@@ -503,7 +503,7 @@ describe("createReviewRunner", () => {
       yield { type: "result", subtype: "success", is_error: false, result: "", structured_output: CLEAN };
     });
 
-    await review(CWD, PR, () => {});
+    await review(PR, () => {});
 
     expect(decisions).toEqual([{ behavior: "deny", message: expect.any(String) }]);
   });
@@ -517,7 +517,7 @@ describe("createReviewRunner", () => {
       yield { type: "result", subtype: "success", is_error: false, result: "", structured_output: CLEAN };
     });
 
-    await review(CWD, PR, (event) => void events.push(event));
+    await review(PR, (event) => void events.push(event));
 
     expect(events).toContainEqual({ kind: "text", text: "差分を読みます" });
   });

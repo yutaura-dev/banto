@@ -47,12 +47,6 @@ export function hardenedGitArgs(args: readonly string[]): string[] {
   return [...HARDENED_GIT_CONFIG.flatMap((pair) => ["-c", pair]), ...args];
 }
 
-/**
- * 固めた git に渡す環境変数。
- * GIT_ATTR_SOURCE を空のツリーにする理由: checkout や status で、木の .gitattributes（手代の書いた PR の中身）を読ませないため。
- * core.attributesFile だけでは、木の .gitattributes と .git/info/attributes が残る。
- * .git/info/attributes は手代の sandbox で書けなくし（bash-sandbox.ts）、そこから名指せる filter は configuredFilterOverrides で空にする
- */
 // banto のプロセスの環境から外す git の変数。リポジトリの場所と設定を、ここで決めた値だけにするため
 const LOCATION_AND_CONFIG_ENV = /^GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|CEILING_DIRECTORIES|DISCOVERY_ACROSS_FILESYSTEM|CONFIG.*|ATTR.*)$/;
 
@@ -68,6 +62,12 @@ export type HardenedGitEnvOptions = {
   httpLowSpeedTimeSeconds?: number;
 };
 
+/**
+ * 固めた git に渡す環境変数。
+ * GIT_ATTR_SOURCE を空のツリーにする理由: checkout や status で、木の .gitattributes（手代の書いた PR の中身）を読ませないため。
+ * core.attributesFile だけでは、木の .gitattributes と .git/info/attributes が残る。
+ * .git/info/attributes は手代の sandbox で書けなくし（bash-sandbox.ts）、そこから名指せる filter は configuredFilterOverrides で空にする
+ */
 export function hardenedGitEnv(env: Record<string, string | undefined>, repo?: GitRepo, overrides: readonly [string, string][] = [], options: HardenedGitEnvOptions = {}): Record<string, string> {
   const base = Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined && !LOCATION_AND_CONFIG_ENV.test(entry[0])));
   const ownSsh = options.sshCommandConfigured === true || base.GIT_SSH_COMMAND !== undefined || base.GIT_SSH !== undefined;

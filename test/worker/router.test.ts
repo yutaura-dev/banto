@@ -829,7 +829,7 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
   const SESSION = { sessionId: "session-1", cwd: "/worktrees/x" };
   const FILES = ["test/a.test.ts"];
 
-  type ReviewCall = { cwd: string; pr: typeof PR };
+  type ReviewCall = { pr: typeof PR };
   type Verdict = typeof CLEAN | typeof MUST_FIX | { temperature: "要修正"; findings: { severity: "High"; location: string; summary: string }[] };
   type FakeOutcome =
     | { ok: true; verdict: Verdict; alerts?: string[]; deniedTools?: string[] }
@@ -856,8 +856,8 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
         if (pushed instanceof Error) throw pushed;
         return pushed;
       },
-      review: async (cwd, pr, onEvent, signal) => {
-        reviews.push({ cwd, pr });
+      review: async (pr, onEvent, signal) => {
+        reviews.push({ pr });
         signals.push(signal);
         onEvent({ kind: "text", text: "レビューしています" });
         await during?.(signal);
@@ -881,7 +881,7 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
     await delegate(router);
 
     expect(finds).toEqual([{ cwd: WORKTREE, target: TARGET }]);
-    expect(reviews).toEqual([{ cwd: WORKTREE, pr: PR }]);
+    expect(reviews).toEqual([{ pr: PR }]);
     expect(runs).toHaveLength(1);
     expect(observed).toEqual([
       { event: "finished", threadId: THREAD, detail: { ok: true, result: "PR を作りました" }, review: { pr: PR, rounds: 1, fixes: 0, verdict: CLEAN } },
@@ -1142,7 +1142,7 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
     const { router, sessions, journal, workspace, reviewLogs, observed } = setup(undefined, 1_000, undefined, reviewer);
     workspace.restoreResult = { ok: false, error: "ブランチが無い" };
     sessions.set(THREAD, SESSION);
-    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 0, target: TARGET, review: { report: "PR を作りました", reviews: 0, fixes: 0, fixing: false } });
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 0, target: TARGET, review: { report: "PR を作りました", reviews: 0, fixes: 0, fixing: false, startedAt: 0 } });
 
     const [recovered] = await router.recover();
     if (recovered?.kind === "resumed") await recovered.done;
@@ -1237,9 +1237,9 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
       {
         find: reviewer.find,
         pushed: reviewer.pushed,
-        review: async (cwd, pr, onEvent, signal) => {
+        review: async (pr, onEvent, signal) => {
           seen.push(journalRef?.get(THREAD)?.review);
-          return reviewer.review(cwd, pr, onEvent, signal);
+          return reviewer.review(pr, onEvent, signal);
         },
       },
     );
@@ -1299,7 +1299,7 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
       origin: "delegate",
       resumes: 0,
       target: TARGET,
-      review: { report: "PR を作りました", reviews: 1, fixes: 0, fixing: true, pr: PR, verdict: MUST_FIX },
+      review: { report: "PR を作りました", reviews: 1, fixes: 0, fixing: true, startedAt: 0, pr: PR, verdict: MUST_FIX, files: FILES },
     });
 
     const [recovered] = await router.recover();
@@ -1308,7 +1308,7 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
     expect(runs).toHaveLength(1);
     expect(runs[0]?.run).toEqual({ kind: "resume", ...SESSION });
     expect(runs[0]?.prompt).toContain("git status");
-    expect(reviews).toEqual([{ cwd: SESSION.cwd, pr: PR }]);
+    expect(reviews).toEqual([{ pr: PR }]);
     expect(observed.at(-1)).toEqual({
       event: "finished",
       threadId: THREAD,
@@ -1318,11 +1318,31 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
     expect([...journal.values()]).toEqual([]);
   });
 
+  it("直させている途中で止まった run を再開するときは、手代への prompt に指摘の中身を入れる", async () => {
+    const { reviewer } = fakeReviewer([{ ok: true, verdict: CLEAN }]);
+    const { router, sessions, journal, runs } = setup(async () => ({ ok: true, result: "直しました" }), 1_000, undefined, reviewer);
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, {
+      threadId: THREAD,
+      origin: "delegate",
+      resumes: 0,
+      target: TARGET,
+      review: { report: "PR を作りました", reviews: 1, fixes: 0, fixing: true, startedAt: 0, pr: PR, verdict: MUST_FIX, files: FILES },
+    });
+
+    const [recovered] = await router.recover();
+    if (recovered?.kind === "resumed") await recovered.done;
+
+    expect(runs[0]?.prompt).toContain("git status");
+    expect(runs[0]?.prompt).toContain("未認証で読める");
+    expect(runs[0]?.prompt).toContain("`test/a.test.ts`");
+  });
+
   it("レビューの途中で止まった run は、起動したとき手代を動かさずに、レビューからやり直す", async () => {
     const { reviewer, reviews } = fakeReviewer([{ ok: true, verdict: CLEAN }]);
     const { router, sessions, journal, runs, observed } = setup(undefined, 1_000, undefined, reviewer);
     sessions.set(THREAD, SESSION);
-    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 0, target: TARGET, review: { report: "PR を作りました", reviews: 0, fixes: 0, fixing: false } });
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 0, target: TARGET, review: { report: "PR を作りました", reviews: 0, fixes: 0, fixing: false, startedAt: 0 } });
 
     const [recovered] = await router.recover();
     if (recovered?.kind === "resumed") await recovered.done;
@@ -1341,7 +1361,7 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
       origin: "delegate",
       resumes: 1,
       target: TARGET,
-      review: { report: "PR を作りました", reviews: 1, fixes: 0, fixing: true, pr: PR, verdict: MUST_FIX },
+      review: { report: "PR を作りました", reviews: 1, fixes: 0, fixing: true, startedAt: 0, pr: PR, verdict: MUST_FIX, files: FILES },
     });
 
     const recovered = await router.recover();
@@ -1353,17 +1373,30 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
         event: "stopped-in-review",
         threadId: THREAD,
         detail: { origin: "delegate", outcome: { ok: true, result: "PR を作りました" } },
-        review: { pr: PR, rounds: 1, fixes: 0, verdict: MUST_FIX, error: expect.stringContaining("直しの途中で止まった") },
+        review: { pr: PR, rounds: 1, fixes: 0, verdict: MUST_FIX, reason: "resume-limit", error: expect.stringContaining("直しの途中で止まった") },
       },
     ]);
     expect([...journal.values()]).toEqual([]);
+  });
+
+  it("レビューの段で再開の上限に達したら、段のログに resume-limit を出す", async () => {
+    const { reviewer } = fakeReviewer([]);
+    const { router, sessions, journal, reviewLogs } = setup(undefined, 1_000, undefined, reviewer, { now: () => 700 });
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 1, target: TARGET, review: { report: "PR を作りました", reviews: 1, fixes: 0, fixing: true, startedAt: 200, pr: PR, verdict: MUST_FIX } });
+
+    await router.recover();
+
+    expect(reviewLogs).toEqual([
+      { event: "stage", fields: { threadId: THREAD, pr: PR.url, round: 1, outcome: "failed", reason: "resume-limit", elapsedMs: 500, deniedTools: [] } },
+    ]);
   });
 
   it("レビューの段で再開の上限に達したとき、直しの途中でなければ、レビューの途中で止まったと伝える", async () => {
     const { reviewer } = fakeReviewer([]);
     const { router, sessions, journal, observed } = setup(undefined, 1_000, undefined, reviewer);
     sessions.set(THREAD, SESSION);
-    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 1, target: TARGET, review: { report: "PR を作りました", reviews: 0, fixes: 0, fixing: false } });
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 1, target: TARGET, review: { report: "PR を作りました", reviews: 0, fixes: 0, fixing: false, startedAt: 0 } });
 
     await router.recover();
 

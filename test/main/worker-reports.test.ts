@@ -67,6 +67,15 @@ describe("DelegatedWorkers", () => {
       expect(pushed[0]).toContain('<review rounds="0" fixes="0" outcome="failed" escalate="true">\nレビューを終えられませんでした: PR を探せませんでした: gh\n相談する理由: banto のレビューを終えられなかった');
     });
 
+    it("レビューを終えられなかったときは、まだレビューしていない head を載せない", () => {
+      const { workers, pushed } = setup();
+
+      workers.observer.finished(DELEGATED, { ok: true, result: "済み" }, { pr: PR, rounds: 1, fixes: 1, reason: "timeout", error: "期限" });
+
+      expect(pushed[0]).toContain(`<review pr="${PR.url}" rounds="1" fixes="1" outcome="failed"`);
+      expect(pushed[0]).not.toContain("head=");
+    });
+
     it("push したのに PR が見つからなかったら、reason に no-pr を付けて failed にし、escalate を true にする", () => {
       const { workers, pushed } = setup();
 

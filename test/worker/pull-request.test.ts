@@ -6,6 +6,7 @@ import {
   GH_TIMEOUT_MS,
   MAX_PROJECT_INSTRUCTIONS_BYTES,
   parseNameStatus,
+  parsePullRequestUrl,
   PullRequestMismatchError,
   isBranchPushed,
   type CommandRunner,
@@ -150,6 +151,22 @@ describe("findPullRequest", () => {
 
     expect(findPullRequest(WORKTREE, TARGET, run, git)).rejects.toThrow("ブランチ");
     expect(calls.some((call) => call.command === "gh")).toBe(false);
+  });
+});
+
+describe("parsePullRequestUrl", () => {
+  it("GitHub の PR の URL から、owner と repo の名前と番号を読む", () => {
+    expect(parsePullRequestUrl("https://github.com/some-org/some.repo_1/pull/12")).toEqual({ owner: "some-org", name: "some.repo_1", number: 12 });
+  });
+
+  it.each([
+    ["owner が . で始まる", "https://github.com/../r/pull/1"],
+    ["repo が . で始まる", "https://github.com/o/.git/pull/1"],
+    ["名前に使えない文字がある", "https://github.com/o/r%2F/pull/1"],
+    ["GitHub でない", "https://example.com/o/r/pull/1"],
+    ["PR の URL でない", "https://github.com/o/r/issues/1"],
+  ])("%s URL は読まない", (_label, url) => {
+    expect(parsePullRequestUrl(url)).toBeUndefined();
   });
 });
 
