@@ -19,6 +19,27 @@ describe("番頭の役割の文", () => {
     expect(MAIN_INSTRUCTIONS).toContain("マージ");
   });
 
+  it("手代の PR は、リポジトリを問わず、主人に見せる前とマージする前に必ず webapp-review を通すと伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain(
+      "手代が作った PR は、リポジトリを問わず（banto 以外も）、主人に見せる前とマージする前に、必ず webapp-review スキル（yutaura-toolkit:webapp-review）を通してください",
+    );
+    expect(MAIN_INSTRUCTIONS).toContain("あなただけのレビューで代えてはいけません");
+  });
+
+  it("番頭だけのレビューでマージしてよいとは伝えない", () => {
+    expect(MAIN_INSTRUCTIONS).not.toContain("あなた自身のレビューで行ってください");
+  });
+
+  it("webapp-review の直すべき指摘は手代に直してもらい、直ったのを確かめてから主人に見せると伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("Critical・High・Medium");
+    expect(MAIN_INSTRUCTIONS).toContain("直ったのを確かめてから主人に見せてください");
+  });
+
+  it("主人に PR を伝えるときは、webapp-review の temperature と残した指摘を一緒に書くと伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("temperature");
+    expect(MAIN_INSTRUCTIONS).toContain("残した指摘");
+  });
+
   it("表や比較など文より見やすいときだけ blocks を使い、普段は text だけでよいと伝える", () => {
     expect(MAIN_INSTRUCTIONS).toContain("blocks");
     expect(MAIN_INSTRUCTIONS).toContain("普段は text だけで足ります");

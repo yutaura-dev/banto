@@ -26,7 +26,8 @@
 - コミットメッセージは日本語で、何を変えたかより「なぜ」を書く
 - 変更はブランチを切って PR にする。main に直接 push しない
 - マージとデプロイは主人が決める。手代はマージもデプロイもしない
-  - ただし、このリポジトリ（banto 自身）の PR は、番頭が webapp-review スキル（`yutaura-toolkit:webapp-review`）か自分のレビューを行い、`bun test` と `bun run typecheck` が通るのを確かめたら、番頭がマージしてよい（主人の方針）。レビューが「要修正」なら直してからにする。ほかのリポジトリの PR は今までどおり主人に聞く
+  - ただし、このリポジトリ（banto 自身）の PR は、番頭が webapp-review スキル（`yutaura-toolkit:webapp-review`）を通し、`bun test` と `bun run typecheck` が通るのを確かめたら、番頭がマージしてよい（主人の方針）。レビューが「要修正」なら直してからにする。ほかのリポジトリの PR は今までどおり主人に聞く
+  - 手代の PR は、リポジトリを問わず、番頭が主人に見せる前に webapp-review を必ず通す。番頭だけのレビューでは代えない（[ADR-0025](docs/decisions/0025-webapp-review-before-showing-pr.md)）
   - マージしてもデプロイはしない。デプロイは主人に頼まれたときか主人が許したときだけで、`deploy` の道具が毎回カードで主人に尋ねる
   - 監督役（`deploy/banto-deploy` と `deploy/systemd/` の unit）を変えた PR も、マージのあと主人に `deploy/install.sh` を頼まなくてよい。`deploy` の道具がデプロイのカードで監督役の入れ替えも尋ねる（[ADR-0017](docs/decisions/0017-replace-supervisor-on-owner-approval.md)）
 - 振る舞いの変更はテストから書く（Red → Green → Refactor）。テストは `bun test`
