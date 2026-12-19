@@ -74,4 +74,30 @@ describe("FileRunJournal", () => {
 
     expect(journal.list()).toEqual([{ threadId: "slack:C:1", origin: "delegate", resumes: 0 }]);
   });
+  it("レビューの段の進み具合も保存し、開き直すと読める", async () => {
+    const path = join(await tempDir(), "worker-runs.json");
+    const review = {
+      report: "PR を作りました",
+      reviews: 1,
+      fixes: 0,
+      fixing: true,
+      pr: { number: 12, url: "https://github.com/o/r/pull/12" },
+      verdict: { temperature: "要修正" as const, findings: [{ severity: "High" as const, location: "a.ts:1", summary: "x" }] },
+    };
+    const journal = await FileRunJournal.open(path);
+
+    await journal.add({ threadId: "slack:C:1", origin: "delegate", resumes: 0, review });
+    const reopened = await FileRunJournal.open(path);
+
+    expect(reopened.list()).toEqual([{ threadId: "slack:C:1", origin: "delegate", resumes: 0, review }]);
+  });
+
+  it("レビューの段の進み具合が読めない記録は、進み具合を捨てて手代の run として残す", async () => {
+    const path = join(await tempDir(), "worker-runs.json");
+    await writeFile(path, JSON.stringify([{ threadId: "slack:C:1", origin: "delegate", resumes: 0, review: { reviews: "x" } }]));
+
+    const journal = await FileRunJournal.open(path);
+
+    expect(journal.list()).toEqual([{ threadId: "slack:C:1", origin: "delegate", resumes: 0 }]);
+  });
 });

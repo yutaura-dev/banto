@@ -1,11 +1,22 @@
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { parseVerdict, type PullRequestRef, type ReviewVerdict } from "./review";
 
 /** run を始めたのが番頭の依頼か、主人の投稿か。 */
 export type RunOrigin = "delegate" | "owner";
 
-/** 終わっていない手代の run の記録。resumes は banto が止まったあとに自動で再開した回数（ADR-0018）。 */
-export type RunRecord = { threadId: string; origin: RunOrigin; resumes: number };
+/**
+ * 手代の run が終わり、PR のレビューの段に進んだあとの進み具合（ADR-0026）。
+ * report は手代の最初の報告、reviews は終えたレビューの回数、fixes は手代に直させ終えた回数、
+ * fixing は手代に直させている途中か、verdict は最後に終えたレビューの結果。
+ */
+export type ReviewProgress = { report: string; reviews: number; fixes: number; fixing: boolean; pr?: PullRequestRef; verdict?: ReviewVerdict };
+
+/**
+ * 終わっていない手代の run の記録。resumes は banto が止まったあとに自動で再開した回数（ADR-0018）。
+ * review があるのは、手代の作業を終えてレビューの段にいる run（ADR-0026）。
+ */
+export type RunRecord = { threadId: string; origin: RunOrigin; resumes: number; review?: ReviewProgress };
 
 export type RunJournal = {
   list(): readonly RunRecord[];
@@ -92,7 +103,10 @@ async function readRecords(path: string, onCorrupt: (error: unknown) => void): P
   const records = new Map<string, RunRecord>();
   if (content === undefined) return records;
   for (const value of parseArray(content, path, onCorrupt)) {
-    if (isRunRecord(value)) records.set(value.threadId, { threadId: value.threadId, origin: value.origin, resumes: value.resumes });
+    if (!isRunRecord(value)) continue;
+    const review = readReviewProgress((value as { review?: unknown }).review);
+    // 読めない進み具合を捨てて残す理由: 手代の run として続ければ、終わったあとにもう一度レビューの段に進めるため
+    records.set(value.threadId, { threadId: value.threadId, origin: value.origin, resumes: value.resumes, ...(review === undefined ? {} : { review }) });
   }
   return records;
 }
@@ -112,4 +126,21 @@ function parseArray(content: string, path: string, onCorrupt: (error: unknown) =
 function isRunRecord(value: unknown): value is RunRecord {
   const { threadId, origin, resumes } = (value ?? {}) as Record<string, unknown>;
   return typeof threadId === "string" && (origin === "delegate" || origin === "owner") && typeof resumes === "number" && Number.isInteger(resumes) && resumes >= 0;
+}
+
+function readReviewProgress(value: unknown): ReviewProgress | undefined {
+  const { report, reviews, fixes, fixing, pr, verdict } = (value ?? {}) as Record<string, unknown>;
+  if (typeof report !== "string" || !isCount(reviews) || !isCount(fixes) || typeof fixing !== "boolean") return undefined;
+  const parsedPr = isPullRequestRef(pr) ? { number: pr.number, url: pr.url } : undefined;
+  const parsedVerdict = verdict === undefined ? undefined : parseVerdict(verdict);
+  return { report, reviews, fixes, fixing, ...(parsedPr === undefined ? {} : { pr: parsedPr }), ...(parsedVerdict === undefined ? {} : { verdict: parsedVerdict }) };
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isPullRequestRef(value: unknown): value is PullRequestRef {
+  const { number, url } = (value ?? {}) as Record<string, unknown>;
+  return typeof number === "number" && typeof url === "string";
 }

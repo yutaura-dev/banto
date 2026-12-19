@@ -1,6 +1,6 @@
 > **Stability**: 🌊 living
 > **最終更新**: 2026-12-19
-> **直近の変更 ADR**: [ADR-0025](decisions/0025-webapp-review-before-showing-pr.md)
+> **直近の変更 ADR**: [ADR-0026](decisions/0026-review-worker-pr-in-harness.md)
 
 # Architecture — banto
 
@@ -39,7 +39,7 @@
 | 言語 / ランタイム | TypeScript on Bun | [ADR-0003](decisions/0003-typescript-on-bun.md) |
 | 会話の場 | Slack（Socket Mode）を Chat SDK（`chat`、`@chat-adapter/slack`）越しに使う | 外向きの接続だけで受け取れ、マシンにポートを開けなくてよい。会話の場の固有の扱いを adapter に任せられる（[ADR-0004](decisions/0004-agent-sdk-and-chat-sdk-for-worker.md)） |
 | 頭脳と手足 | Claude Code（番頭も手代も Claude Agent SDK） | サブスクリプションの枠で動く。agent 実行基盤は自作しない（charter）。番頭も手代も、主人の user の設定（`~/.claude`）とプロジェクトの設定を読む。`permissionMode` は `auto` を明示し、分類器が決めきれない操作だけを主人にカードで尋ねる。デプロイだけは道具の中で毎回主人に尋ねる（[ADR-0010](decisions/0010-auto-permission-mode.md)） |
-| データストア | JSON ファイル。手代はスレッドと、セッションと worktree の組と最後に動いた時刻の対応表（`$XDG_STATE_HOME/banto/worker-sessions.json`）、番頭はセッション ID と #main で最後に受け取った投稿の位置（`$XDG_STATE_HOME/banto/main-state.json`。作業ディレクトリは `$XDG_STATE_HOME/banto/main`、その下の `images/` が番頭の画像の置き場で、7 日で片付ける。ADR-0023）。終わっていない手代の run（スレッド、番頭の依頼か主人の投稿か、自動で再開した回数）は `$XDG_STATE_HOME/banto/worker-runs.json`（ADR-0018）。worktree は `$XDG_STATE_HOME/banto/worktrees/<org>/<repo>/<セッション ID>`。監督役とのやりとりは、起動できたことを知らせる `ready.json` と、デプロイの結果の `deploy-result.json`（どちらも `$XDG_STATE_HOME/banto/`） | 件数が少なく、検索も要らないため。一時ファイルへ書いて rename し、途中で落ちても壊れないようにしている |
+| データストア | JSON ファイル。手代はスレッドと、セッションと worktree の組と最後に動いた時刻の対応表（`$XDG_STATE_HOME/banto/worker-sessions.json`）、番頭はセッション ID と #main で最後に受け取った投稿の位置（`$XDG_STATE_HOME/banto/main-state.json`。作業ディレクトリは `$XDG_STATE_HOME/banto/main`、その下の `images/` が番頭の画像の置き場で、7 日で片付ける。ADR-0023）。終わっていない手代の run（スレッド、番頭の依頼か主人の投稿か、自動で再開した回数、PR のレビューの段にいればその進み具合）は `$XDG_STATE_HOME/banto/worker-runs.json`（ADR-0018、ADR-0026）。worktree は `$XDG_STATE_HOME/banto/worktrees/<org>/<repo>/<セッション ID>`。監督役とのやりとりは、起動できたことを知らせる `ready.json` と、デプロイの結果の `deploy-result.json`（どちらも `$XDG_STATE_HOME/banto/`） | 件数が少なく、検索も要らないため。一時ファイルへ書いて rename し、途中で落ちても壊れないようにしている |
 | ホスティング | 作者の NixOS マシン（systemd のユーザー unit。M4 で NixOS module に移す） | [ADR-0009](decisions/0009-self-deploy-with-rollback.md) |
 | 開発環境 | nix flake + direnv | 版を `flake.lock` で固定し、手元・worktree を揃える |
 
@@ -81,6 +81,7 @@
 - [ADR-0023: 番頭が作業ディレクトリの下の images/ に図を書き、Slack に画像として上げられるようにする](decisions/0023-main-posts-images.md)
 - [ADR-0024: Bash が sandbox の中で動くとき、手代の Bash の可否をパスの読み解きではなく分類器に任せる](decisions/0024-worker-bash-to-classifier-when-sandboxed.md)
 - [ADR-0025: 手代の PR は、主人に見せる前とマージする前に必ず webapp-review を通す](decisions/0025-webapp-review-before-showing-pr.md)
+- [ADR-0026: 番頭が頼んだ手代の PR は、banto が webapp-review にかけ、直させてから番頭に渡す](decisions/0026-review-worker-pr-in-harness.md)
 
 ## 外部依存
 

@@ -51,6 +51,8 @@ import {
 import { loadWorkerConfig } from "./worker/config";
 import { createEnvKeysHandler } from "./worker/env-keys";
 import type { WorkerRun } from "./worker/plan";
+import { findPullRequest } from "./worker/pull-request";
+import { createReviewRunner, type ReviewQuery } from "./worker/review-agent";
 import { WorkerRouter, type RecoveredRun } from "./worker/router";
 import { FileRunJournal } from "./worker/run-journal";
 import { FileSessionStore } from "./worker/session-store";
@@ -208,6 +210,13 @@ const mainSandbox =
           secretEnvFiles: await findSecretEnvFiles([config.reposRoot, config.worktreesRoot, process.cwd()]),
           ...bashSandbox.main,
         });
+const reviewPullRequest = createReviewRunner({
+  env: process.env,
+  query: query as unknown as ReviewQuery,
+  claudeExecutable: config.claudeExecutable,
+  fileAccess: { reposRoot: config.reposRoot, home: homedir() },
+  ...(workerSandbox === undefined ? {} : { sandbox: workerSandbox }),
+});
 const router = new WorkerRouter({
   trustedAuthorIds,
   allowedOrgs: config.allowedOrgs,
@@ -229,6 +238,11 @@ const router = new WorkerRouter({
   observer: delegatedWorkers.observer,
   questions: delegatedWorkers.questions,
   runs: workerRuns,
+  // 番頭が頼んだ手代の PR は、番頭に渡す前に webapp-review にかけ、直させる（ADR-0026）
+  reviewer: {
+    find: (cwd) => findPullRequest(cwd, (command, args, options) => run(command, args, { ...options, encoding: "utf8" })),
+    review: reviewPullRequest,
+  },
 });
 
 // 番頭の承認カードをチャンネルに出す理由: 主人は #main をチャンネルのまま読むので、スレッドの中のカードは見落とされるため

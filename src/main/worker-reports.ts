@@ -1,3 +1,4 @@
+import { findingLine, needsFix, type ReviewReport } from "../worker/review";
 import { MAIN_ANSWER_MARK, visibleText, type QuestionOutcome, type QuestionRequest, type WorkerQuestion } from "../worker/question";
 import type { QuestionDesk, WorkerObserver } from "../worker/router";
 import { escape } from "./prompt";
@@ -54,9 +55,9 @@ export class DelegatedWorkers {
       if (origin !== "delegate") return;
       this.deps.push(report(threadId, "interrupted", INTERRUPTED_REPORT));
     },
-    finished: (threadId, outcome) => {
+    finished: (threadId, outcome, review) => {
       if (!this.delegated.has(threadId)) return;
-      this.deps.push(outcome.ok ? report(threadId, "done", outcome.result) : report(threadId, "failed", outcome.error));
+      this.deps.push(outcome.ok ? report(threadId, "done", outcome.result, review) : report(threadId, "failed", outcome.error));
     },
     awaitingApproval: (threadId, request, cardUrl) => {
       if (!this.delegated.has(threadId)) return;
@@ -145,8 +146,26 @@ export class DelegatedWorkers {
   }
 }
 
-function report(threadId: string, status: "done" | "failed" | "interrupted", body: string): string {
-  return `<worker-report thread_id="${escape(threadId)}" status="${status}">\n${escape(body)}\n</worker-report>`;
+function report(threadId: string, status: "done" | "failed" | "interrupted", body: string, review?: ReviewReport): string {
+  const reviewed = review === undefined ? "" : `${formatReview(review)}\n`;
+  return `<worker-report thread_id="${escape(threadId)}" status="${status}">\n${escape(body)}\n${reviewed}</worker-report>`;
+}
+
+function formatReview(review: ReviewReport): string {
+  const outcome = review.error !== undefined ? "failed" : review.verdict !== undefined && needsFix(review.verdict) ? "unresolved" : "passed";
+  const attributes = [
+    ...(review.pr === undefined ? [] : [`pr="${escape(review.pr.url)}"`]),
+    ...(review.verdict === undefined ? [] : [`temperature="${escape(review.verdict.temperature)}"`]),
+    `rounds="${review.rounds}"`,
+    `fixes="${review.fixes}"`,
+    `outcome="${outcome}"`,
+  ].join(" ");
+  const lines = [
+    ...(review.error === undefined ? [] : [`レビューを終えられませんでした: ${escape(review.error)}`]),
+    // 指摘はレビュー役が書いた文で、信頼できない diff を読んでいる。改行を消してエスケープし、別の要素を装えないようにする
+    ...(review.verdict?.findings ?? []).map((finding) => `- ${escape(findingLine(finding))}`),
+  ];
+  return `<review ${attributes}>\n${lines.map((line) => `${line}\n`).join("")}</review>`;
 }
 
 function formatQuestion(threadId: string, request: QuestionRequest): string {

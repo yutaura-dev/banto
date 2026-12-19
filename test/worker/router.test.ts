@@ -6,7 +6,8 @@ import type { WorkerRun, WorkerSession } from "../../src/worker/plan";
 import type { RepoTarget } from "../../src/worker/target";
 import type { WorkerEvent } from "../../src/worker/progress";
 import type { RestoreResult } from "../../src/worker/workspace";
-import { WorkerRouter } from "../../src/worker/router";
+import { WorkerRouter, type PullRequestReviewer } from "../../src/worker/router";
+import type { ReviewReport } from "../../src/worker/review";
 import { WorkQueue } from "../../src/worker/work-queue";
 import type { QuestionOutcome, QuestionRequest } from "../../src/worker/question";
 import type { RunRecord } from "../../src/worker/run-journal";
@@ -27,6 +28,7 @@ function setup(
   behavior: Behavior = async () => ({ ok: true, result: "" }),
   approvalTimeoutMs = 1_000,
   questionDesk: (call: QuestionDeskCall) => Promise<QuestionOutcome> | undefined = () => undefined,
+  reviewer?: PullRequestReviewer,
 ) {
   const questionCalls: QuestionDeskCall[] = [];
   const sessions = new Map<string, WorkerSession>();
@@ -39,7 +41,7 @@ function setup(
   const cards: { threadId: string; request: ApprovalRequest; settled?: ApprovalOutcome }[] = [];
   const timeline: string[] = [];
   const steps: string[] = [];
-  const observed: { event: string; threadId: string; detail: unknown }[] = [];
+  const observed: { event: string; threadId: string; detail: unknown; review?: ReviewReport }[] = [];
   const approvals = new ApprovalBook(new Set([OWNER]));
   const journal = new Map<string, RunRecord>();
   const router = new WorkerRouter({
@@ -88,11 +90,12 @@ function setup(
     approvals,
     approvalTimeoutMs,
     observer: {
-      finished: (threadId, outcome) => void observed.push({ event: "finished", threadId, detail: outcome }),
+      finished: (threadId, outcome, review?: ReviewReport) => void observed.push({ event: "finished", threadId, detail: outcome, review }),
       awaitingApproval: (threadId, request, cardUrl) => void observed.push({ event: "awaiting-approval", threadId, detail: { tool: request.toolName, cardUrl } }),
       resumed: (threadId, origin) => void observed.push({ event: "resumed", threadId, detail: origin }),
       interrupted: (threadId, origin) => void observed.push({ event: "interrupted", threadId, detail: origin }),
     },
+    ...(reviewer === undefined ? {} : { reviewer }),
     runs: {
       list: () => [...journal.values()],
       add: async (record) => void journal.set(record.threadId, record),
@@ -784,5 +787,269 @@ describe("WorkerRouter の run の記録と、banto が止まったあとの再�
     if (accepted.ok) await accepted.done;
 
     expect([...journal.values()]).toEqual([{ threadId: "thread-9", origin: "delegate", resumes: 0 }]);
+  });
+});
+
+describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（ADR-0026）", () => {
+  const THREAD = "thread-9";
+  const PR = { number: 12, url: "https://github.com/some-org/some-repo/pull/12" };
+  const CLEAN = { temperature: "問題なし" as const, findings: [] };
+  const MUST_FIX = { temperature: "要修正" as const, findings: [{ severity: "High" as const, location: "src/a.ts:10", summary: "未認証で読める" }] };
+  const SESSION = { sessionId: "session-1", cwd: "/worktrees/x" };
+
+  type ReviewCall = { cwd: string; pr: typeof PR };
+
+  function fakeReviewer(verdicts: ({ ok: true; verdict: typeof CLEAN | typeof MUST_FIX } | { ok: false; error: string })[], pr: typeof PR | "none" | Error = PR) {
+    const finds: string[] = [];
+    const reviews: ReviewCall[] = [];
+    const reviewer: PullRequestReviewer = {
+      find: async (cwd) => {
+        finds.push(cwd);
+        if (pr instanceof Error) throw pr;
+        return pr === "none" ? undefined : pr;
+      },
+      review: async (cwd, pr, onEvent) => {
+        reviews.push({ cwd, pr });
+        onEvent({ kind: "text", text: "レビューしています" });
+        return verdicts[reviews.length - 1] ?? { ok: false, error: "想定より多くレビューした" };
+      },
+    };
+    return { reviewer, finds, reviews };
+  }
+
+  async function delegate(router: WorkerRouter): Promise<void> {
+    const accepted = router.delegate(THREAD, { org: "some-org", repo: "some-repo" }, "直して PR を作って");
+    if (!accepted.ok) throw new Error(accepted.error);
+    await accepted.done;
+  }
+
+  it("番頭が頼んだ run が PR を作って終わったら、番頭に渡す前に、その worktree で PR をレビューし、結果を添えて渡す", async () => {
+    const { reviewer, finds, reviews } = fakeReviewer([{ ok: true, verdict: CLEAN }]);
+    const { router, observed, runs } = setup(async () => ({ ok: true, result: "PR を作りました" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+
+    expect(finds).toEqual([WORKTREE]);
+    expect(reviews).toEqual([{ cwd: WORKTREE, pr: PR }]);
+    expect(runs).toHaveLength(1);
+    expect(observed).toEqual([
+      { event: "finished", threadId: THREAD, detail: { ok: true, result: "PR を作りました" }, review: { pr: PR, rounds: 1, fixes: 0, verdict: CLEAN } },
+    ]);
+  });
+
+  it("PR の無い run は、レビューの段を飛ばして、そのまま番頭に渡す", async () => {
+    const { reviewer, reviews } = fakeReviewer([], "none");
+    const { router, observed } = setup(async () => ({ ok: true, result: "調べました" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+
+    expect(reviews).toEqual([]);
+    expect(observed).toEqual([{ event: "finished", threadId: THREAD, detail: { ok: true, result: "調べました" }, review: undefined }]);
+  });
+
+  it("主人が直接始めた run はレビューしない", async () => {
+    const { reviewer, finds } = fakeReviewer([{ ok: true, verdict: CLEAN }]);
+    const { router } = setup(async () => ({ ok: true, result: "PR を作りました" }), 1_000, undefined, reviewer);
+
+    await router.handle(message());
+
+    expect(finds).toEqual([]);
+  });
+
+  it("失敗した run はレビューしない", async () => {
+    const { reviewer, finds } = fakeReviewer([{ ok: true, verdict: CLEAN }]);
+    const { router } = setup(async () => ({ ok: false, error: "落ちた" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+
+    expect(finds).toEqual([]);
+  });
+
+  it("要修正なら、指摘を元の手代のセッションに返して直させ、もう一度レビューする", async () => {
+    const { reviewer, reviews } = fakeReviewer([
+      { ok: true, verdict: MUST_FIX },
+      { ok: true, verdict: CLEAN },
+    ]);
+    const { router, observed, runs } = setup(async () => ({ ok: true, result: "済みました" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+
+    expect(runs.map(({ run }) => run)).toEqual([
+      { kind: "start", sessionId: "session-new", cwd: WORKTREE },
+      { kind: "resume", sessionId: "session-new", cwd: WORKTREE },
+    ]);
+    expect(runs[1]?.prompt).toContain("[High] src/a.ts:10 未認証で読める");
+    expect(reviews).toHaveLength(2);
+    expect(observed).toEqual([{ event: "finished", threadId: THREAD, detail: { ok: true, result: "済みました" }, review: { pr: PR, rounds: 2, fixes: 1, verdict: CLEAN } }]);
+  });
+
+  it("直させるのは 2 回までで、それでも直すべき指摘が残れば、残った指摘を付けて番頭に渡す", async () => {
+    const { reviewer, reviews } = fakeReviewer([
+      { ok: true, verdict: MUST_FIX },
+      { ok: true, verdict: MUST_FIX },
+      { ok: true, verdict: MUST_FIX },
+    ]);
+    const { router, observed, runs } = setup(async () => ({ ok: true, result: "済みました" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+
+    expect(runs).toHaveLength(3);
+    expect(reviews).toHaveLength(3);
+    expect(observed[0]?.review).toEqual({ pr: PR, rounds: 3, fixes: 2, verdict: MUST_FIX });
+  });
+
+  it("レビュー役が失敗したら、直させずに、失敗したことを付けて番頭に渡す", async () => {
+    const { reviewer } = fakeReviewer([{ ok: false, error: "結果を返さなかった" }]);
+    const { router, observed, runs } = setup(async () => ({ ok: true, result: "済みました" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+
+    expect(runs).toHaveLength(1);
+    expect(observed[0]?.review).toEqual({ pr: PR, rounds: 0, fixes: 0, error: expect.stringContaining("結果を返さなかった") });
+  });
+
+  it("直す run が失敗したら、繰り返しをやめ、直前のレビューの結果と失敗したことを付けて番頭に渡す", async () => {
+    let calls = 0;
+    const { reviewer } = fakeReviewer([{ ok: true, verdict: MUST_FIX }]);
+    const { router, observed } = setup(
+      async () => (++calls === 1 ? { ok: true, result: "済みました" } : { ok: false, error: "push できない" }),
+      1_000,
+      undefined,
+      reviewer,
+    );
+
+    await delegate(router);
+
+    expect(observed).toEqual([
+      {
+        event: "finished",
+        threadId: THREAD,
+        detail: { ok: true, result: "済みました" },
+        review: { pr: PR, rounds: 1, fixes: 0, verdict: MUST_FIX, error: expect.stringContaining("push できない") },
+      },
+    ]);
+  });
+
+  it("PR を探せなかったら、分からなかったことを付けて番頭に渡す", async () => {
+    const { reviewer } = fakeReviewer([], new Error("gh: network"));
+    const { router, observed } = setup(async () => ({ ok: true, result: "済みました" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+
+    expect(observed[0]?.review).toEqual({ rounds: 0, fixes: 0, error: expect.stringContaining("gh: network") });
+  });
+
+  it("レビュー役の途中経過と、レビューの流れを手代のスレッドに残す", async () => {
+    const { reviewer } = fakeReviewer([
+      { ok: true, verdict: MUST_FIX },
+      { ok: true, verdict: CLEAN },
+    ]);
+    const { router, replies } = setup(async () => ({ ok: true, result: "済みました" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+    const texts = replies.flatMap((reply) => reply.events).flatMap((event) => (event.kind === "text" ? [event.text] : []));
+
+    expect(texts).toContain("レビューしています");
+    expect(texts.some((text) => text.includes("webapp-review") && text.includes(PR.url))).toBe(true);
+    expect(texts.some((text) => text.includes("要修正") && text.includes("直してもらいます"))).toBe(true);
+  });
+
+  it("レビューの段にいるあいだは、記録に進み具合を残し、終わったら記録から消す", async () => {
+    const seen: unknown[] = [];
+    const { reviewer } = fakeReviewer([
+      { ok: true, verdict: MUST_FIX },
+      { ok: true, verdict: CLEAN },
+    ]);
+    let journalRef: Map<string, RunRecord> | undefined;
+    const { router, journal } = setup(
+      async () => {
+        seen.push(journalRef?.get(THREAD)?.review);
+        return { ok: true, result: "済みました" };
+      },
+      1_000,
+      undefined,
+      {
+        find: reviewer.find,
+        review: async (cwd, pr, onEvent) => {
+          seen.push(journalRef?.get(THREAD)?.review);
+          return reviewer.review(cwd, pr, onEvent);
+        },
+      },
+    );
+    journalRef = journal;
+
+    await delegate(router);
+
+    expect(seen).toEqual([
+      undefined,
+      { report: "済みました", reviews: 0, fixes: 0, fixing: false },
+      { report: "済みました", reviews: 1, fixes: 0, fixing: true, pr: PR, verdict: MUST_FIX },
+      { report: "済みました", reviews: 1, fixes: 1, fixing: false, pr: PR, verdict: MUST_FIX },
+    ]);
+    expect([...journal.values()]).toEqual([]);
+  });
+
+  it("直させている途中で止まった run は、起動したとき手代に続きをさせてからレビューし、最初の報告に結果を添えて番頭に渡す", async () => {
+    const { reviewer, reviews } = fakeReviewer([{ ok: true, verdict: CLEAN }]);
+    const { router, sessions, journal, runs, observed } = setup(async () => ({ ok: true, result: "直しました" }), 1_000, undefined, reviewer);
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, {
+      threadId: THREAD,
+      origin: "delegate",
+      resumes: 0,
+      review: { report: "PR を作りました", reviews: 1, fixes: 0, fixing: true, pr: PR, verdict: MUST_FIX },
+    });
+
+    const [recovered] = await router.recover();
+    if (recovered?.kind === "resumed") await recovered.done;
+
+    expect(runs).toHaveLength(1);
+    expect(runs[0]?.run).toEqual({ kind: "resume", ...SESSION });
+    expect(runs[0]?.prompt).toContain("git status");
+    expect(reviews).toEqual([{ cwd: SESSION.cwd, pr: PR }]);
+    expect(observed.at(-1)).toEqual({
+      event: "finished",
+      threadId: THREAD,
+      detail: { ok: true, result: "PR を作りました" },
+      review: { pr: PR, rounds: 2, fixes: 1, verdict: CLEAN },
+    });
+    expect([...journal.values()]).toEqual([]);
+  });
+
+  it("レビューの途中で止まった run は、起動したとき手代を動かさずに、レビューからやり直す", async () => {
+    const { reviewer, reviews } = fakeReviewer([{ ok: true, verdict: CLEAN }]);
+    const { router, sessions, journal, runs, observed } = setup(undefined, 1_000, undefined, reviewer);
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 0, review: { report: "PR を作りました", reviews: 0, fixes: 0, fixing: false } });
+
+    const [recovered] = await router.recover();
+    if (recovered?.kind === "resumed") await recovered.done;
+
+    expect(runs).toEqual([]);
+    expect(reviews).toHaveLength(1);
+    expect(observed.at(-1)?.review).toEqual({ pr: PR, rounds: 1, fixes: 0, verdict: CLEAN });
+  });
+
+  it("直す run が承認の取り消しで切れたら、記録を残して番頭には知らせない", async () => {
+    let calls = 0;
+    const { reviewer } = fakeReviewer([{ ok: true, verdict: MUST_FIX }]);
+    const { router, observed, journal, approvals } = setup(
+      async (hooks) => {
+        if (++calls === 1) return { ok: true, result: "済みました" };
+        const asking = ask(hooks);
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        approvals.cancelAll();
+        await asking;
+        return { ok: true, result: "" };
+      },
+      1_000,
+      undefined,
+      reviewer,
+    );
+
+    await delegate(router);
+
+    expect(observed.filter(({ event }) => event === "finished")).toEqual([]);
+    expect(journal.get(THREAD)?.review).toEqual({ report: "済みました", reviews: 1, fixes: 0, fixing: true, pr: PR, verdict: MUST_FIX });
   });
 });
