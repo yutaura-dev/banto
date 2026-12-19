@@ -87,9 +87,10 @@ export type MainStateLocations = {
 export function mainPermissionSettings(locations: MainStateLocations): PermissionSettings {
   // env ファイルの置き場を読ませない理由: Slack のトークンがあり、.env*.local の名前でないので既存のルールに当たらないため。
   // Bash の sandbox の denyRead は Bash にしか効かず、Read の道具は権限のルールで決まる
-  const secretConfig = `Read(/${resolve(locations.configDir)}/**)`;
+  // %h の場所も並べる理由: unit は env ファイルを %h/.config/banto から読むので、XDG_CONFIG_HOME を既定以外にすると configDir とずれるため
+  const secretConfigs = [...new Set([resolve(locations.configDir), resolve(locations.home, ".config", "banto")])].map((dir) => `Read(/${dir}/**)`);
   // /proc を読ませない理由: banto 本体の /proc/<pid>/environ に、unit が env ファイルから入れたトークンがあるため
-  return { permissions: { deny: [...SECRET_ENV_FILE_DENY_RULES, secretConfig, "Read(//proc/**)", ...stateWriteDenyRules(locations)] } };
+  return { permissions: { deny: [...SECRET_ENV_FILE_DENY_RULES, ...secretConfigs, "Read(//proc/**)", ...stateWriteDenyRules(locations)] } };
 }
 
 /**
@@ -122,6 +123,10 @@ function stateWriteDenyRules({ stateDir, supervisorDir, installDir, configDir, u
     // banto や Claude Code が sandbox の外で読んで実行に使う設定。書き換えられると、次に git や番頭・手代のセッションが動くとき、
     // sandbox の外で別のものを動かせるため。checkout の .git は Bash の sandbox でも書かせないが、ファイルの道具はそれとは別に止める
     `${resolve(reposRoot)}/*/*/.git/**`,
+    // 主人がその checkout で Claude Code を開いたり、direnv の入ったシェルで cd したりすると、sandbox の外で動くため
+    `${resolve(reposRoot)}/*/*/.claude/**`,
+    `${resolve(reposRoot)}/*/*/.mcp.json`,
+    `${resolve(reposRoot)}/*/*/.envrc`,
     `${resolve(mainCwd)}/.claude/**`,
     `${resolve(mainCwd)}/.mcp.json`,
     `${resolve(home)}/.claude/**`,

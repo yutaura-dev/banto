@@ -121,8 +121,8 @@
   - 監督役の置き場、`source.git/**`、`review-mirrors/**`、`reviews/**`、`worktrees/**`
   - `releases/**`、`current/**`、`tools/**`（unit が起こす bun）。state の根と、unit と同じ規則で決まる根（`XDG_STATE_HOME`。`BANTO_STATE_DIR` に従わない）の両方
   - systemd のユーザー unit と drop-in を探す場所（`<XDG_CONFIG_HOME>/systemd/user`・`user.control`、`<XDG_DATA_HOME>/systemd/user`、`<XDG_RUNTIME_DIR>/systemd/user`・`user.control`）、ユーザーマネージャの環境（`environment.d`）、unit が読む env ファイルの置き場（`~/.config/banto`）。XDG の値と、unit が `%h` で決め打ちしている場所の両方を並べる
-  - banto や Claude Code が sandbox の外で読んで実行に使う設定: 主人の checkout の `.git`（`<reposRoot>/*/*/.git/**`。Bash の sandbox では前から書かせないが、ファイルの道具は別に止める）、番頭の作業ディレクトリの `.claude/**` と `.mcp.json`、`~/.claude/**` と `~/.claude.json`、git の設定（`~/.gitconfig`、`~/.config/git/**`、`<XDG_CONFIG_HOME>/git/**`）
-- env ファイルの置き場と `/proc` は `Read` も止める（`/proc/<pid>/environ` には、unit が env ファイルから入れた値がある）。Slack のトークンがあり、`.env*.local` の名前でないので、前からのルールに当たらなかった。Bash の sandbox の `denyRead` は Bash にしか効かない
+  - banto や Claude Code が sandbox の外で読んで実行に使う設定: 主人の checkout の `.git`（`<reposRoot>/*/*/.git/**`。Bash の sandbox では前から書かせないが、ファイルの道具は別に止める）、主人の checkout の `.claude/**`・`.mcp.json`・`.envrc`（主人がその checkout で Claude Code を開いたり cd したりしたときに使われる）、番頭の作業ディレクトリの `.claude/**` と `.mcp.json`、`~/.claude/**` と `~/.claude.json`、git の設定（`~/.gitconfig`、`~/.config/git/**`、`<XDG_CONFIG_HOME>/git/**`）
+- env ファイルの置き場（`<XDG_CONFIG_HOME>/banto` と、unit が `%h` で決め打ちしている `~/.config/banto` の両方）と `/proc` は `Read` も止める（`/proc/<pid>/environ` には、unit が env ファイルから入れた値がある）。Slack のトークンがあり、`.env*.local` の名前でないので、前からのルールに当たらなかった。Bash の sandbox の `denyRead` は Bash にしか効かない
 - state を丸ごと（`<stateDir>/**`）止めない。番頭の作業ディレクトリ（`<stateDir>/main`、画像の置き場を含む）も止まるため。glob の `*` は `/` をまたがないので、直下の `*.json` は `main/` の下に当たらない
 - 同梱の CLI を偽の Messages API につないで確かめた（`test/worker/main-state-deny.sdk.test.ts`）。この版では、Write の道具を止めるのは `Edit(...)` のルールで、`Write(...)` のルールは効かなかった。版が上がっても止まるよう両方を並べる
 - **Bash の sandbox が無い構成（`BANTO_BASH_SANDBOX=off`）では、この守りは Bash からの書き込みに効かない。** deny はファイルの道具のルールで、Bash の書き込みを止めるのは sandbox だけのため。sandbox を有効にした構成でだけ、番頭の Bash の書き込みは、作業ディレクトリ・一時の場所・画像の置き場・主人の checkout の `.git`・キャッシュに限られ（ADR-0021）、state の直下や監督役の置き場には届かない

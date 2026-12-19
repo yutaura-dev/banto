@@ -155,6 +155,29 @@ describe("mainPermissionSettings", () => {
     expect(settings.permissions.deny).toContain("Write(//home/someone/.config/banto/**)");
   });
 
+  it("XDG_CONFIG_HOME を変えても、unit が %h で決め打ちしている env ファイルの置き場を読ませない", () => {
+    const moved = mainPermissionSettings({
+      stateDir: "/srv/banto",
+      supervisorDir: "/srv/banto/supervisor",
+      installDir: "/srv/banto",
+      configDir: "/home/someone/.xdg-config/banto",
+      unitsDirs: [],
+      reposRoot: "/w",
+      mainCwd: "/srv/banto/main",
+      home: "/home/someone",
+      configHome: "/home/someone/.xdg-config",
+    });
+    expect(moved.permissions.deny).toContain("Read(//home/someone/.xdg-config/banto/**)");
+    expect(moved.permissions.deny).toContain("Read(//home/someone/.config/banto/**)");
+  });
+
+  it("主人の checkout で Claude Code や direnv が sandbox の外で実行に使う設定を書き換えさせない", () => {
+    for (const path of ["/home/someone/work/*/*/.claude/**", "/home/someone/work/*/*/.mcp.json", "/home/someone/work/*/*/.envrc"]) {
+      expect(settings.permissions.deny).toContain(`Edit(/${path})`);
+      expect(settings.permissions.deny).toContain(`Write(/${path})`);
+    }
+  });
+
   it("監督役が state の外にあるときは、その場所を止める", () => {
     const outside = mainPermissionSettings({ stateDir: "/srv/banto", supervisorDir: "/home/someone/.local/state/banto/supervisor", installDir: "/srv/banto", configDir: "/home/someone/.config/banto", unitsDirs: [], reposRoot: "/w", mainCwd: "/srv/banto/main", home: "/home/someone", configHome: "/home/someone/.config" });
     expect(outside.permissions.deny).toContain("Write(//home/someone/.local/state/banto/supervisor/**)");
