@@ -100,9 +100,9 @@ async function change(deps: ChangeSettingsDeps, changes: SettingChange[]): Promi
   const after = updateSettingsContent(before, next);
   if (after === before) return failure("設定のファイルは変わりません。書くことがないので、主人に尋ねませんでした");
   const afterSettings = parseSettingsFile(after, deps.policy);
-  for (const path of (afterSettings.get("BANTO_WORKER_BASH_SANDBOX_READ_PATHS") ?? "").split(",").filter((item) => item !== "")) {
+  for (const [index, path] of (afterSettings.get("BANTO_WORKER_BASH_SANDBOX_READ_PATHS") ?? "").split(",").filter((item) => item !== "").entries()) {
     const error = await deps.checkReadPath(path);
-    if (error !== undefined) return failure(`BANTO_WORKER_BASH_SANDBOX_READ_PATHS: ${error}`);
+    if (error !== undefined) return failure(`BANTO_WORKER_BASH_SANDBOX_READ_PATHS の ${index + 1} 番目の要素: ${error}`);
   }
   try {
     deps.validateConfig(applySettings(deps.baseline, afterSettings));

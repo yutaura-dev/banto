@@ -71,7 +71,7 @@ export function validateSetting(key: string, value: string, policy: SettingsPoli
     case "BANTO_MAIN_BASH_SANDBOX_DOMAINS":
     case "BANTO_WORKER_BASH_SANDBOX_DOMAINS":
       return validateList(key, value, (item) =>
-        DOMAIN.test(item) ? undefined : `${item} はドメインの形ではありません（小文字のホスト名か、2 段以上の名前に付けた *.。ポートや IP アドレスは書けません）`,
+        DOMAIN.test(item) ? undefined : `ドメインの形ではありません（小文字のホスト名か、2 段以上の名前に付けた *.。ポートや IP アドレスは書けません）`,
       );
     case "BANTO_WORKER_BASH_SANDBOX_READ_PATHS":
       return validateList(key, value, (item) => validateReadPath(item, policy));
@@ -84,24 +84,25 @@ function validateList(key: string, value: string, validateItem: (item: string) =
   const items = value.split(",");
   // 空の要素を断る理由: 末尾のカンマなどの書き損じを、黙って読み飛ばさないため
   if (items.some((item) => item === "")) return `${key} は空でない要素のカンマ区切りです（空白も入れません）`;
-  for (const item of items) {
+  // 何番目かだけを書き、要素の値を写さない理由: 誤って秘匿値を並びに書いたとき、理由が起動の退避の知らせ（ログ・#main・チーフ）に流れるため
+  for (const [index, item] of items.entries()) {
     const error = validateItem(item);
-    if (error !== undefined) return `${key}: ${error}`;
+    if (error !== undefined) return `${key} の ${index + 1} 番目の要素: ${error}`;
   }
   return undefined;
 }
 
 function validateReadPath(path: string, policy: SettingsPolicy): string | undefined {
   // normalize と比べる理由: .. や // や末尾の / があると、方針で比べる場所と sandbox が開く場所がずれうるため
-  if (!ABSOLUTE_PATH.test(path) || posix.normalize(path) !== path || path.endsWith("/")) return `${path} は正規化した絶対パスではありません`;
-  if (isSameOrInside(policy.home, path)) return `${path} はホームそのものかその上で、秘匿値ごと読めてしまいます`;
+  if (!ABSOLUTE_PATH.test(path) || posix.normalize(path) !== path || path.endsWith("/")) return "正規化した絶対パスではありません";
+  if (isSameOrInside(policy.home, path)) return "ホームそのものかその上で、秘匿値ごと読めてしまいます";
   // ホームの外を断る理由: /tmp のように担当自身が書ける場所を含み、読ませたあとに symlink へ差し替えられうるため
-  if (!isSameOrInside(path, policy.home)) return `${path} はホームの下ではありません`;
+  if (!isSameOrInside(path, policy.home)) return "ホームの下ではありません";
   for (const dir of policy.protectedDirs) {
-    if (isSameOrInside(path, dir) || isSameOrInside(dir, path)) return `${path} は banto の秘匿値・資格情報・状態の置き場（${dir}）に重なります`;
+    if (isSameOrInside(path, dir) || isSameOrInside(dir, path)) return `banto の秘匿値・資格情報・状態の置き場（${dir}）に重なります`;
   }
   for (const dir of policy.writableDirs) {
-    if (isSameOrInside(path, dir) || isSameOrInside(dir, path)) return `${path} はチーフや担当が書ける場所（${dir}）に重なり、symlink に差し替えられうります`;
+    if (isSameOrInside(path, dir) || isSameOrInside(dir, path)) return `チーフや担当が書ける場所（${dir}）に重なり、symlink に差し替えられえます`;
   }
   return undefined;
 }
@@ -203,9 +204,9 @@ export async function checkReadPathOnDisk(path: string): Promise<string | undefi
   for (const part of path.split("/").filter((segment) => segment !== "")) {
     current = posix.join(current, part);
     try {
-      if ((await lstat(current)).isSymbolicLink()) return `${path} の途中の ${current} が symlink です。行き先の実際の場所を書いてください`;
+      if ((await lstat(current)).isSymbolicLink()) return "途中の段に symlink があります。行き先の実際の場所を書いてください";
     } catch {
-      return `${path} がありません（無い場所は、あとから symlink を置かれうるので書けません）`;
+      return "ありません（無い場所は、あとから symlink を置かれうるので書けません）";
     }
   }
   return undefined;

@@ -156,6 +156,25 @@ describe("値の形", () => {
     expect(validateSetting("BANTO_SLACK_BOT_TOKEN", "xoxb-1", POLICY)).toBeString();
   });
 
+  it.each([
+    ["BANTO_WORKER_BASH_SANDBOX_DOMAINS", "example.org,xoxb-secret-1"],
+    ["BANTO_MAIN_BASH_SANDBOX_DOMAINS", "xoxb-secret-1"],
+    ["BANTO_WORKER_BASH_SANDBOX_READ_PATHS", "/home/someone/.aws,xoxb-secret-1"],
+    ["BANTO_WORKER_BASH_SANDBOX_READ_PATHS", "/home/someone/xoxb-secret-1/../x"],
+    ["BANTO_WORKER_BASH_SANDBOX_READ_PATHS", "/opt/xoxb-secret-1"],
+    ["BANTO_WORKER_BASH_SANDBOX_READ_PATHS", "/home/someone/.config/banto/xoxb-secret-1"],
+    ["BANTO_WORKER_BASH_SANDBOX_READ_PATHS", "/home/someone/.bun/xoxb-secret-1"],
+  ])("%s の断る理由には、要素の値を写さず、何番目かだけを書く", (key, value) => {
+    const error = validateSetting(key, value, POLICY) ?? "";
+    expect(error).not.toContain("xoxb-secret-1");
+    expect(error).toMatch(/番目/);
+  });
+
+  it("起動のときの読み込みの理由にも、並びの要素の値を写さない", () => {
+    expect(() => parseSettingsFile("BANTO_WORKER_BASH_SANDBOX_DOMAINS=xoxb-secret-1\n", POLICY)).toThrow(/1 行目/);
+    expect(() => parseSettingsFile("BANTO_WORKER_BASH_SANDBOX_DOMAINS=xoxb-secret-1\n", POLICY)).not.toThrow(/xoxb-secret-1/);
+  });
+
   it("改行を含む値は、ほかの鍵を書き足せるので断る", () => {
     expect(validateSetting("BANTO_WORKER_REVIEW", "on\nBANTO_DEPLOY_REPO=x", POLICY)).toBeString();
   });
@@ -246,9 +265,11 @@ describe("読ませる場所を、ディスクの上で確かめる", () => {
     expect(await checkReadPathOnDisk(join(root, "real", "docs"))).toBeUndefined();
   });
 
-  it("symlink そのものは、行き先が見えないので断る", async () => {
+  it("symlink そのものは、行き先が見えないので断る。理由にパスは写さない", async () => {
     await symlink(join(root, "secret"), join(root, "link"));
-    expect(await checkReadPathOnDisk(join(root, "link"))).toBeString();
+    const error = await checkReadPathOnDisk(join(root, "link"));
+    expect(error).toBeString();
+    expect(error).not.toContain(root);
   });
 
   it("途中の段が symlink なら断る", async () => {
