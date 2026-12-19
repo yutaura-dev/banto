@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { approvalCard, describeOutcome } from "../../../src/adapters/chat/render";
+import { cardToBlockKit, cardToFallbackText } from "@chat-adapter/slack";
+import { approvalCard, describeOutcome, settledApprovalCard } from "../../../src/adapters/chat/render";
 
 describe("approvalCard", () => {
   it("入力が長くて全部を出せないときは、省いた文字数をカードに明記する", () => {
@@ -22,6 +23,27 @@ describe("approvalCard", () => {
     const request = { id: "a-1", toolName: "Write", input: { file_path: "a.txt" } };
 
     expect(JSON.stringify(approvalCard(request, "U-owner"))).not.toContain("表示していません");
+  });
+});
+
+describe("承認のカードの主人へのメンション", () => {
+  const request = { id: "a-1", toolName: "Bash", input: { command: "ls" } };
+
+  it("判断を待つカードは、本文の頭で主人にメンションする", () => {
+    const blocks = cardToBlockKit(approvalCard(request, "U0OWNER")) as { type: string; text?: { type: string; text: string } }[];
+
+    const firstBody = blocks.find((block) => block.type === "section");
+    expect(firstBody?.text).toEqual({ type: "mrkdwn", text: "<@U0OWNER>" });
+  });
+
+  it("通知に使われるカードの代わりの文にもメンションが入る", () => {
+    expect(cardToFallbackText(approvalCard(request, "U0OWNER"))).toContain("<@U0OWNER>");
+  });
+
+  it("決着したあとのカードにはメンションを残さない", () => {
+    const settled = settledApprovalCard(request, { kind: "allow", by: "U0OWNER" });
+
+    expect(JSON.stringify(cardToBlockKit(settled))).not.toContain("<@");
   });
 });
 
