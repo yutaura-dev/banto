@@ -558,7 +558,11 @@ export class WorkerRouter {
         deniedTools: result.deniedTools ?? [],
       });
       if (!result.ok) {
-        const known = { ...(result.files === undefined ? {} : { files: result.files }), ...(result.alerts === undefined || result.alerts.length === 0 ? {} : { alerts: result.alerts }) };
+        const known = {
+          ...(result.files === undefined ? {} : { files: result.files }),
+          ...(result.alerts === undefined || result.alerts.length === 0 ? {} : { alerts: result.alerts }),
+          ...(result.pluginCommit === undefined ? {} : { pluginCommit: result.pluginCommit }),
+        };
         return end({ ...progress, pr, ...known }, roundFailure);
       }
       progress = {
@@ -568,6 +572,7 @@ export class WorkerRouter {
         verdict: result.verdict,
         files: result.files,
         ...(result.alerts.length === 0 ? {} : { alerts: result.alerts }),
+        pluginCommit: result.pluginCommit,
       };
       if (!needsFix(result.verdict)) {
         await this.note(reply, `レビューの結果は「${result.verdict.temperature}」でした。番頭に渡します。`);
@@ -733,7 +738,7 @@ class LazyReply {
 }
 
 function reviewReport(progress: ReviewProgress, failure?: StageFailure): ReviewReport {
-  const { pr, reviews, fixes, verdict, alerts, sensitiveFixPaths } = progress;
+  const { pr, reviews, fixes, verdict, alerts, sensitiveFixPaths, pluginCommit } = progress;
   return {
     ...(pr === undefined ? {} : { pr }),
     rounds: reviews,
@@ -741,6 +746,7 @@ function reviewReport(progress: ReviewProgress, failure?: StageFailure): ReviewR
     ...(verdict === undefined ? {} : { verdict }),
     ...(alerts === undefined ? {} : { alerts }),
     ...(sensitiveFixPaths === undefined ? {} : { sensitiveFixPaths }),
+    ...(pluginCommit === undefined ? {} : { pluginCommit }),
     ...(failure === undefined ? {} : { reason: failure.reason, error: errorLine(failure.error) }),
   };
 }

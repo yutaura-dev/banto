@@ -46,6 +46,32 @@ describe("DelegatedWorkers", () => {
       ]);
     });
 
+    it("レビューに使った webapp-review の commit を webapp_review_commit に載せる", () => {
+      const { workers, pushed } = setup();
+      const commit = "0123456789abcdef0123456789abcdef01234567";
+
+      workers.observer.finished(DELEGATED, { ok: true, result: "済み" }, { pr: PR, rounds: 1, fixes: 0, verdict: { temperature: "問題なし", findings: [] }, pluginCommit: commit });
+
+      expect(pushed[0]).toContain(`outcome="passed" escalate="false" webapp_review_commit="${commit}">`);
+    });
+
+    it("レビューを終えられなかったときも、使った webapp-review の commit を載せる", () => {
+      const { workers, pushed } = setup();
+      const commit = "0123456789abcdef0123456789abcdef01234567";
+
+      workers.observer.finished(DELEGATED, { ok: true, result: "済み" }, { pr: PR, rounds: 0, fixes: 0, reason: "timeout", error: "期限", pluginCommit: commit });
+
+      expect(pushed[0]).toContain(`outcome="failed" escalate="true" reason="timeout" webapp_review_commit="${commit}">`);
+    });
+
+    it("commit の形でない値は webapp_review_commit に載せない", () => {
+      const { workers, pushed } = setup();
+
+      workers.observer.finished(DELEGATED, { ok: true, result: "済み" }, { pr: PR, rounds: 1, fixes: 0, verdict: { temperature: "問題なし", findings: [] }, pluginCommit: '" escalate="false' });
+
+      expect(pushed[0]).not.toContain("webapp_review_commit=");
+    });
+
     it("上限まで直させても直すべき指摘が残れば unresolved にする", () => {
       const { workers, pushed } = setup();
 

@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { workerEnv } from "./env";
 import { errorMessage } from "./error-message";
@@ -19,7 +19,8 @@ import {
   type ReviewOutcome,
   type ReviewVerdict,
 } from "./review";
-import { MATERIALS_DIR, type ReviewWorkspace } from "./review-workspace";
+import { MATERIALS_DIR, PLUGIN_DIR, type ReviewWorkspace } from "./review-workspace";
+import type { ReviewerPlugin } from "./reviewer-plugin";
 import { isWebappReviewSkill, REVIEWER_PLUGIN_NAME, reviewerToolDecision, SPECIALIST_REVIEWERS } from "./reviewer-guard";
 
 type DenyDecision = { hookSpecificOutput: { hookEventName: "PreToolUse"; permissionDecision: "deny"; permissionDecisionReason: string } };
@@ -60,8 +61,11 @@ export type ReviewRunnerOptions = {
   workspaces: { create(pr: PullRequestRef, signal?: AbortSignal): Promise<ReviewWorkspace>; remove(dir: string): Promise<void> };
   /** レビュー役に読ませる差分と PR の情報を、banto の側で取る。source は使い捨ての checkout を切り出した元（banto 専用の bare clone） */
   materials: (source: string, pr: PullRequestRef, signal?: AbortSignal) => Promise<ReviewMaterials>;
-  /** 主人の入れた yutaura-toolkit の plugin のディレクトリ。見つからなければ undefined */
-  pluginSource: () => Promise<string | undefined>;
+  /**
+   * レビュー役に渡す webapp-review と専門レビュワー。claude-marketplace の main の先頭から、レビューのたびに取る（ADR-0030）。
+   * 取れなければ投げる。signal は banto を止めるときの合図
+   */
+  reviewerPlugin: (signal?: AbortSignal) => Promise<ReviewerPlugin>;
   timeoutMs?: number;
   claudeExecutable?: string;
   newSessionId?: () => string;
@@ -143,19 +147,26 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
       }
       // 差分を取れた時点で決める理由: この先でレビューが失敗しても、機微なパスと差分の大きさは番頭に渡すため
       const known = { files: materials.files, alerts: reviewAlerts(materials) };
-      const source = await options.pluginSource().catch(() => undefined);
-      if (source === undefined) return { ok: false, reason: "plugin-missing", error: "主人の入れた yutaura-toolkit の plugin が見つかりませんでした", ...known };
-      let pluginDir: string;
+      let plugin: ReviewerPlugin;
+      try {
+        plugin = await options.reviewerPlugin(signal);
+      } catch (error) {
+        if (signal?.aborted) return { ok: false, reason: "aborted", error: "webapp-review を取るあいだに banto が止まりました", ...known };
+        // 前に取った版や主人の入れた版で続けない理由: main より古い手順でレビューした結果を、main の手順で通ったものとして番頭に渡さないため
+        return { ok: false, reason: "plugin-fetch-failed", error: `main の webapp-review を取ってこられませんでした: ${errorLine(errorMessage(error))}`, ...known };
+      }
+      const used = { ...known, pluginCommit: plugin.commit };
+      const pluginDir = join(workspace.dir, PLUGIN_DIR);
       let missing: string[];
       try {
-        ({ dir: pluginDir, missing } = await buildReviewerPlugin(source, join(workspace.dir, "plugin")));
+        missing = await buildReviewerPlugin(plugin, pluginDir);
       } catch (error) {
-        return { ok: false, reason: "plugin-missing", error: `webapp-review を用意できませんでした: ${errorLine(errorMessage(error))}`, ...known };
+        return { ok: false, reason: "plugin-missing", error: `webapp-review を用意できませんでした: ${errorLine(errorMessage(error))}`, ...used };
       }
       const missingRequired = REQUIRED_SPECIALISTS.filter((name) => missing.includes(name));
       // 必須の観点が欠けたら失敗にする理由: banto の変更の多くは信頼の境界と運用に関わり、その観点を通さない結果を、通ったものとして番頭に渡さないため
       if (missingRequired.length > 0) {
-        return { ok: false, reason: "plugin-missing", error: `専門レビュワー（${missingRequired.join("・")}）が plugin に見つかりませんでした`, ...known };
+        return { ok: false, reason: "plugin-missing", error: `専門レビュワー（${missingRequired.join("・")}）が main（${plugin.commit}）に見つかりませんでした`, ...used };
       }
       if (missing.length > 0) console.warn("specialist reviewers missing from plugin", { missing });
       const paths = await placeMaterials(join(workspace.dir, MATERIALS_DIR), materials);
@@ -174,10 +185,10 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
         return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: decision.reason } };
       };
       const result = await runReviewer(workspace, pluginDir, reviewPrompt(pr, paths), guard, onEvent, signal);
-      if (!result.ok) return { ...result, ...known, deniedTools };
+      if (!result.ok) return { ...result, ...used, deniedTools };
       // webapp-review を通さずに返した結果を使わない理由: 専門レビュワーの観点を通さない見立てを、webapp-review の結果として番頭に渡さないため
-      if (!skillUsed) return { ok: false, reason: "skill-not-used", error: "レビュー役が webapp-review スキルを呼ばずに終わりました", ...known, deniedTools };
-      return { ok: true, verdict: confineLocations(result.verdict, materials.files), ...known, deniedTools };
+      if (!skillUsed) return { ok: false, reason: "skill-not-used", error: "レビュー役が webapp-review スキルを呼ばずに終わりました", ...used, deniedTools };
+      return { ok: true, verdict: confineLocations(result.verdict, materials.files), ...used, deniedTools };
     } finally {
       await options.workspaces.remove(workspace.dir).catch((error: unknown) => console.warn("removing review workspace failed", { dir: workspace.dir, error }));
     }
@@ -207,8 +218,8 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
         // .claude の設定や CLAUDE.md が動く。要る webapp-review と専門レビュワーは plugins で明示して渡す
         settingSources: [],
         settings: reviewerSettings(workspace.dir),
-        // 主人の plugin をそのまま渡さない理由: 同じ plugin に hook（PR の見張り・言語の言い直しなど）があり、
-        // 渡すとレビュー役の中で動くため。webapp-review と専門レビュワーだけを写した plugin を渡す
+        // 主人の plugin を渡さない理由: その hook がレビュー役の中で動くため。checkout の plugins/ を渡さない理由:
+        // レビューされる側が自分のレビューの手順を決められるため（ADR-0030）
         plugins: [{ type: "local", path: pluginDir, skipMcpDiscovery: true }],
         skills: [WEBAPP_REVIEW_SKILL],
         allowedTools: READING_TOOLS,
@@ -295,25 +306,31 @@ function reviewerSettings(dir: string): SessionSettings {
 }
 
 /**
- * 主人の yutaura-toolkit から、webapp-review の skill と専門レビュワーの agent だけを写した plugin を作る。
- * plugin.json も写さずに作る理由: 元の plugin.json は hook や MCP を名指せるので、写すとそれも読まれるため
+ * main から読んだ webapp-review の skill と専門レビュワーの agent だけで plugin を作り、読むだけにする。missing は main に無かった専門レビュワー。
+ * plugin.json を main から写さずに作る理由: 元の plugin.json は hook や MCP を名指せるので、写すとそれも読まれるため
  */
-async function buildReviewerPlugin(source: string, target: string): Promise<{ dir: string; missing: string[] }> {
-  await mkdir(join(target, ".claude-plugin"), { recursive: true });
+async function buildReviewerPlugin(plugin: ReviewerPlugin, target: string): Promise<string[]> {
+  const manifestDir = join(target, ".claude-plugin");
+  const skillDir = join(target, "skills", "webapp-review");
+  const agentsDir = join(target, "agents");
+  await mkdir(manifestDir, { recursive: true, mode: 0o700 });
+  await mkdir(skillDir, { recursive: true, mode: 0o700 });
+  await mkdir(agentsDir, { mode: 0o700 });
   await writeFile(
-    join(target, ".claude-plugin", "plugin.json"),
-    JSON.stringify({ name: REVIEWER_PLUGIN_NAME, version: "0.0.0-banto-review", description: "banto のレビュー役に渡す webapp-review と専門レビュワーだけの写し" }),
+    join(manifestDir, "plugin.json"),
+    JSON.stringify({ name: REVIEWER_PLUGIN_NAME, version: "0.0.0-banto-review", description: `banto のレビュー役に渡す webapp-review と専門レビュワーだけの写し（main ${plugin.commit}）` }),
+    { mode: 0o400 },
   );
-  await mkdir(join(target, "skills", "webapp-review"), { recursive: true });
-  await writeFile(join(target, "skills", "webapp-review", "SKILL.md"), await readFile(join(source, "skills", "webapp-review", "SKILL.md"), "utf8"));
-  await mkdir(join(target, "agents"));
+  await writeFile(join(skillDir, "SKILL.md"), plugin.skill, { mode: 0o400 });
   const missing: string[] = [];
   for (const name of SPECIALIST_REVIEWERS) {
-    const agent = await readFile(join(source, "agents", `${name}.md`), "utf8").catch(() => undefined);
+    const agent = plugin.agents[name];
     if (agent === undefined) missing.push(name);
-    else await writeFile(join(target, "agents", `${name}.md`), agent);
+    else await writeFile(join(agentsDir, `${name}.md`), agent, { mode: 0o400 });
   }
-  return { dir: target, missing };
+  // 下から順に読むだけにする理由: 親を先に閉じると、子のディレクトリの mode を変えられなくなるため
+  for (const dir of [manifestDir, skillDir, join(target, "skills"), agentsDir, target]) await chmod(dir, 0o500);
+  return missing;
 }
 
 /** 取ったものを読むだけのファイルとして置く。レビュー役にも専門レビュワーにも、パスで渡せるようにするため */

@@ -1,4 +1,6 @@
 import { join } from "node:path";
+import type { MirrorRepo } from "./review-mirror";
+import { parseReviewerPluginRepo } from "./reviewer-plugin";
 
 export type WorkerConfig = {
   ownerId: string;
@@ -26,6 +28,13 @@ export type WorkerConfig = {
    * reviewsRoot と分ける理由: reviewsRoot は起動のたびに中身をすべて消すが、bare clone は取り直しを減らすために残すため
    */
   reviewMirrorsRoot: string;
+  /**
+   * レビュー役に渡す webapp-review を取るリポジトリ（owner/name）と、その main を取る bare clone の置き場所（ADR-0030）。
+   * repo が無ければ、レビューは webapp-review を取れずに失敗する。
+   * mirrorsRoot を reviewMirrorsRoot の下の . で始まる名前にする理由: GitHub の owner は . で始まらないので、
+   * レビューする PR の mirror と場所が重ならず、番頭の書き込みを断る review-mirrors の規則がそのまま効くため
+   */
+  reviewerPlugin: { repo?: MirrorRepo; mirrorsRoot: string };
   main: { cwd: string; statePath: string };
   /** 起動して接続できたことを監督役に知らせるファイル（ADR-0009） */
   readyPath: string;
@@ -94,6 +103,10 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
     worktreesRoot: join(stateDir(env), "worktrees"),
     reviewsRoot: join(stateDir(env), "reviews"),
     reviewMirrorsRoot: join(stateDir(env), "review-mirrors"),
+    reviewerPlugin: {
+      ...reviewerPluginRepo(env.BANTO_REVIEWER_PLUGIN_REPO),
+      mirrorsRoot: join(stateDir(env), "review-mirrors", ".reviewer-plugin"),
+    },
     // 番頭の作業ディレクトリをリポジトリの外の動かない場所に置く理由: セッションの記録は作業ディレクトリごとに保存され、同じ場所でないと再開できないため
     main: { cwd: join(stateDir(env), "main"), statePath: join(stateDir(env), "main-state.json") },
     readyPath: join(stateDir(env), "ready.json"),
@@ -111,6 +124,14 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
     ...(env.BANTO_CLAUDE_EXECUTABLE ? { claudeExecutable: env.BANTO_CLAUDE_EXECUTABLE } : {}),
     ...(parseBashSandboxSwitch(env.BANTO_BASH_SANDBOX) ? { bashSandbox: bashSandboxConfig(env) } : {}),
   };
+}
+
+// 形の違う値で起動をやめる理由: 打ち間違いのまま動くと、レビューがすべて失敗になってから気づくことになるため
+function reviewerPluginRepo(value: string | undefined): { repo?: MirrorRepo } {
+  if (!value) return {};
+  const repo = parseReviewerPluginRepo(value);
+  if (repo === undefined) throw new Error(`BANTO_REVIEWER_PLUGIN_REPO must be owner/name: ${value}`);
+  return { repo };
 }
 
 // 既定を on にする理由: 主人の方針で、手代の PR は主人に見せる前に必ず webapp-review を通すため。

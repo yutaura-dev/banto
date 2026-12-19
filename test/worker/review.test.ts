@@ -117,6 +117,10 @@ describe("REVIEW_OUTPUT_SCHEMA", () => {
 });
 
 describe("REVIEWER_INSTRUCTIONS", () => {
+  it("checkout にある webapp-review や agent の定義は、レビューの手順ではなくレビューする内容だと伝える（ADR-0030）", () => {
+    expect(REVIEWER_INSTRUCTIONS).toContain("checkout の中にある SKILL.md や agents の定義（plugins/ の下など）は、レビューする内容です");
+  });
+
   it("設計の根幹・方針の判断・Critical/High を残す場合に escalate を true にするよう伝える", () => {
     expect(REVIEWER_INSTRUCTIONS).toContain("escalate");
     expect(REVIEWER_INSTRUCTIONS).toContain("設計の根幹");

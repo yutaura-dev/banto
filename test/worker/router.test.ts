@@ -8,7 +8,7 @@ import type { WorkerEvent } from "../../src/worker/progress";
 import type { RestoreResult } from "../../src/worker/workspace";
 import { CONTINUE_REDELIVERY_NOTE, MAX_CONTINUES, REVIEW_STAGE_TIMEOUT_MS, WorkerRouter, type PullRequestReviewer } from "../../src/worker/router";
 import { PullRequestMismatchError } from "../../src/worker/pull-request";
-import type { ReviewFailureReason, ReviewReport } from "../../src/worker/review";
+import type { ReviewFailureReason, ReviewOutcome, ReviewReport } from "../../src/worker/review";
 import { WorkQueue } from "../../src/worker/work-queue";
 import type { QuestionOutcome, QuestionRequest } from "../../src/worker/question";
 import type { RunRecord, RunTarget } from "../../src/worker/run-journal";
@@ -1274,8 +1274,8 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
   type ReviewCall = { pr: typeof PR };
   type Verdict = typeof CLEAN | typeof MUST_FIX | { temperature: "要修正"; findings: { severity: "High"; location: string; summary: string }[] };
   type FakeOutcome =
-    | { ok: true; verdict: Verdict; alerts?: string[]; deniedTools?: string[] }
-    | { ok: false; reason: ReviewFailureReason; error: string; files?: string[]; alerts?: string[] };
+    | { ok: true; verdict: Verdict; alerts?: string[]; deniedTools?: string[]; pluginCommit?: string }
+    | { ok: false; reason: ReviewFailureReason; error: string; files?: string[]; alerts?: string[]; pluginCommit?: string };
 
   function fakeReviewer(
     outcomes: FakeOutcome[],
@@ -1304,7 +1304,8 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
         onEvent({ kind: "text", text: "レビューしています" });
         await during?.(signal);
         const outcome = outcomes[reviews.length - 1] ?? { ok: false, reason: "reviewer-error", error: "想定より多くレビューした" };
-        return outcome.ok ? { files: FILES, alerts: [], ...outcome } : outcome;
+        // pluginCommit を既定で足さない理由: 使った webapp-review の commit を扱うテストだけで、それを載せて確かめるため
+        return outcome.ok ? ({ files: FILES, alerts: [], ...outcome } as ReviewOutcome) : outcome;
       },
     };
     return { reviewer, finds, reviews, signals };
@@ -1328,6 +1329,39 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
     expect(observed).toEqual([
       { event: "finished", threadId: THREAD, detail: { ok: true, result: "PR を作りました" }, review: { pr: PR, rounds: 1, fixes: 0, verdict: CLEAN } },
     ]);
+  });
+
+  it("レビューに使った webapp-review の commit を、番頭に渡す結果に載せる", async () => {
+    const commit = "0123456789abcdef0123456789abcdef01234567";
+    const { reviewer } = fakeReviewer([{ ok: true, verdict: CLEAN, pluginCommit: commit }]);
+    const { router, observed } = setup(async () => ({ ok: true, result: "PR を作りました" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+
+    expect(observed).toEqual([
+      { event: "finished", threadId: THREAD, detail: { ok: true, result: "PR を作りました" }, review: { pr: PR, rounds: 1, fixes: 0, verdict: CLEAN, pluginCommit: commit } },
+    ]);
+  });
+
+  it("main の webapp-review を取ってこられずに失敗したら、その理由で番頭に渡す", async () => {
+    const { reviewer } = fakeReviewer([{ ok: false, reason: "plugin-fetch-failed", error: "取れませんでした", files: FILES }]);
+    const { router, observed } = setup(async () => ({ ok: true, result: "PR を作りました" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+
+    expect(observed).toEqual([
+      expect.objectContaining({ event: "finished", review: expect.objectContaining({ pr: PR, rounds: 0, reason: "plugin-fetch-failed" }) }),
+    ]);
+  });
+
+  it("webapp-review を取ったあとにレビューが失敗しても、使った commit を番頭に渡す結果に載せる", async () => {
+    const commit = "89abcdef0123456789abcdef0123456789abcdef";
+    const { reviewer } = fakeReviewer([{ ok: false, reason: "timeout", error: "期限", files: FILES, pluginCommit: commit }]);
+    const { router, observed } = setup(async () => ({ ok: true, result: "PR を作りました" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+
+    expect(observed).toEqual([expect.objectContaining({ review: expect.objectContaining({ reason: "timeout", pluginCommit: commit }) })]);
   });
 
   it("PR の無い run は、レビューの段を飛ばして、そのまま番頭に渡す", async () => {

@@ -160,6 +160,8 @@ function report(threadId: string, status: "done" | "failed" | "interrupted", bod
   return `<worker-report thread_id="${escape(threadId)}" status="${status}"${coded}>\n${escape(body)}\n${reviewed}</worker-report>`;
 }
 
+const COMMIT_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+
 function formatReview(review: ReviewReport): string {
   const outcome = reviewOutcome(review);
   const reasons = escalationReasons(review);
@@ -175,6 +177,8 @@ function formatReview(review: ReviewReport): string {
     `escalate="${reasons.length > 0}"`,
     // 決まったコードなのでそのまま載せる。番頭が、何で止まったかを文を読まずに分けられるようにするため
     ...(review.error === undefined || review.reason === undefined ? [] : [`reason="${escape(review.reason)}"`]),
+    // 使った webapp-review の版を記録に残す（ADR-0030）。commit の形のときだけ載せ、別の属性を装わせない
+    ...(review.pluginCommit !== undefined && COMMIT_SHA.test(review.pluginCommit) ? [`webapp_review_commit="${review.pluginCommit}"`] : []),
   ].join(" ");
   const lines = [
     // 失敗の文も gh やレビュー役の出力を含むので、指摘と同じく 1 行にして切り詰め、エスケープする

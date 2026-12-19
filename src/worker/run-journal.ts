@@ -13,6 +13,7 @@ export type RunTarget = { org: string; repo: string };
  * report は手代の最初の報告、reviews は終えたレビューの回数、fixes は手代に直させ終えた回数、
  * fixing は手代に直させている途中か、verdict は最後に終えたレビューの結果、files はその PR の diff にあるファイル、
  * alerts は banto が差分から見つけた相談の理由、sensitiveFixPaths は手代に直させた機微なパスへの指摘のパス。
+ * pluginCommit は最後のレビューに使った webapp-review の commit（ADR-0030）。
  */
 export type ReviewProgress = {
   report: string;
@@ -26,6 +27,7 @@ export type ReviewProgress = {
   files?: string[];
   alerts?: string[];
   sensitiveFixPaths?: string[];
+  pluginCommit?: string;
 };
 
 /**
@@ -185,7 +187,7 @@ function isRunRecord(value: unknown): value is RunRecord {
 }
 
 function readReviewProgress(value: unknown): ReviewProgress | undefined {
-  const { report, reviews, fixes, fixing, startedAt, pr, verdict, files, alerts, sensitiveFixPaths } = (value ?? {}) as Record<string, unknown>;
+  const { report, reviews, fixes, fixing, startedAt, pr, verdict, files, alerts, sensitiveFixPaths, pluginCommit } = (value ?? {}) as Record<string, unknown>;
   if (typeof report !== "string" || !isCount(reviews) || !isCount(fixes) || typeof fixing !== "boolean" || !isCount(startedAt)) return undefined;
   const parsedPr = isPullRequestRef(pr) ? { number: pr.number, url: pr.url, headSha: pr.headSha } : undefined;
   const parsedVerdict = verdict === undefined ? undefined : parseVerdict(verdict);
@@ -200,6 +202,7 @@ function readReviewProgress(value: unknown): ReviewProgress | undefined {
     ...(isStrings(files) ? { files } : {}),
     ...(isStrings(alerts) ? { alerts } : {}),
     ...(isStrings(sensitiveFixPaths) ? { sensitiveFixPaths } : {}),
+    ...(typeof pluginCommit === "string" ? { pluginCommit } : {}),
   };
 }
 

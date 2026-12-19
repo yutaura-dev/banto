@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { bareRepo, type Git } from "../git";
 import { GH_TIMEOUT_MS } from "./pull-request";
@@ -13,6 +13,8 @@ const SOURCE_FILE = "source";
 const CHECKOUT_DIR = "checkout";
 // placeMaterials が読むだけにするディレクトリ。消す前に書けるように戻す
 export const MATERIALS_DIR = "materials";
+// レビュー役に渡す plugin（main の webapp-review）。読むだけにして置くので、消す前に書けるように戻す（ADR-0030）
+export const PLUGIN_DIR = "plugin";
 
 /**
  * root（banto の state の下）に、head の SHA を切り出した使い捨ての checkout を作る。source は banto 専用の bare clone（review-mirror.ts）。
@@ -61,12 +63,23 @@ export async function removeReviewWorkspace(dir: string, git: Git): Promise<void
   try {
     const source = await readFile(join(dir, SOURCE_FILE), "utf8").catch(() => undefined);
     await chmod(join(dir, MATERIALS_DIR), 0o700).catch(() => {});
+    await makeDirectoriesWritable(join(dir, PLUGIN_DIR));
     await rm(dir, { recursive: true, force: true });
     if (source === undefined) return;
     // remove ではなく prune にする理由: ディレクトリはもう消したので、残った登録だけを片付ければよいため
     await git(["worktree", "prune"], { cwd: source, repo: bareRepo(source), timeout: GH_TIMEOUT_MS });
   } catch (error) {
     console.warn("removing review workspace failed", { dir, error });
+  }
+}
+
+/** 読むだけにしたディレクトリを、上から順に書けるように戻す。無ければ何もしない。symlink はたどらない */
+async function makeDirectoriesWritable(dir: string): Promise<void> {
+  const stats = await lstat(dir).catch(() => undefined);
+  if (stats === undefined || !stats.isDirectory()) return;
+  await chmod(dir, 0o700);
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) await makeDirectoriesWritable(join(dir, entry.name));
   }
 }
 
@@ -88,31 +101,4 @@ export async function cleanupReviewLeftovers(leftovers: readonly string[], git: 
   // 1 件ずつ待つ理由: 同じ checkout の git の登録を、並べて書き換えて競わせないため。失敗は removeReviewWorkspace の中で 1 件ごとに受け止める
   for (const dir of leftovers) await removeReviewWorkspace(dir, git);
   return leftovers.length;
-}
-
-/**
- * 主人の Claude Code の installed_plugins.json から、name の plugin の入った場所を引く。見つからなければ undefined。
- * 主人の設定を読ませずに plugin を渡すため、場所だけを banto の側で引く（ADR-0026）
- */
-export async function installedPluginPath(installedPluginsFile: string, name: string): Promise<string | undefined> {
-  let text: string;
-  try {
-    text = await readFile(installedPluginsFile, "utf8");
-  } catch (error) {
-    // 無いのは plugin を入れていないだけなので黙る。読めないのは主人が直すべきことなので、理由ごと出す
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.warn("reading installed plugins failed", { file: installedPluginsFile, error });
-    return undefined;
-  }
-  try {
-    const { plugins } = JSON.parse(text) as { plugins?: Record<string, unknown> };
-    for (const [key, installs] of Object.entries(plugins ?? {})) {
-      if (!key.startsWith(`${name}@`) || !Array.isArray(installs)) continue;
-      const path = (installs[0] as { installPath?: unknown } | undefined)?.installPath;
-      if (typeof path === "string") return path;
-    }
-    return undefined;
-  } catch (error) {
-    console.warn("parsing installed plugins failed", { file: installedPluginsFile, error });
-    return undefined;
-  }
 }

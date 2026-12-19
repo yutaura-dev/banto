@@ -32,6 +32,7 @@ describe("loadWorkerConfig", () => {
       worktreesRoot: "/home/someone/.local/state/banto/worktrees",
       reviewsRoot: "/home/someone/.local/state/banto/reviews",
       reviewMirrorsRoot: "/home/someone/.local/state/banto/review-mirrors",
+      reviewerPlugin: { mirrorsRoot: "/home/someone/.local/state/banto/review-mirrors/.reviewer-plugin" },
       main: {
         cwd: "/home/someone/.local/state/banto/main",
         statePath: "/home/someone/.local/state/banto/main-state.json",
@@ -53,6 +54,17 @@ describe("loadWorkerConfig", () => {
       unitsDir: "/xdg-config/systemd/user",
       sourceGitDir: "/state/source.git",
     });
+  });
+
+  it("BANTO_REVIEWER_PLUGIN_REPO があれば、レビュー役の webapp-review を取るリポジトリにする（ADR-0030）", () => {
+    expect(loadWorkerConfig({ ...REQUIRED, BANTO_REVIEWER_PLUGIN_REPO: "some-owner/some-marketplace" }).reviewerPlugin).toEqual({
+      repo: { owner: "some-owner", name: "some-marketplace" },
+      mirrorsRoot: "/home/someone/.local/state/banto/review-mirrors/.reviewer-plugin",
+    });
+  });
+
+  it("BANTO_REVIEWER_PLUGIN_REPO が owner/name の形でなければエラーにする", () => {
+    expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_REVIEWER_PLUGIN_REPO: "https://github.com/o/n" })).toThrow("BANTO_REVIEWER_PLUGIN_REPO");
   });
 
   it("欠けている必須の値を、すべて名前を挙げてエラーにする", () => {

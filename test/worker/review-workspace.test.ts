@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { createGit, type Git } from "../../src/git";
-import { cleanupReviewLeftovers, createReviewWorkspace, listReviewLeftovers, installedPluginPath, removeReviewWorkspace } from "../../src/worker/review-workspace";
+import { cleanupReviewLeftovers, createReviewWorkspace, listReviewLeftovers, removeReviewWorkspace } from "../../src/worker/review-workspace";
 
 const exec = promisify(execFile);
 const run: Git = createGit();
@@ -176,34 +176,16 @@ describe("cleanupReviewLeftovers", () => {
   });
 });
 
-describe("installedPluginPath", () => {
-  it("主人の installed_plugins.json から、名前の合う plugin の入った場所を引く", async () => {
-    const file = join(base, "installed_plugins.json");
-    await writeFile(
-      file,
-      JSON.stringify({ version: 2, plugins: { "other@m": [{ installPath: "/x/other" }], "yutaura-toolkit@some-marketplace": [{ scope: "user", installPath: "/x/toolkit/1.0.0" }] } }),
-    );
+describe("removeReviewWorkspace の、読むだけにした plugin", () => {
+  it("読むだけにした plugin のディレクトリがあっても、置き場所ごと消す", async () => {
+    const dir = join(base, "review-x");
+    const skill = join(dir, "plugin", "skills", "webapp-review");
+    await mkdir(skill, { recursive: true });
+    await writeFile(join(skill, "SKILL.md"), "x", { mode: 0o400 });
+    for (const path of [skill, join(dir, "plugin", "skills"), join(dir, "plugin")]) await chmod(path, 0o500);
 
-    expect(await installedPluginPath(file, "yutaura-toolkit")).toBe("/x/toolkit/1.0.0");
-    expect(await installedPluginPath(file, "missing")).toBeUndefined();
-  });
+    await removeReviewWorkspace(dir, createGit());
 
-  it("無いのではなく読めないときは、理由ごと warn で出す", async () => {
-    const warn = spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      expect(await installedPluginPath(base, "yutaura-toolkit")).toBeUndefined();
-      expect(warn).toHaveBeenCalledWith("reading installed plugins failed", expect.objectContaining({ error: expect.objectContaining({ code: "EISDIR" }) }));
-      warn.mockClear();
-      expect(await installedPluginPath(join(base, "none.json"), "yutaura-toolkit")).toBeUndefined();
-      expect(warn).not.toHaveBeenCalled();
-    } finally {
-      warn.mockRestore();
-    }
-  });
-
-  it("ファイルが無いか読めなければ undefined を返す", async () => {
-    expect(await installedPluginPath(join(base, "none.json"), "yutaura-toolkit")).toBeUndefined();
-    await writeFile(join(base, "broken.json"), "{");
-    expect(await installedPluginPath(join(base, "broken.json"), "yutaura-toolkit")).toBeUndefined();
+    expect(await readdir(base)).not.toContain("review-x");
   });
 });

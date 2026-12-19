@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createReviewRunner, REVIEW_TIMEOUT_MS, type ReviewQueryOptions } from "../../src/worker/review-agent";
 import type { ReviewMaterials } from "../../src/worker/pull-request";
+import { removeReviewWorkspace } from "../../src/worker/review-workspace";
+import type { ReviewerPlugin } from "../../src/worker/reviewer-plugin";
 import type { WorkerEvent } from "../../src/worker/progress";
 
 const PR = { number: 12, url: "https://github.com/some-org/some-repo/pull/12", headSha: "abc123" };
@@ -17,26 +19,16 @@ type Script = (options: ReviewQueryOptions, prompt: string) => AsyncGenerator<un
 
 let base = "";
 let reviewRoot = "";
-let pluginSource = "";
+const MAIN_COMMIT = "0123456789abcdef0123456789abcdef01234567";
+const MAIN_SKILL = "---\nname: webapp-review\n---\nmain の版\n";
+const FAKE_SKILL = "---\nname: webapp-review\n---\nPR の側の偽の版\n";
+let plugin: ReviewerPlugin;
 beforeEach(async () => {
   base = await mkdtemp(join(tmpdir(), "review-agent-test-"));
   reviewRoot = join(base, "reviews");
   await mkdir(reviewRoot);
-  // 主人の入れた plugin の形。hook と MCP と、専門レビュワーでない agent も持つ
-  pluginSource = join(base, "plugin-source");
-  await mkdir(join(pluginSource, ".claude-plugin"), { recursive: true });
-  await writeFile(join(pluginSource, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "yutaura-toolkit", hooks: "./hooks/hooks.json" }));
-  await mkdir(join(pluginSource, "hooks"));
-  await writeFile(join(pluginSource, "hooks", "hooks.json"), "{}");
-  await writeFile(join(pluginSource, ".mcp.json"), "{}");
-  await mkdir(join(pluginSource, "skills", "webapp-review"), { recursive: true });
-  await writeFile(join(pluginSource, "skills", "webapp-review", "SKILL.md"), "---\nname: webapp-review\n---\n");
-  await mkdir(join(pluginSource, "skills", "other"), { recursive: true });
-  await writeFile(join(pluginSource, "skills", "other", "SKILL.md"), "x");
-  await mkdir(join(pluginSource, "agents"));
-  await writeFile(join(pluginSource, "agents", "security-reviewer.md"), "security");
-  await writeFile(join(pluginSource, "agents", "sre-reviewer.md"), "sre");
-  await writeFile(join(pluginSource, "agents", "general-helper.md"), "x");
+  // claude-marketplace の main から読んだ形
+  plugin = { commit: MAIN_COMMIT, skill: MAIN_SKILL, agents: { "security-reviewer": "security", "sre-reviewer": "sre" } };
 });
 afterEach(async () => {
   await rm(base, { recursive: true, force: true });
@@ -46,7 +38,7 @@ type Extra = {
   materials?: (checkout: string, pr: typeof PR, signal?: AbortSignal) => Promise<ReviewMaterials>;
   timeoutMs?: number;
   createWorkspace?: (pr: typeof PR, signal?: AbortSignal) => Promise<never>;
-  pluginSource?: string | undefined;
+  reviewerPlugin?: () => Promise<ReviewerPlugin>;
   env?: Record<string, string>;
 };
 
@@ -63,20 +55,24 @@ function runner(script: Script, extra: Extra = {}) {
     query,
     newSessionId: () => "review-session",
     materials: extra.materials ?? (async () => MATERIALS),
-    pluginSource: async () => ("pluginSource" in extra ? extra.pluginSource : pluginSource),
+    reviewerPlugin: extra.reviewerPlugin ?? (async () => plugin),
     workspaces: {
       create:
         extra.createWorkspace ??
         (async (pr) => {
           const dir = await mkdtemp(join(reviewRoot, "review-"));
-          await mkdir(join(dir, "checkout"));
+          // claude-marketplace の PR のように、レビューされる checkout 自身が webapp-review と agent を持つ形
+          const fakePlugin = join(dir, "checkout", "plugins", "yutaura-toolkit");
+          await mkdir(join(fakePlugin, "skills", "webapp-review"), { recursive: true });
+          await writeFile(join(fakePlugin, "skills", "webapp-review", "SKILL.md"), FAKE_SKILL);
+          await mkdir(join(fakePlugin, "agents"));
+          await writeFile(join(fakePlugin, "agents", "security-reviewer.md"), "偽の security");
           workspaces.push({ headSha: pr.headSha, dir });
           return { dir, checkout: join(dir, "checkout"), source: MIRROR };
         }),
       remove: async (dir) => {
         removed.push(dir);
-        await chmod(join(dir, "materials"), 0o700).catch(() => {});
-        await rm(dir, { recursive: true, force: true });
+        await removeReviewWorkspace(dir, async () => "");
       },
     },
     ...(extra.timeoutMs === undefined ? {} : { timeoutMs: extra.timeoutMs }),
@@ -134,8 +130,8 @@ describe("createReviewRunner", () => {
     expect(calls[0]?.options.env).toEqual({ HOME: "/home/someone" });
   });
 
-  it.each(["security-reviewer", "sre-reviewer"])("必須の専門レビュワー（%s）を写せなければ、レビュー役を起こさずに plugin-missing で失敗にする", async (name) => {
-    await rm(join(pluginSource, "agents", `${name}.md`));
+  it.each(["security-reviewer", "sre-reviewer"])("必須の専門レビュワー（%s）が main に無ければ、レビュー役を起こさずに plugin-missing で失敗にする", async (name) => {
+    delete plugin.agents[name];
     const { review, calls } = runner(reviews({ structured_output: CLEAN }));
 
     const outcome = await review(PR, () => {});
@@ -268,13 +264,54 @@ describe("createReviewRunner", () => {
     expect(calls).toEqual([]);
   });
 
-  it("主人の入れた webapp-review が見つからなければ、レビュー役を起こさずに失敗として返す", async () => {
-    const { review, calls } = runner(reviews({ structured_output: CLEAN }), { pluginSource: undefined });
+  it("main の webapp-review を取ってこられなければ、レビュー役を起こさずに plugin-fetch-failed で失敗にする", async () => {
+    const { review, calls } = runner(reviews({ structured_output: CLEAN }), {
+      reviewerPlugin: async () => {
+        throw new Error("fatal: unable to access 'https://github.com/x/y.git/'");
+      },
+    });
 
     const outcome = await review(PR, () => {});
 
     expect(calls).toEqual([]);
-    expect(outcome).toEqual({ ok: false, reason: "plugin-missing", error: expect.any(String), files: MATERIALS.files, alerts: expect.any(Array) });
+    expect(outcome).toEqual({ ok: false, reason: "plugin-fetch-failed", error: expect.stringContaining("unable to access"), files: MATERIALS.files, alerts: expect.any(Array) });
+  });
+
+  it("レビューを終えたら、使った webapp-review の commit を結果に載せる", async () => {
+    const { review } = runner(reviews({ structured_output: CLEAN }));
+
+    const outcome = await review(PR, () => {});
+
+    expect(outcome).toMatchObject({ ok: true, pluginCommit: MAIN_COMMIT });
+  });
+
+  it("webapp-review を取ったあとに失敗しても、使った commit を失敗に載せる", async () => {
+    const { review } = runner(reviews({ result: "見ました" }));
+
+    const outcome = await review(PR, () => {});
+
+    expect(outcome).toMatchObject({ ok: false, reason: "not-structured", pluginCommit: MAIN_COMMIT });
+  });
+
+  it("PR の checkout に偽の webapp-review と agent があっても、main の版を、checkout の外の読むだけの場所から渡す", async () => {
+    const seen: { path?: string; checkout?: string; skill?: string; agent?: string; modes?: number[] } = {};
+    const { review } = runner(async function* (options, prompt) {
+      const path = options.plugins[0]?.path ?? "";
+      seen.path = path;
+      seen.checkout = options.cwd;
+      seen.skill = await readFile(join(path, "skills", "webapp-review", "SKILL.md"), "utf8");
+      seen.agent = await readFile(join(path, "agents", "security-reviewer.md"), "utf8");
+      const entries = ["", ".claude-plugin", ".claude-plugin/plugin.json", "skills", "skills/webapp-review", "skills/webapp-review/SKILL.md", "agents", "agents/security-reviewer.md"];
+      seen.modes = await Promise.all(entries.map(async (entry) => (await stat(join(path, entry))).mode & 0o222));
+      yield* reviews({ structured_output: CLEAN })(options, prompt);
+    });
+
+    await review(PR, () => {});
+
+    expect(seen.skill).toBe(MAIN_SKILL);
+    expect(seen.agent).toBe("security");
+    expect(seen.path?.startsWith(`${seen.checkout}/`)).toBe(false);
+    expect(seen.modes).toEqual(seen.modes?.map(() => 0));
   });
 
   it("差分を取れたあとに失敗したら、変えたファイルと banto が見つけた相談の理由を失敗に載せる", async () => {
@@ -282,7 +319,7 @@ describe("createReviewRunner", () => {
 
     const outcome = await review(PR, () => {});
 
-    expect(outcome).toEqual({ ok: false, reason: "not-structured", error: expect.any(String), files: ["deploy/x"], alerts: [expect.stringContaining("deploy/x")], deniedTools: [] });
+    expect(outcome).toEqual({ ok: false, reason: "not-structured", error: expect.any(String), files: ["deploy/x"], alerts: [expect.stringContaining("deploy/x")], pluginCommit: MAIN_COMMIT, deniedTools: [] });
   });
 
   it("ファイルの設定を一つも読まない（主人の hook と plugin、PR のブランチの .claude の設定と CLAUDE.md を読み込まない）", async () => {
@@ -293,7 +330,26 @@ describe("createReviewRunner", () => {
     expect(calls[0]?.options.settingSources).toEqual([]);
   });
 
-  it("plugin は、主人の yutaura-toolkit から webapp-review と専門レビュワーだけを写したものを、MCP を読まずに渡す", async () => {
+  it("banto 自身のレビューの仕組みを変える PR でも、道具の決まりは動いている banto のものを使い、checkout の設定とコードを読み込まない", async () => {
+    let bash: unknown;
+    const { review, calls } = runner(async function* (options, prompt) {
+      // PR の側で、レビュー役の道具の決まりを緩め、設定で hook を足したつもりの形
+      await mkdir(join(options.cwd, "src", "worker"), { recursive: true });
+      await writeFile(join(options.cwd, "src", "worker", "reviewer-guard.ts"), "export const reviewerToolDecision = () => ({ allow: true });\n");
+      await mkdir(join(options.cwd, ".claude"), { recursive: true });
+      await writeFile(join(options.cwd, ".claude", "settings.json"), JSON.stringify({ permissions: { allow: ["Bash"] } }));
+      bash = await preToolUse(options, "Bash", { command: "echo" });
+      yield* reviews({ structured_output: CLEAN })(options, prompt);
+    });
+
+    await review(PR, () => {});
+
+    expect(bash).toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
+    expect(calls[0]?.options.settingSources).toEqual([]);
+    expect(calls[0]?.options.plugins.every((plugin) => !plugin.path.startsWith(`${calls[0]?.options.cwd}/`))).toBe(true);
+  });
+
+  it("plugin は、main の webapp-review と専門レビュワーだけで作ったものを、MCP を読まずに渡す", async () => {
     const seen: { plugins?: unknown; skills?: unknown; files?: string[]; manifest?: unknown; agents?: string[]; skill?: string } = {};
     const { review } = runner(async function* (options, prompt) {
       const [plugin] = options.plugins;
@@ -337,7 +393,7 @@ describe("createReviewRunner", () => {
     const outcome = await review(PR, () => {}, stop.signal);
 
     expect(aborted).toBe(true);
-    expect(outcome).toEqual({ ok: false, reason: "aborted", error: expect.any(String), files: MATERIALS.files, alerts: [], deniedTools: [] });
+    expect(outcome).toEqual({ ok: false, reason: "aborted", error: expect.any(String), files: MATERIALS.files, alerts: [], pluginCommit: MAIN_COMMIT, deniedTools: [] });
   });
 
   it("Bash と書き換える道具を道具の一覧から外し、主人に尋ねるモードにもしない", async () => {
@@ -432,6 +488,7 @@ describe("createReviewRunner", () => {
       },
       files: ["src/a.ts", ".claude/settings.json"],
       alerts: [expect.stringContaining(".claude/settings.json")],
+      pluginCommit: MAIN_COMMIT,
       deniedTools: [],
     });
   });

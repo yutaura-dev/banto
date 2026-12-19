@@ -56,8 +56,8 @@ import { createGit, remoteMainHead } from "./git";
 import { fetchReviewMaterials, findPullRequest, isBranchPushed, type CommandRunner, type WorkerWorktree } from "./worker/pull-request";
 import { createReviewRunner, type ReviewQuery } from "./worker/review-agent";
 import { onReviewMirror, syncReviewMirror } from "./worker/review-mirror";
-import { cleanupReviewLeftovers, createReviewWorkspace, installedPluginPath, listReviewLeftovers, removeReviewWorkspace } from "./worker/review-workspace";
-import { REVIEWER_PLUGIN_NAME } from "./worker/reviewer-guard";
+import { cleanupReviewLeftovers, createReviewWorkspace, listReviewLeftovers, removeReviewWorkspace } from "./worker/review-workspace";
+import { fetchReviewerPlugin } from "./worker/reviewer-plugin";
 import { WorkerRouter, type RecoveredRun } from "./worker/router";
 import { backfillDelegatedRuns } from "./worker/backfill";
 import { FileRunJournal } from "./worker/run-journal";
@@ -283,7 +283,12 @@ const reviewPullRequest = createReviewRunner({
   // git の操作を mirror の鎖に並べる理由: base の fetch が、同じ mirror の sync が消す fetch の残骸と取り違えられないようにするため
   materials: (source, pr, signal) =>
     fetchReviewMaterials(source, pr, runGh, git, { ...(signal === undefined ? {} : { signal }), onMirror: (task) => onReviewMirror(source, task, signal) }),
-  pluginSource: () => installedPluginPath(join(homedir(), ".claude", "plugins", "installed_plugins.json"), REVIEWER_PLUGIN_NAME),
+  // 主人の ~/.claude/plugins から読まない理由: 入れた版は main より古いことがあり、レビューの手順は main の先頭に揃えるため（ADR-0030）
+  reviewerPlugin: async (signal) => {
+    const { repo, mirrorsRoot } = config.reviewerPlugin;
+    if (repo === undefined) throw new Error("BANTO_REVIEWER_PLUGIN_REPO が設定されていません");
+    return fetchReviewerPlugin(mirrorsRoot, repo, git, signal === undefined ? {} : { signal });
+  },
 });
 const router = new WorkerRouter({
   trustedAuthorIds,

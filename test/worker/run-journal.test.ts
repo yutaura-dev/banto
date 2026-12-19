@@ -87,6 +87,7 @@ describe("FileRunJournal", () => {
       files: ["a.ts"],
       alerts: ["機微なパスを変えています: .github/x.yml"],
       sensitiveFixPaths: [".claude/settings.json"],
+      pluginCommit: "0123456789abcdef0123456789abcdef01234567",
     };
     const journal = await FileRunJournal.open(path);
 

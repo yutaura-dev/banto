@@ -91,12 +91,42 @@ export async function syncReviewMirror(root: string, pr: PullRequestRef, git: Gi
   assertPullRequestNumber(pr.number);
   const { owner, name } = parsePullRequestUrl(pr.url) ?? {};
   if (owner === undefined || name === undefined) throw new Error(`PR の URL の形を読めませんでした: ${pr.url}`);
-  const mirror = join(root, owner, `${name}.git`);
-  const url = (options.originUrl ?? githubOriginUrl)(owner, name);
-  return onReviewMirror(mirror, () => sync(root, mirror, url, pr, git, options.now ?? Date.now, options.signal), options.signal);
+  // refs/pull/<n>/head を取る理由: PR の head のブランチの名前を、手代や gh の出力から引かずに済むため
+  return syncMirrorRef(root, { owner, name }, { remote: `refs/pull/${pr.number}/head`, local: `refs/banto/pull/${pr.number}/head` }, git, options, async (mirror, fetched) => {
+    if (fetched !== pr.headSha) throw new Error(`GitHub から取った PR の head（${fetched}）が、確かめた head（${pr.headSha}）と違います`);
+    return mirror;
+  });
 }
 
-async function sync(root: string, mirror: string, url: string, pr: PullRequestRef, git: Git, now: () => number, signal?: AbortSignal): Promise<string> {
+/** GitHub の owner/name。URL はこれから組み立てる */
+export type MirrorRepo = { owner: string; name: string };
+
+/**
+ * root の下の owner/name の bare clone に、GitHub の remote の ref を local の ref へ取り、取った commit を use に渡す。
+ * use も mirror の鎖の中で動かす理由: 取った commit から読むあいだに、同じ mirror の別の sync が mirror を作り直さないようにするため。
+ * 取れなければ投げる。前に取れていた local の ref を使って続けない
+ */
+export async function syncMirrorRef<T>(
+  root: string,
+  repo: MirrorRepo,
+  ref: { remote: string; local: string },
+  git: Git,
+  options: ReviewMirrorOptions,
+  use: (mirror: string, fetched: string) => Promise<T>,
+): Promise<T> {
+  const mirror = join(root, repo.owner, `${repo.name}.git`);
+  const url = (options.originUrl ?? githubOriginUrl)(repo.owner, repo.name);
+  return onReviewMirror(
+    mirror,
+    async () => {
+      const fetched = await sync(root, mirror, url, ref, git, options.now ?? Date.now, options.signal);
+      return use(mirror, fetched);
+    },
+    options.signal,
+  );
+}
+
+async function sync(root: string, mirror: string, url: string, ref: { remote: string; local: string }, git: Git, now: () => number, signal?: AbortSignal): Promise<string> {
   throwIfFirstFetchFailedRecently(mirror, now());
   await mkdir(root, { recursive: true, mode: 0o700 });
   await chmod(root, 0o700);
@@ -105,7 +135,7 @@ async function sync(root: string, mirror: string, url: string, pr: PullRequestRe
   await removeAbandonedCreations(mirror);
   const broken = await brokenMirrorReason(mirror, git, local);
   if (broken === undefined) {
-    // 毎回設定し直す理由: 書き換えられた URL を使い続けず、確かめた PR の URL から組み立てた URL で取るため
+    // 毎回設定し直す理由: 書き換えられた URL を使い続けず、確かめた値から組み立てた URL で取るため
     await git(["config", "remote.origin.url", url], local);
   } else {
     if (broken !== MISSING) console.warn("review mirror recreated", { mirror, reason: broken });
@@ -115,12 +145,10 @@ async function sync(root: string, mirror: string, url: string, pr: PullRequestRe
   const first = !(await hasAnyRef(git, local));
   const timeout = first ? MIRROR_FIRST_FETCH_TIMEOUT_MS : GH_TIMEOUT_MS;
   if (first) console.log("review mirror: first fetch", { mirror, timeoutMs: timeout });
-  const ref = `refs/banto/pull/${pr.number}/head`;
   const fetchStartedAt = now();
   try {
-    // refs/pull/<n>/head を取る理由: PR の head のブランチの名前を、手代や gh の出力から引かずに済むため
     // gc と maintenance を走らせない理由: 切り離して動く gc は鎖の外で pack を書き、次の sync の残骸の片付けと重なるため
-    await git(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-gc", "--no-auto-maintenance", "origin", `+refs/pull/${pr.number}/head:${ref}`], { ...local, timeout, ...(first ? { httpLowSpeedTimeSeconds: MIRROR_FIRST_FETCH_LOW_SPEED_TIME_S } : {}) });
+    await git(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-gc", "--no-auto-maintenance", "origin", `+${ref.remote}:${ref.local}`], { ...local, timeout, ...(first ? { httpLowSpeedTimeSeconds: MIRROR_FIRST_FETCH_LOW_SPEED_TIME_S } : {}) });
   } catch (error) {
     // 止める合図で切れたものは覚えない理由: repo の側の問題ではなく、立ち上げ直したあとすぐ取り直してよいため
     if (first && !signal?.aborted) {
@@ -134,10 +162,9 @@ async function sync(root: string, mirror: string, url: string, pr: PullRequestRe
   }
   failedFirstFetches.delete(mirror);
   if (first) console.log("review mirror: first fetch done", { mirror, elapsedMs: now() - fetchStartedAt });
-  const fetched = (await git(["rev-parse", "--verify", `${ref}^{commit}`], local)).trim();
-  if (fetched !== pr.headSha) throw new Error(`GitHub から取った PR の head（${fetched}）が、確かめた head（${pr.headSha}）と違います`);
+  const fetched = (await git(["rev-parse", "--verify", `${ref.local}^{commit}`], local)).trim();
   await logMirrorSize(mirror, git, local);
-  return mirror;
+  return fetched;
 }
 
 function throwIfFirstFetchFailedRecently(mirror: string, now: number): void {
