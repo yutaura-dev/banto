@@ -233,6 +233,39 @@ describe("findSecretEnvFiles", () => {
     expect(findSecretEnvFiles([root], readDirectory)).rejects.toThrow(join(root, "busy"));
   });
 
+  it.each(["EIO", "ENOTDIR", "ELOOP"])("根の下に待っても直らない理由（%s）で読めないディレクトリがあれば、投げずにそのディレクトリごと隠す", async (code) => {
+    await mkdir(join(root, "broken"));
+    const readDirectory = failingFor(join(root, "broken"), code);
+
+    const found = await findSecretEnvFiles([root], readDirectory);
+
+    expect(found).toContain(join(root, "broken"));
+  });
+
+  it("根の下にパスが長すぎて読めないディレクトリがあれば、投げずに一つ上のディレクトリごと隠す", async () => {
+    await mkdir(join(root, "deep", "nested"), { recursive: true });
+    const readDirectory = failingFor(join(root, "deep", "nested"), "ENAMETOOLONG");
+
+    const found = await findSecretEnvFiles([root], readDirectory);
+
+    expect(found).toContain(join(root, "deep"));
+    expect(found).not.toContain(join(root, "deep", "nested"));
+  });
+
+  it("根のすぐ下がパスが長すぎて読めなければ、根を隠せないので投げる", async () => {
+    await mkdir(join(root, "long"));
+    const readDirectory = failingFor(join(root, "long"), "ENAMETOOLONG");
+
+    expect(findSecretEnvFiles([root], readDirectory)).rejects.toThrow("ENAMETOOLONG");
+  });
+
+  it.each(["EMFILE", "ENFILE", "ENOMEM", "EAGAIN", "EINTR"])("一時の失敗（%s）で読めないディレクトリがあれば投げる", async (code) => {
+    await mkdir(join(root, "busy"));
+    const readDirectory = failingFor(join(root, "busy"), code);
+
+    expect(findSecretEnvFiles([root], readDirectory)).rejects.toThrow(code);
+  });
+
   it.each(["EACCES", "EPERM"])("根の下に権限が無く（%s）読めないディレクトリがあれば、投げずにそのディレクトリごと隠す", async (code) => {
     await mkdir(join(root, "other-owner"));
     await mkdir(join(root, "kept"));
