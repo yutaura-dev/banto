@@ -67,7 +67,8 @@ import { WorkQueue } from "./worker/work-queue";
 import { WorkspacePreparer } from "./worker/workspace";
 import { summarizeSweep, WorktreeSweeper, type SweepResult } from "./worker/worktree-sweeper";
 import { installProcessGuards } from "./process-guard";
-import { loadDefaultPersonas, personaChangeNotice, PersonaFiles, withPersona, type Persona, type PersonaRole } from "./persona";
+import { loadDefaultPersonas, personaChangeNotice, PersonaFiles, personaRejectNotice, withPersona, type Persona, type PersonaRejection, type PersonaRole } from "./persona";
+import { createPersonaReviewer, type PersonaReviewQuery } from "./persona-review";
 
 // 承認待ちの手代は同時実行の枠を使い続けるので、主人が離れている間に枠が埋まりきらない長さにする
 const APPROVAL_TIMEOUT_MS = 60 * 60 * 1000;
@@ -148,6 +149,15 @@ await mkdir(imagesDir, { recursive: true });
 // 置き場だけ先に作る理由: チーフの Bash の sandbox が書ける場所に名指すので、無いと sandbox を作れないため。
 // 既定のファイルを写さない理由: 無いときは warn を出して既定で動く、と決めたため（ADR-0029）
 await mkdir(config.personasDir, { recursive: true });
+// 人格のレビュー役を動かす空の場所。チーフが書ける人格ファイルの置き場とは分ける
+const personaReviewDir = join(dirname(config.sessionStorePath), "persona-review");
+await mkdir(personaReviewDir, { recursive: true });
+const reviewPersona = createPersonaReviewer({
+  env: process.env,
+  query: query as unknown as PersonaReviewQuery,
+  cwd: personaReviewDir,
+  ...(config.claudeExecutable === undefined ? {} : { claudeExecutable: config.claudeExecutable }),
+});
 const personaFiles = new PersonaFiles({
   dir: config.personasDir,
   seenPath: join(dirname(config.sessionStorePath), "persona-seen.json"),
@@ -158,6 +168,12 @@ const personaFiles = new PersonaFiles({
     console.warn("persona file changed", { role, name: persona.name, iconEmoji: persona.iconEmoji });
     // 失敗を返す理由: 送れなかった知らせを記録せず、次に読むときに送り直させるため
     return postPersonaChange(role, persona);
+  },
+  // チーフのセッションの外（banto のプロセス）でレビューする理由: 書き換えたチーフ自身に、通すかどうかを決めさせないため
+  review: (_role, persona) => reviewPersona(persona),
+  onReject: (role, rejection) => {
+    console.warn("persona file not used", { role, kind: rejection.kind });
+    return postPersonaRejection(role, rejection);
   },
 });
 if (config.retiredEnvKeys.length > 0) {
@@ -202,6 +218,11 @@ const slackConnected = new Promise<void>((resolve) => (slackReady = resolve));
 async function postPersonaChange(role: PersonaRole, persona: Persona): Promise<void> {
   await slackConnected;
   return personas.speakAs(mainPersona, () => postMarkdown(bot.channel(mainChannelId), personaChangeNotice(role, persona)));
+}
+
+async function postPersonaRejection(role: PersonaRole, rejection: PersonaRejection): Promise<void> {
+  await slackConnected;
+  return personas.speakAs(mainPersona, () => postMarkdown(bot.channel(mainChannelId), personaRejectNotice(role, rejection)));
 }
 
 function postMarkdown(where: { post(message: { markdown: string }): Promise<unknown> }, text: string): Promise<void> {
