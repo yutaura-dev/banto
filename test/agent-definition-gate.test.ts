@@ -528,6 +528,28 @@ describe("記録の読み書きが失敗したとき", () => {
     expect(Object.keys(asked.find((card) => card.id === "developer")?.input.changes as object)).toEqual(["delegates_to"]);
   });
 
+  it("引き当てがいつも失敗するとき（scope が無いなど）も、カードと同じ中身ならチャンネルのほかの欄を許して記録する", async () => {
+    await approveAll();
+    const { deps, asked, applied } = setup({ definitions: { developer: { ...DEVELOPER, delegatesTo: ["chief"] } } });
+    deps.resolveChannels = async () => {
+      throw new Error("missing_scope");
+    };
+
+    const gate = await DefinitionGate.open(deps);
+    await gate.review();
+
+    expect(asked.filter((card) => card.id === "developer")).toHaveLength(1);
+    expect(applied).toContain("developer");
+    const stored = JSON.parse(await readFile(storePath, "utf8"));
+    expect(stored.agents.developer.fields.delegates_to).toEqual(["chief"]);
+    expect(stored.agents.developer.fields["channels.listen"]).toEqual([{ name: "#work", id: "C000WORK" }]);
+
+    const again = setup({ definitions: { developer: { ...DEVELOPER, delegatesTo: ["chief"] } } });
+    again.deps.resolveChannels = deps.resolveChannels;
+    await (await DefinitionGate.open(again.deps)).review();
+    expect(again.asked).toEqual([]);
+  });
+
   it("許したあとにチャンネルを引き当てられなければ、出し直さず、引き当てられなかったと知らせて効かせない", async () => {
     const { deps, asked, notices, applied } = setup({ definitions: { developer: { ...DEVELOPER, delegatesTo: ["chief"] } } });
     let calls = 0;

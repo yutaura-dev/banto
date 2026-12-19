@@ -597,13 +597,15 @@ export class DefinitionGate {
       return { kind: "failed" };
     }
     const lookup = await this.lookupChannels();
-    if (typeof lookup !== "function") {
+    // 引き当てに失敗しても、review と同じくその結果で検査して比べる理由: scope が無いなど失敗が続くときも、
+    // カードと同じ中身（チャンネルの欄は断ったまま）なら、ほかの欄を効かせられるようにするため
+    const current = this.inspect(id, definition, lookup);
+    this.observe([current]);
+    if (fieldsHash(current.fields) !== hash && typeof lookup !== "function") {
       // 中身が変わったと扱わない理由: 引き当てに失敗しただけで、定義が変わったと主人に伝えないため
       await this.tell(id, `${this.label(definition)}の定義の変更は許されましたが、チャンネルを引き当てられず（${plainText(lookup.error)}）、効かせていません。前の値のまま動き、次に立ち上がったときにもう一度尋ねます。`);
       return { kind: "failed" };
     }
-    const current = this.inspect(id, definition, lookup);
-    this.observe([current]);
     if (fieldsHash(current.fields) !== hash) {
       this.deps.warn("agent definition changed after the owner was asked; the approval does not cover the new content", { id });
       await this.tell(id, `${this.label(current.definition)}の定義が、カードを出したあとに変わっていたので（チャンネルの引き当ての結果が変わった場合を含む）、許しは新しい中身には及ばず、効かせていません。広げる変更が残っていれば、新しい中身でカードを出し直します。`);
