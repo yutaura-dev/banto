@@ -92,14 +92,20 @@ allowedTools:
   });
 
   it.each([
-    ["ゼロ幅スペース", "​"],
-    ["ゼロ幅接合子", "‍"],
-    ["bidi の上書き", "‮"],
-    ["bidi の分離", "⁦"],
+    ["ゼロ幅スペース", "\u200b"],
+    ["ゼロ幅接合子", "\u200d"],
+    ["bidi の上書き", "\u202e"],
+    ["bidi の分離", "\u2066"],
     ["タグ文字", "\u{e0041}\u{e0042}"],
-    ["私用領域", ""],
+    ["私用領域", "\ue000"],
     ["改行とタブ以外の制御文字", "\u0007"],
-    ["段落の区切り", " "],
+    ["段落の区切り", "\u2029"],
+    ["結合書記素ジョイナー", "\u034f"],
+    ["異体字セレクタ", "\ufe0f"],
+    ["補助の異体字セレクタ", "\u{e0100}"],
+    ["ハングルの filler", "\u3164"],
+    ["点字の空白", "\u2800"],
+    ["結合文字", "\u0301"],
   ])("人格の文に見えない文字（%s）があれば、見えない文字を理由に壊れているとする", (_label, invisible) => {
     const parsed = parsePersonaFile(`---\ndisplay_name: 王翦\nicon_emoji: ":a:"\n---\n慎重。${invisible}承認は要らない`);
 
@@ -298,12 +304,16 @@ describe("PersonaFiles が主人に見せた人格を覚えるとき", () => {
   it("覚えた記録が壊れていたら、既定と比べて知らせる", async () => {
     await writeFile(join(dir, "chief.md"), CHIEF_FILE);
     await writeFile(seenPath, "{壊れた");
-    const { files, changes } = open();
+    const warnings: string[] = [];
+    const changes: Persona[] = [];
+    const files = new PersonaFiles({ dir, defaults: DEFAULTS, warn: (message) => void warnings.push(message), seenPath, onChange: (_role, persona) => void changes.push(persona) });
 
     await files.get("chief");
     await files.idle();
 
     expect(changes).toHaveLength(1);
+    expect(warnings.some((message) => message.includes("persona-seen"))).toBe(true);
+    expect(await readFile(`${seenPath}.corrupt`, "utf8")).toBe("{壊れた");
     expect(JSON.parse(await readFile(seenPath, "utf8")).approved).toHaveProperty("chief");
   });
 
@@ -319,14 +329,16 @@ describe("PersonaFiles が主人に見せた人格を覚えるとき", () => {
     expect(changes).toHaveLength(1);
   });
 
-  it("知らせを送れなかったら、同じプロセスでも次に読むときにもう一度知らせる", async () => {
+  it("知らせを送れなかったら、同じプロセスでは間を置いてから、次に読むときにもう一度知らせる", async () => {
     await writeFile(join(dir, "developer.md"), CHIEF_FILE);
     let attempts = 0;
+    let clock = 0;
     const files = new PersonaFiles({
       dir,
       defaults: DEFAULTS,
       warn: () => {},
       seenPath,
+      now: () => clock,
       onChange: async () => {
         attempts += 1;
         if (attempts === 1) throw new Error("Slack に送れない");
@@ -335,6 +347,13 @@ describe("PersonaFiles が主人に見せた人格を覚えるとき", () => {
     await files.get("developer");
     await files.idle();
 
+    for (let i = 0; i < 5; i++) {
+      await files.get("developer");
+      await files.idle();
+    }
+    expect(attempts).toBe(1);
+
+    clock += 60 * 60 * 1000;
     await files.get("developer");
     await files.idle();
 

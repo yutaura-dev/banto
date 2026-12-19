@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
 import { createHash } from "node:crypto";
-import { lstat, open, readFile, realpath, rename, writeFile } from "node:fs/promises";
+import { copyFile, lstat, open, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 /** 人格を持つ役。chief はチーフ（番頭のセッション）、developer は開発の担当（手代のセッション） */
@@ -35,9 +35,11 @@ const MAX_CHARACTER_LENGTH = 600;
 // 文の上限に frontmatter を足しても届かない大きさ。誤って大きなファイルを置かれても、読み込みで止める
 const MAX_FILE_BYTES = 16 * 1024;
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/;
-// 見えない文字。書式文字（ゼロ幅・bidi の制御・タグ文字など）、私用領域、サロゲート、未割り当て、行と段落の区切り、改行とタブ以外の制御文字。
+// 見えない文字。書式文字（ゼロ幅・bidi の制御・タグ文字など）、既定で無視される文字（異体字セレクタ・ハングルの filler など）、
+// 結合文字、点字の空白、私用領域、サロゲート、未割り当て、行と段落の区切り、改行とタブ以外の制御文字。
+// 結合文字も拒む理由: 決まった言葉の間に挟むと、見た目は同じまま言葉の検査を抜けられるため。日本語の濁点は NFKC で合成済みの字になる。
 // 拒む理由: 主人が知らせで読む文字列と、レビュー役とモデルが読む文字列を同じにするため（ADR-0029）
-const INVISIBLE_CHARS = /[\p{Cf}\p{Co}\p{Cs}\p{Cn}\p{Zl}\p{Zp}\u{e0000}-\u{e007f}\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u;
+const INVISIBLE_CHARS = /[\p{Default_Ignorable_Code_Point}\p{Mn}\p{Me}\u2800\p{Cf}\p{Co}\p{Cs}\p{Cn}\p{Zl}\p{Zp}\u{e0000}-\u{e007f}\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u;
 const INVISIBLE_REASON = "見えない文字（ゼロ幅・bidi の制御・タグ文字・制御文字など）を含むため";
 
 export function personaDir(stateDir: string): string {
@@ -118,7 +120,7 @@ export type PersonaFilesDeps = {
   now?: () => number;
 };
 
-// レビューに失敗したら、この間を置いてからやり直す。失敗が続くたびに倍にし、上限で止める。
+// レビューや知らせに失敗したら、この間を置いてからやり直す。失敗が続くたびに倍にし、上限で止める。
 // 読むたびにやり直さない理由: 投稿や担当の run のたびに読むので、流量に比例してレビュー役を動かさないため
 const REVIEW_RETRY_BASE_MS = 60 * 1000;
 const REVIEW_RETRY_MAX_MS = 60 * 60 * 1000;
@@ -157,6 +159,8 @@ export class PersonaFiles {
   // レビューを通った中身の hash。知らせが届かずにやり直すとき、もう一度レビューしないため
   private readonly passed = new Set<string>();
   private readonly failures = new Map<string, { count: number; retryAt: number }>();
+  // 知らせを送れなかった中身。間を置かずに読むたびに送り直すと、Slack が詰まっているときに投稿を流量に比例して増やすため
+  private readonly notifyFailures = new Map<string, { count: number; retryAt: number }>();
 
   constructor(private readonly deps: PersonaFilesDeps) {}
 
@@ -194,6 +198,8 @@ export class PersonaFiles {
     if (samePersona(previous, persona)) return persona;
     const hash = personaHash(persona);
     if (this.pending.get(role) === hash || seen.rejected[hash] !== undefined) return previous;
+    const notifyFailure = this.notifyFailures.get(hash);
+    if (notifyFailure !== undefined && this.now() < notifyFailure.retryAt) return previous;
     if (this.deps.review !== undefined && !samePersona(persona, this.deps.defaults[role]) && !this.passed.has(hash)) {
       this.startReview(role, persona, hash);
       return previous;
@@ -245,7 +251,7 @@ export class PersonaFiles {
       }
       const count = (failure?.count ?? 0) + 1;
       if (!this.failures.has(hash) && this.failures.size >= MAX_REMEMBERED) this.failures.clear();
-      this.failures.set(hash, { count, retryAt: this.now() + Math.min(REVIEW_RETRY_BASE_MS * 2 ** (count - 1), REVIEW_RETRY_MAX_MS) });
+      this.failures.set(hash, { count, retryAt: this.now() + retryDelay(count) });
       this.deps.warn("persona review failed; keeping the previous persona and retrying later", { role, attempt: count, error: result.error });
       // 最初の失敗だけ知らせる理由: やり直すたびに #main へ出さないため
       if (count === 1) this.reject(role, { kind: "review-failed", persona });
@@ -289,6 +295,7 @@ export class PersonaFiles {
     const hash = personaHash(persona);
     const sent = (async () => this.deps.onChange?.(role, persona))().then(
       async () => {
+        this.notifyFailures.delete(hash);
         if (this.pending.get(role) === hash) this.pending.delete(role);
         // いまのファイルの人格のときだけ記録する理由: 知らせは並んで飛び、届く順は前後するので、
         // 後から届いた古い書き換えの知らせで、記録を古い人格へ戻さないため
@@ -298,6 +305,9 @@ export class PersonaFiles {
         await this.saveSeen(seen);
       },
       (error: unknown) => {
+        const count = (this.notifyFailures.get(hash)?.count ?? 0) + 1;
+        if (!this.notifyFailures.has(hash) && this.notifyFailures.size >= MAX_REMEMBERED) this.notifyFailures.clear();
+        this.notifyFailures.set(hash, { count, retryAt: this.now() + retryDelay(count) });
         if (this.pending.get(role) === hash) this.pending.delete(role);
         this.deps.warn("notifying the persona change failed; will notify again on the next read", {
           role,
@@ -326,7 +336,14 @@ export class PersonaFiles {
         }
         return record;
       })
-      .catch(() => ({ approved: {}, rejected: {} }));
+      .catch(async (error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return { approved: {}, rejected: {} };
+        // 黙って空にしない理由: 知らせた人格と退けた中身を忘れ、名前と人格が既定に戻るので、ログで理由を追えるようにするため。
+        // 写しを残す理由: 次に書き戻すときに上書きされ、壊れた中身を確かめられなくなるため
+        this.deps.warn("persona-seen record is unreadable; starting from an empty record", { path, error: errorText(error) });
+        await copyFile(path, `${path}.corrupt`).catch(() => {});
+        return { approved: {}, rejected: {} };
+      });
     return this.seen;
   }
 
@@ -391,6 +408,10 @@ export class PersonaFiles {
       await handle.close();
     }
   }
+}
+
+function retryDelay(attempt: number): number {
+  return Math.min(REVIEW_RETRY_BASE_MS * 2 ** (attempt - 1), REVIEW_RETRY_MAX_MS);
 }
 
 function errorText(error: unknown): string {
