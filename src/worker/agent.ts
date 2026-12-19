@@ -15,6 +15,8 @@ export type RunHooks = {
   askApproval: (request: ApprovalRequest, signal: AbortSignal) => Promise<ApprovalOutcome>;
   /** 相談を答える側に回す。回す先が無ければ undefined を返し、承認として尋ねる。 */
   askQuestion: (request: QuestionRequest, signal: AbortSignal) => Promise<QuestionOutcome | undefined>;
+  /** 手代のセッションが prompt を受け取って動き始めた（SDK の system/init が届いた）ときに 1 回呼ぶ */
+  onStarted?: () => void;
 };
 
 /** code は、失敗のうち router が扱いを変えるもの。background-tasks-left は ADR-0027 の安全網で止めたこと */
@@ -135,6 +137,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
           abortController.abort();
           return { ok: false, error: `サブスクリプションのログイン以外で動き始めたため止めました（apiKeySource: ${String(apiKeySource)}）` };
         }
+        if (type === "system" && subtype === "init") hooks.onStarted?.();
         if (type === "system" && subtype === "background_tasks_changed") liveBackgroundTasks = activeTasks(tasks);
         // 結果を待たずに失敗にする理由: CLI がいつまで背景の仕事を待つかは版と条件しだいで、run の長さと並列数の枠をそれに預けないため
         if (type === "result" && liveBackgroundTasks.length > 0) {

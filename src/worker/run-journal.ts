@@ -31,8 +31,34 @@ export type ReviewProgress = {
 /**
  * 終わっていない手代の run の記録。resumes は banto が止まったあとに自動で再開した回数（ADR-0018）。
  * target は番頭が頼んだ run のリポジトリ。review があるのは、手代の作業を終えてレビューの段にいる run（ADR-0026）。
+ * prompt は、番頭が continue で渡した文のうち、まだ手代のセッションが受け取っていないもの（印を付けない元の文）。
+ * 手代のセッションが動き始めたら消す。印は渡すときにコードが付けるので、記録には残さない（ADR-0028）
  */
-export type RunRecord = { threadId: string; origin: RunOrigin; resumes: number; target?: RunTarget; review?: ReviewProgress };
+export type RunRecord = { threadId: string; origin: RunOrigin; resumes: number; target?: RunTarget; review?: ReviewProgress; prompt?: string };
+
+/**
+ * 記録に残す番頭の文の上限（UTF-8 のバイト数）。
+ * 32 KB にする理由: 番頭の依頼文はふつう数 KB で、記録は書き込みのたびに全体を書き直すため、長すぎる文で記録を膨らませないため
+ */
+export const MAX_RECORDED_PROMPT_BYTES = 32 * 1024;
+
+export const TRUNCATED_PROMPT_NOTE = "【banto の注記: 依頼が長すぎたため、ここで切り詰めました。続きは番頭に確かめてください】";
+
+/** 上限を超える文は、文字の切れ目で切り詰めて、切り詰めたことの注記を残す */
+export function recordablePrompt(prompt: string): string {
+  const encoder = new TextEncoder();
+  if (encoder.encode(prompt).length <= MAX_RECORDED_PROMPT_BYTES) return prompt;
+  const suffix = `\n\n${TRUNCATED_PROMPT_NOTE}`;
+  const budget = MAX_RECORDED_PROMPT_BYTES - encoder.encode(suffix).length;
+  let bytes = 0;
+  let kept = "";
+  for (const char of prompt) {
+    bytes += encoder.encode(char).length;
+    if (bytes > budget) break;
+    kept += char;
+  }
+  return `${kept}${suffix}`;
+}
 
 export type RunJournal = {
   list(): readonly RunRecord[];
@@ -125,6 +151,7 @@ async function readRecords(path: string, onCorrupt: (error: unknown) => void): P
     if (!isRunRecord(value)) continue;
     const review = readReviewProgress((value as { review?: unknown }).review);
     const target = readTarget((value as { target?: unknown }).target);
+    const { prompt } = value as { prompt?: unknown };
     // 読めない進み具合を捨てて残す理由: 手代の run として続ければ、終わったあとにもう一度レビューの段に進めるため
     records.set(value.threadId, {
       threadId: value.threadId,
@@ -132,6 +159,8 @@ async function readRecords(path: string, onCorrupt: (error: unknown) => void): P
       resumes: value.resumes,
       ...(target === undefined ? {} : { target }),
       ...(review === undefined ? {} : { review }),
+      // 読むときも切り詰める理由: 書いたときの上限を、ファイルの中身で外させないため
+      ...(typeof prompt === "string" ? { prompt: recordablePrompt(prompt) } : {}),
     });
   }
   return records;

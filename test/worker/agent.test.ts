@@ -449,6 +449,34 @@ describe("createAgentRunner", () => {
     expect(await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks)).toEqual({ ok: true, result: "できました" });
   });
 
+  it("セッションが動き始めた（init が届いた）ときに、動き始めたことを 1 回だけ知らせる", async () => {
+    const started: string[] = [];
+    const { query } = fakeQuery(async function* () {
+      started.push("before-init");
+      yield INIT;
+      started.push("after-init");
+      yield SUCCESS;
+    });
+    const { hooks } = recordingHooks();
+
+    await createAgentRunner({ ...ACCESS, env: {}, query })({ kind: "resume", sessionId: "s-1", cwd: "/work" }, "続けて", { ...hooks, onStarted: () => started.push("started") });
+
+    expect(started).toEqual(["before-init", "started", "after-init"]);
+  });
+
+  it("サブスクリプションのログイン以外で動き始めたときは、動き始めたと知らせない", async () => {
+    const started: string[] = [];
+    const { query } = fakeQuery(async function* () {
+      yield { ...INIT, apiKeySource: "ANTHROPIC_API_KEY" };
+      yield SUCCESS;
+    });
+    const { hooks } = recordingHooks();
+
+    await createAgentRunner({ ...ACCESS, env: {}, query })({ kind: "resume", sessionId: "s-1", cwd: "/work" }, "続けて", { ...hooks, onStarted: () => started.push("started") });
+
+    expect(started).toEqual([]);
+  });
+
   it("結果がエラーなら失敗を返す", async () => {
     const { query } = fakeQuery(async function* () {
       yield INIT;
