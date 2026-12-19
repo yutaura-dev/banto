@@ -1,4 +1,4 @@
-import { findingLine, needsFix, type ReviewReport } from "../worker/review";
+import { escalationReasons, findingLine, needsFix, oneLine, type ReviewReport } from "../worker/review";
 import { MAIN_ANSWER_MARK, visibleText, type QuestionOutcome, type QuestionRequest, type WorkerQuestion } from "../worker/question";
 import type { QuestionDesk, WorkerObserver } from "../worker/router";
 import { escape } from "./prompt";
@@ -153,15 +153,19 @@ function report(threadId: string, status: "done" | "failed" | "interrupted", bod
 
 function formatReview(review: ReviewReport): string {
   const outcome = review.error !== undefined ? "failed" : review.verdict !== undefined && needsFix(review.verdict) ? "unresolved" : "passed";
+  const reasons = escalationReasons(review);
   const attributes = [
     ...(review.pr === undefined ? [] : [`pr="${escape(review.pr.url)}"`]),
     ...(review.verdict === undefined ? [] : [`temperature="${escape(review.verdict.temperature)}"`]),
     `rounds="${review.rounds}"`,
     `fixes="${review.fixes}"`,
     `outcome="${outcome}"`,
+    `escalate="${reasons.length > 0}"`,
   ].join(" ");
   const lines = [
     ...(review.error === undefined ? [] : [`レビューを終えられませんでした: ${escape(review.error)}`]),
+    // 理由もレビュー役が書いた文を含むので、指摘と同じく 1 行にしてエスケープする
+    ...reasons.map((reason) => `相談する理由: ${escape(oneLine(reason))}`),
     // 指摘はレビュー役が書いた文で、信頼できない diff を読んでいる。改行を消してエスケープし、別の要素を装えないようにする
     ...(review.verdict?.findings ?? []).map((finding) => `- ${escape(findingLine(finding))}`),
   ];

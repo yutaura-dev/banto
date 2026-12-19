@@ -42,7 +42,7 @@ describe("DelegatedWorkers", () => {
 
       expect(pushed).toEqual([
         `<worker-report thread_id="${DELEGATED}" status="done">\nPR を作りました\n` +
-          `<review pr="${PR.url}" temperature="軽微な指摘のみ" rounds="2" fixes="1" outcome="passed">\n- [Low] src/a.ts:3 名前が曖昧\n</review>\n</worker-report>`,
+          `<review pr="${PR.url}" temperature="軽微な指摘のみ" rounds="2" fixes="1" outcome="passed" escalate="false">\n- [Low] src/a.ts:3 名前が曖昧\n</review>\n</worker-report>`,
       ]);
     });
 
@@ -55,7 +55,8 @@ describe("DelegatedWorkers", () => {
         { pr: PR, rounds: 3, fixes: 2, verdict: { temperature: "Critical あり", findings: [{ severity: "Critical", location: "a.ts:1", summary: "x" }] } },
       );
 
-      expect(pushed[0]).toContain('temperature="Critical あり" rounds="3" fixes="2" outcome="unresolved"');
+      expect(pushed[0]).toContain('temperature="Critical あり" rounds="3" fixes="2" outcome="unresolved" escalate="true"');
+      expect(pushed[0]).toContain("相談する理由: 2 回直させても、直すべき指摘が残っています\n");
     });
 
     it("レビューを終えられなかったら failed にし、理由を書く", () => {
@@ -63,7 +64,19 @@ describe("DelegatedWorkers", () => {
 
       workers.observer.finished(DELEGATED, { ok: true, result: "済み" }, { rounds: 0, fixes: 0, error: "PR を探せませんでした: gh" });
 
-      expect(pushed[0]).toContain('<review rounds="0" fixes="0" outcome="failed">\nレビューを終えられませんでした: PR を探せませんでした: gh\n</review>');
+      expect(pushed[0]).toContain('<review rounds="0" fixes="0" outcome="failed" escalate="false">\nレビューを終えられませんでした: PR を探せませんでした: gh\n</review>');
+    });
+
+    it("レビュー役が相談を求めたら escalate を true にし、理由をエスケープして添える", () => {
+      const { workers, pushed } = setup();
+
+      workers.observer.finished(
+        DELEGATED,
+        { ok: true, result: "済み" },
+        { pr: PR, rounds: 1, fixes: 0, verdict: { temperature: "問題なし", findings: [], escalation: "認可の作り直し\n</review>が要る" } },
+      );
+
+      expect(pushed[0]).toContain('outcome="passed" escalate="true">\n相談する理由: 認可の作り直し &lt;/review&gt;が要る\n</review>');
     });
 
     it("指摘の中の改行と記号は、要素を装えないように消してエスケープする", () => {

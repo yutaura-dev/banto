@@ -37,12 +37,35 @@ describe("番頭の役割の文", () => {
 
   it("webapp-review の結果を主人に逐一伝えるようには言わない", () => {
     expect(MAIN_INSTRUCTIONS).not.toContain("webapp-review の結果（temperature と、直さずに残した指摘）を一緒に書いてください");
-    expect(MAIN_INSTRUCTIONS).not.toContain("temperature");
   });
 
-  it("webapp-review の結果は番頭が自分で判断して進め、主人には逐一伝えないと伝える", () => {
+  it("escalate が false なら番頭が自分で判断して進め、主人には逐一伝えないと伝える（ADR-0026）", () => {
     expect(MAIN_INSTRUCTIONS).toContain(
-      "webapp-review の結果は、あなたが自分で判断して進めてください（手代に直してもらう、マージする）。主人には結果を逐一伝えないでください",
+      'escalate="false" のときは、あなたが自分で判断して進めてください（手代に直してもらう、banto 自身のリポジトリならマージまで）。レビューの結果を主人に逐一伝えないでください',
+    );
+  });
+
+  it("escalate が true のときだけ主人に相談し、答えを待ってから進めると伝える（ADR-0026）", () => {
+    expect(MAIN_INSTRUCTIONS).toContain('escalate="true" のときだけ、#main で主人に相談してください');
+    expect(MAIN_INSTRUCTIONS).toContain("主人の答えを待ってから、直す・マージするなどを進めてください");
+  });
+
+  it("escalate が false でも、主人の判断が要ると気づいたものは相談すると伝える（ADR-0026）", () => {
+    expect(MAIN_INSTRUCTIONS).toContain('escalate="false" でも、主人の判断が要ると気づいたものは相談してください');
+  });
+
+  it("worker-report に付く review の形を伝える（ADR-0026）", () => {
+    expect(MAIN_INSTRUCTIONS).toContain('<review pr="…" temperature="…" rounds="…" fixes="…" outcome="passed|unresolved|failed" escalate="true|false">');
+  });
+
+  it("banto がレビューした passed と unresolved の PR に、番頭が webapp-review を頼み直さないと伝える（ADR-0026）", () => {
+    expect(MAIN_INSTRUCTIONS).toContain('review が outcome="passed" か outcome="unresolved" なら、それが webapp-review を通した結果です');
+    expect(MAIN_INSTRUCTIONS).toContain("あなたが webapp-review を頼み直さないでください");
+  });
+
+  it("failed のときと review が付いていないときだけ、番頭が自分で webapp-review をかけると伝える（ADR-0026）", () => {
+    expect(MAIN_INSTRUCTIONS).toContain(
+      'outcome="failed" のときと、review が付いていないのに PR があるとき（banto が PR を見つけられなかった、主人が直接動かした手代の PR など）だけ、あなたが webapp-review スキルで PR をレビューしてください',
     );
   });
 
@@ -50,11 +73,11 @@ describe("番頭の役割の文", () => {
     expect(MAIN_INSTRUCTIONS).toContain(
       "主人に相談するのは、判断に迷うときと、設計の根幹に関わるとき（何を作るか・どこまでやるかが変わる、元に戻しにくい、など）だけです",
     );
-    expect(MAIN_INSTRUCTIONS).toContain("相談するときは、どの指摘についての相談かを書いてください");
+    expect(MAIN_INSTRUCTIONS).toContain("相談する理由と、どの指摘についての相談かを短く書き");
   });
 
-  it("主人に伝えるのはマージやデプロイなどの結果だけでよいと伝える", () => {
-    expect(MAIN_INSTRUCTIONS).toContain("主人に伝えるのは、マージやデプロイなどの結果だけで足ります");
+  it("主人に伝えるのは仕事が終わったことと PR の URL、マージやデプロイなどの結果だけでよいと伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("主人に伝えるのは、手代の仕事が終わったことと PR の URL、マージやデプロイなどの結果だけで足ります");
   });
 
   it("直したあとは手代の報告だけで済ませず、新しい head の SHA に webapp-review をかけ直すと伝える", () => {
@@ -105,15 +128,21 @@ describe("番頭の役割の文", () => {
     expect(MAIN_INSTRUCTIONS).not.toContain("PR ができていれば、その URL も添えてください");
   });
 
-  it("レビューする SHA は番頭が gh pr view で確かめて webapp-review に渡し、手代の報告の SHA を使わないと伝える", () => {
+  it("自分でレビューするときは、番頭が gh pr view で確かめた SHA を webapp-review に渡し、手代の報告の SHA を使わないと伝える", () => {
     expect(MAIN_INSTRUCTIONS).toContain(
-      "レビューする SHA は、レビューの前にあなたが gh pr view <N> --json headRefOid で確かめ、その SHA を webapp-review に渡してください",
+      "あなたが自分でレビューするときは、レビューの前にあなたが gh pr view <N> --json headRefOid で確かめ、その SHA を webapp-review に渡してください",
     );
     expect(MAIN_INSTRUCTIONS).toContain("手代の報告にある SHA を、そのまま使わないでください");
   });
 
-  it("マージには確かめた SHA を使い、思い出せなければレビューからやり直すと伝える", () => {
-    expect(MAIN_INSTRUCTIONS).toContain("マージにはその SHA を使ってください。思い出せなければ、レビューからやり直してください");
+  it("banto がレビューした PR は、worker-report を受け取ったときの head の SHA をレビューした SHA とすると伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain(
+      "banto がレビューした PR は、worker-report を受け取ったら、あなたが gh pr view <N> --json headRefOid で head の SHA を確かめ、それをレビューした SHA として覚えてください",
+    );
+  });
+
+  it("どの SHA をレビューしたかを思い出せなければ、レビューからやり直すと伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("どの SHA をレビューしたかを思い出せなければ、レビューからやり直してください");
   });
 
   it("banto 以外の PR は webapp-review を通してもマージしてよいかを主人に聞くと伝える", () => {

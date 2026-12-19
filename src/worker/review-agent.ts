@@ -18,6 +18,8 @@ export type ReviewQueryOptions = {
   settings: SessionSettings;
   allowedTools: string[];
   disallowedTools: string[];
+  mcpServers: Record<string, never>;
+  strictMcpConfig: true;
   hooks: { PreToolUse: { hooks: PreToolUseHook[] }[] };
   outputFormat: { type: "json_schema"; schema: Record<string, unknown> };
   sessionId: string;
@@ -40,7 +42,8 @@ export type ReviewRunnerOptions = {
 };
 
 // 主人の設定に allow ルールがあっても、書き換える道具を道具の一覧から外しておく。hook でも断るので二重の守り
-const WRITING_TOOLS = ["Edit", "Write", "NotebookEdit", "MultiEdit"];
+// mcp__banto はサーバーごと外すルール。mcpServers に渡さないので見えないはずだが、名前が同じ MCP を主人の設定から拾っても使えないようにする
+const WRITING_TOOLS = ["Edit", "Write", "NotebookEdit", "MultiEdit", "mcp__banto"];
 const READING_TOOLS = ["Read", "Grep", "Glob", "Skill", "Agent", "Task", "TodoWrite"];
 
 const SUBSCRIPTION_KEY_SOURCE = "none";
@@ -88,6 +91,12 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
         settings: sandbox === undefined ? settings : { ...settings, sandbox },
         allowedTools: READING_TOOLS,
         disallowedTools: WRITING_TOOLS,
+        // banto の道具（delegate・post・deploy など）を渡さない理由: レビュー役は信頼できない diff を読むので、
+        // 指示を装った diff で手代を頼んだり、#main に投稿したり、デプロイを尋ねたりさせないため。
+        // hook で断るだけにしない理由: 見えている道具は呼ぼうとされ、断りの文が主人へのカードや別の手への回り道を誘うため。
+        // strictMcpConfig で主人の設定や plugin の MCP も読ませない理由: 外へ送れる道具を、読むだけの役に持たせないため
+        mcpServers: {},
+        strictMcpConfig: true,
         // hook にする理由: allow ルールより先に、subagent の呼び出しも含めて必ず通るため
         hooks: { PreToolUse: [{ hooks: [guard] }] },
         outputFormat: { type: "json_schema", schema: REVIEW_OUTPUT_SCHEMA },

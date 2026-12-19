@@ -64,6 +64,28 @@ describe("createReviewRunner", () => {
     expect(calls[0]?.options.disallowedTools).toEqual(expect.arrayContaining(["Edit", "Write", "NotebookEdit"]));
   });
 
+  it("banto の MCP の道具（delegate・post・deploy など）をレビュー役に見せない", async () => {
+    const { review, calls } = runner(() => returns({ structured_output: CLEAN }));
+
+    await review(CWD, PR, () => {});
+
+    expect(calls[0]?.options.mcpServers).toEqual({});
+    expect(calls[0]?.options.strictMcpConfig).toBe(true);
+    expect(calls[0]?.options.disallowedTools).toContain("mcp__banto");
+  });
+
+  it("hook でも banto の MCP の道具を断る", async () => {
+    const { review, calls } = runner(() => returns({ structured_output: CLEAN }));
+    await review(CWD, PR, () => {});
+    const options = calls[0]?.options;
+    if (options === undefined) throw new Error("query が呼ばれていません");
+
+    for (const tool of ["mcp__banto__delegate", "mcp__banto__post", "mcp__banto__reply", "mcp__banto__deploy", "mcp__banto__nixos_switch", "mcp__banto__answer", "mcp__banto__post_image", "mcp__banto__env_keys"]) {
+      const decision = await preToolUse(options, tool, {});
+      expect(decision.hookSpecificOutput.permissionDecision).toBe("deny");
+    }
+  });
+
   it("決まった形の結果を JSON Schema で求め、構造化の結果を読んで返す", async () => {
     const { review, calls } = runner(() => returns({ structured_output: { temperature: "要修正", findings: [{ severity: "High", location: "a.ts:1", summary: "x" }] } }));
 

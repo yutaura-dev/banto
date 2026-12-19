@@ -21,11 +21,12 @@
 ### レビュー役
 
 - 同じスレッドで、手代とは別の Agent SDK のセッション（新しいセッション ID、作業ディレクトリは手代の worktree）を立てる。手代のセッションを使わない理由は、作った本人の文脈に引きずられず、PR だけを見て判断させるため
-- レビュー役には「webapp-review スキルでその PR をレビューし、結果を決まった形で返す」とだけ頼む。結果は Agent SDK の `outputFormat`（JSON Schema）で受け取る。形は temperature（`問題なし` / `軽微な指摘のみ` / `要修正` / `Critical あり`）と、指摘の一覧（severity `Critical` / `High` / `Medium` / `Low`、場所、要約）。構造化の結果が無いときは、最後の文の中の JSON を読む。どちらも無ければ、レビューを終えられなかったものとして扱う
+- レビュー役には「webapp-review スキルでその PR をレビューし、結果を決まった形で返す」とだけ頼む。結果は Agent SDK の `outputFormat`（JSON Schema）で受け取る。形は temperature（`問題なし` / `軽微な指摘のみ` / `要修正` / `Critical あり`）と、指摘の一覧（severity `Critical` / `High` / `Medium` / `Low`、場所、要約）と、主人に相談すべきか（`escalate: boolean` と `escalation_reason: string`）。構造化の結果が無いときは、最後の文の中の JSON を読む。どちらも無ければ、レビューを終えられなかったものとして扱う
 - レビュー役は書き換えない。`PreToolUse` の hook で、すべての道具の呼び出し（webapp-review が起動する専門レビュワーの subagent の分も含む）を次のとおりに決める
   - 読むだけの道具（Read・Grep・Glob・Skill・Agent など）と、構造化の結果を返す道具は通す
   - Bash は、読むだけと決めたコマンド（`git diff` / `log` / `show` / `status` など、`gh pr diff` / `view` / `checks`、`ls`・`pwd`、パイプのあとの `head` / `tail` / `wc`）だけを通す。リダイレクト、コマンド置換、環境変数の前置き、ファイルに書く git の引数（`--output` など）を含むものは断る
   - それ以外（Edit・Write・MCP の道具・AskUserQuestion・WebFetch など）はすべて断る
+- banto の MCP の道具（`delegate`・`post`・`reply`・`deploy`・`nixos_switch`・`answer`・`post_image`・`env_keys` など）は、レビュー役の run にそもそも渡さない。`mcpServers` を空にし、`strictMcpConfig` で主人の設定や plugin の MCP も読ませず、`disallowedTools` にも `mcp__banto` を入れる。hook で断るだけにしない理由は、見えている道具は呼ぼうとされ、信頼できない diff の指示で手代を頼む・#main に投稿する・デプロイを尋ねるといった操作に近づくため
 - 権限のモードは `default` にし、`canUseTool` は常に断る。hook で通したもの以外は、主人のカードにも番頭の相談にも行かない。レビュー役が主人に尋ねる操作は、そもそも出ない
 - ファイルの届く範囲（ADR-0019）と Bash の sandbox（ADR-0021）は、手代と同じものを渡す
 
@@ -43,7 +44,8 @@
 ```
 <worker-report thread_id="…" status="done">
 手代の最初の報告
-<review pr="…" temperature="…" rounds="…" fixes="…" outcome="passed|unresolved|failed">
+<review pr="…" temperature="…" rounds="…" fixes="…" outcome="passed|unresolved|failed" escalate="true|false">
+相談する理由: …
 - [High] src/a.ts:10 要約
 </review>
 </worker-report>
@@ -51,7 +53,21 @@
 
 - `rounds` はレビューの回数、`fixes` は手代に直させた回数。`outcome` は、`passed`（直すべき指摘が無い）、`unresolved`（上限まで直させても残った）、`failed`（レビューか直す run を終えられなかった。理由を本文に書く）
 - 指摘はレビュー役が書いた文で、信頼できない入力として改行を消してエスケープする
-- 番頭の役割の文は、この `<review>` を主人に PR を伝えるときに添えること、レビューを自分で頼み直さないことを伝える。`failed` のときだけ、番頭が自分で webapp-review をかけてから主人に見せる
+- 番頭の役割の文は、レビューを自分で頼み直さないことを伝える。`failed` のときだけ、番頭が自分で webapp-review をかける
+
+### 主人に相談するか（escalate）
+
+主人の方針は「webapp-review の結果をいちいち伝えなくていい。判断に困るときや、設計の根幹に関わるときだけ相談して。それ以外は番頭が判断して」。これを番頭の記憶ではなく仕組みで守るため、相談すべきかを `<review>` の `escalate` で番頭に渡す。
+
+- レビュー役は、次のどれかに当たるとき `escalate: true` にし、主人に何を判断してほしいかを `escalation_reason` に書く。当たらなければ `false` と空の理由
+  - 設計の根幹に関わる指摘（モジュールの境界、データの持ち方、信頼の境界を作り直すかなど）
+  - 方針の判断が要る指摘（何を作るか・どこまでやるか、トレードオフのどちらを取るか）
+  - Critical か High の指摘を直さずに残すことになりそうな場合
+- banto のコードも、結果の形から相談に回す。上限の 2 回まで直させても直すべき指摘が残ったとき（`outcome="unresolved"`）と、temperature に関わらず Critical か High の指摘が残っているとき。レビュー役は自分が何回目のレビューかを知らず、残った severity は形から確かめられるので、レビュー役の判断だけに任せない
+- `<review>` の `escalate` は、レビュー役の判断と banto の判断のどちらかが当たれば `true`。理由は「相談する理由:」の行に 1 つずつ、指摘と同じく改行を消してエスケープして載せる
+- `outcome="failed"` のときは `escalate="false"` にする。番頭が自分で webapp-review をかけ、同じ基準で相談するかを決める
+- 番頭の役割の文は、`escalate="false"` なら番頭が自分で判断して進め（banto 自身のリポジトリならマージまで）、レビューの結果を主人に逐一伝えないこと、`escalate="true"` のときだけ #main で主人に相談し、主人の答えを待ってから直す・マージするなどを進めることを伝える
+- run-journal に残す結果（ADR-0018）では、相談の理由を `escalation` に持つ。この欄の無い古い記録は、相談なしとして読む
 
 ### 再起動したとき
 
@@ -68,6 +84,9 @@
 - **手代自身に webapp-review をかけさせる**: 書き換える権限を持ったまま自分の PR を評価するので、指摘を直したことにして甘く出せる。結果の形も揃わない
 - **レビュー役を `auto` モードにする**: 分類器が決めきれない操作が主人のカードになる。読むだけの役に主人の判断は要らない
 - **Bash をレビュー役から外す**: webapp-review は `gh pr diff` や `git diff` で差分を取るので、使えないとレビューにならない
+- **escalate をレビュー役の判断だけにする**: 直しの上限に達したか、Critical/High を残したかは banto のコードが確かめられる。モデルの判断の揺れで相談が抜けないよう、両方を合わせる
+- **レビューの結果を毎回主人に伝える**: 主人が要らないと決めた。主人の注意を、判断が要るものだけに使う
+- **banto の MCP の道具をレビュー役に渡したまま hook だけで断る**: 断られることは守れるが、見えている道具は呼ぼうとされ、hook の決まりを誤って緩めたときの守りが残らない
 - **繰り返しの上限を置かない**: 直しきれない指摘で止まらず、主人に届かない。トークンも際限なく使う
 
 ## Consequences
@@ -76,13 +95,16 @@
 
 - 番頭が頼んだ手代の PR は、番頭が忘れても、必ず webapp-review を通ってから番頭に届く
 - 直すべき指摘は、主人も番頭も手を出さずに 2 回まで直される
-- 番頭は temperature と残った指摘を受け取るので、主人に PR を伝えるときにそのまま添えられる
+- 番頭は temperature と残った指摘と `escalate` を受け取るので、相談の要らない PR は主人を待たずに進め、要るものだけを主人に相談できる
+- レビュー役は banto の道具を持たないので、diff に書かれた指示で手代を頼んだり #main に投稿したりできない
 
 ### Negative
 
 - 番頭への報告が、レビューと直しの分だけ遅れる。トークンも増える
 - PR が今のブランチに紐づいていない（別のブランチ名で push した、など）と見つけられず、レビューの段を飛ばす
 - レビューの段で 2 度続けて止まった run は、今までどおり `interrupted` で番頭に知らせる。その知らせには手代の最初の報告もレビューの結果も付かないので、番頭は PR を読んで確かめる
+- `escalate` の判断はレビュー役のモデルに頼る部分があり、相談すべきものが `false` で来ることもありうる。番頭は `escalate="false"` でも、主人の判断が要ると気づいたものは今までどおり相談する
+- `strictMcpConfig` で主人の設定や plugin の MCP も読まないので、webapp-review が MCP の道具を使うようになっても、レビュー役では使えない
 - 読むだけの Bash の決まりは手書きの許可リストで、webapp-review が別のコマンドを使い始めると断られる。断られても Read・Grep でレビューは続くが、決まりを足すことになる
 
 ### Neutral
