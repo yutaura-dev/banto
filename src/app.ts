@@ -1,15 +1,16 @@
 import { execFile } from "node:child_process";
 import { mkdir, rm, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { createSdkMcpServer, query, tool } from "@anthropic-ai/claude-agent-sdk";
 import { createSlackAdapter } from "@chat-adapter/slack";
 import { createMemoryState } from "@chat-adapter/state-memory";
 import { Chat, type Message, type Thread } from "chat";
 import { z } from "zod";
-import { ChatConversation, type ChatThread } from "./adapters/chat/conversation";
+import { ChatConversation, DEFAULT_MESSAGE_LIMIT, type ChatThread } from "./adapters/chat/conversation";
 import { fetchMessagesSince } from "./adapters/chat/history";
 import { APPROVE_ACTION_ID, DENY_ACTION_ID } from "./adapters/chat/render";
+import { postInPieces, splitForMessage } from "./adapters/chat/split-text";
 import { isThreadInChannel, toMainMessage, toWorkerMessage, type IncomingChatMessage } from "./adapters/chat/translate";
 import { asPersonaChatApi, chatSdkWebClient, SlackPersonas, type Persona } from "./adapters/slack/persona";
 import { planStatusSurface } from "./adapters/slack/status-message";
@@ -24,6 +25,7 @@ import { MainSession, type MainQuery } from "./main/session";
 import { MainStatus } from "./main/status";
 import { FileMainState } from "./main/state-store";
 import { createMainToolHandlers } from "./main/tools";
+import { FileDelegatedRuns } from "./main/delegated-runs";
 import { DelegatedWorkers } from "./main/worker-reports";
 import { createAgentRunner, type ApprovalRequest } from "./worker/agent";
 import { ApprovalBook, type ApprovalOutcome } from "./worker/approval";
@@ -33,6 +35,7 @@ import { FileSessionStore } from "./worker/session-store";
 import { WorkQueue } from "./worker/work-queue";
 import { WorkspacePreparer } from "./worker/workspace";
 import { WorktreeSweeper, type SweepResult } from "./worker/worktree-sweeper";
+import { installProcessGuards } from "./process-guard";
 
 // 承認待ちの手代は同時実行の枠を使い続けるので、主人が離れている間に枠が埋まりきらない長さにする
 const APPROVAL_TIMEOUT_MS = 60 * 60 * 1000;
@@ -49,6 +52,7 @@ const run = promisify(execFile);
 const config = loadWorkerConfig(process.env);
 const sessions = await FileSessionStore.open(config.sessionStorePath);
 const mainState = await FileMainState.open(config.main.statePath);
+const delegatedRuns = await FileDelegatedRuns.open(join(dirname(config.main.statePath), "delegated-runs.json"));
 await mkdir(config.main.cwd, { recursive: true });
 const approvals = new ApprovalBook(new Set([config.ownerId]));
 const trustedAuthorIds = new Set([config.ownerId]);
@@ -76,6 +80,10 @@ for (const [name, client] of [
 }
 const { main: mainPersona, worker: workerPersona } = config.slack.personas;
 
+function postMarkdown(where: { post(message: { markdown: string }): Promise<unknown> }, text: string): Promise<void> {
+  return postInPieces(text, DEFAULT_MESSAGE_LIMIT, async (piece) => void (await where.post({ markdown: piece })));
+}
+
 function threadAs(persona: Persona, threadId: string): ChatThread {
   const thread = bot.thread(threadId);
   return { post: personas.speaking(persona, (content: Parameters<ChatThread["post"]>[0]) => thread.post(content)) };
@@ -102,6 +110,7 @@ const workerChannelId = `slack:${config.slack.channelId}`;
 const delegatedWorkers = new DelegatedWorkers({
   push: (text) => mainSession.push(text, mainChannelId),
   isMainRunning: () => mainSession.isRunning(),
+  runs: delegatedRuns,
 });
 
 const workspaces = new WorkspacePreparer({ reposRoot: config.reposRoot, worktreesRoot: config.worktreesRoot });
@@ -128,8 +137,8 @@ const mainChannelConversation = new ChatConversation(() => {
 }, config.ownerId);
 const mainTools = createMainToolHandlers({
   conversation: {
-    post: personas.speaking(mainPersona, async (text: string) => void (await bot.channel(mainChannelId).post({ markdown: text }))),
-    reply: personas.speaking(mainPersona, async (threadId: string, text: string) => void (await bot.thread(threadId).post({ markdown: text }))),
+    post: personas.speaking(mainPersona, (text: string) => postMarkdown(bot.channel(mainChannelId), text)),
+    reply: personas.speaking(mainPersona, (threadId: string, text: string) => postMarkdown(bot.thread(threadId), text)),
   },
   isMainThread: (threadId) => isThreadInChannel(threadId, mainChannelId),
 });
@@ -151,12 +160,15 @@ const deploy =
       });
 const delegate = createDelegateHandler({
   postRequest: personas.speaking(mainPersona, async (text: string) => {
-    const sent = await bot.channel(workerChannelId).post({ markdown: text });
+    // 長い依頼は頭だけをトップレベルに出し、続きをそのスレッドに書く。依頼 1 つにつきスレッドを 1 つにするため
+    const [head = "", ...rest] = splitForMessage(text, DEFAULT_MESSAGE_LIMIT);
+    const sent = await bot.channel(workerChannelId).post({ markdown: head });
     // スレッドの ID が取れないと、手代を記録の投稿と別の場所で動かすことになるので、始めずに止める
     if (!isThreadInChannel(sent.threadId, workerChannelId)) throw new Error(`#worker の投稿からスレッドを特定できませんでした: ${sent.threadId}`);
+    for (const piece of rest) await bot.thread(sent.threadId).post({ markdown: piece });
     return sent.threadId;
   }),
-  noteInThread: personas.speaking(mainPersona, async (threadId: string, text: string) => void (await bot.thread(threadId).post({ markdown: text }))),
+  noteInThread: personas.speaking(mainPersona, (threadId: string, text: string) => postMarkdown(bot.thread(threadId), text)),
   delegate: (threadId, target, prompt) => router.delegate(threadId, target, prompt),
   track: (threadId) => delegatedWorkers.track(threadId),
 });
@@ -310,6 +322,7 @@ async function shutdown(signal: string): Promise<void> {
   process.exit(0);
 }
 
+installProcessGuards(process, { log: (message, error) => console.error(message, { error }), exit: (code) => process.exit(code) });
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
 
@@ -319,6 +332,8 @@ try {
 } catch (error) {
   console.warn("could not resolve the Slack team; worker progress cards are disabled", { error });
 }
+// 番頭を動かす前に知らせる理由: 番頭が動き出してすぐ、待っていた手代が止まったことを踏まえて主人と話せるようにするため
+await delegatedWorkers.reportInterrupted().catch((error: unknown) => console.error("reporting interrupted workers failed", { error }));
 caughtUp = catchUpMain().catch((error: unknown) => console.error("main catch-up failed", { error }));
 void keepMainRunning();
 // 起動時に一度読むだけにしない理由: 監督役が結果を書くのは本体が ready を書いて 30 秒様子を見たあとで、起動した時点ではまだ無いため。

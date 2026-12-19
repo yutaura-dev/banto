@@ -30,4 +30,9 @@ describe("番頭の役割の文", () => {
   it("デプロイの結果のどれを受け取っても、何を意味するかを書いている", () => {
     for (const outcome of OUTCOMES) expect(MAIN_INSTRUCTIONS).toContain(outcome);
   });
+
+  it("手代が途中で止まった知らせ（status=\"interrupted\"）の受け取り方を書いている", () => {
+    expect(MAIN_INSTRUCTIONS).toContain('status="done|failed|interrupted"');
+    expect(MAIN_INSTRUCTIONS).toContain("interrupted は");
+  });
 });
