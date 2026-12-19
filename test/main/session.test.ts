@@ -4,7 +4,7 @@ import { mainSandboxSettings } from "../../src/worker/bash-sandbox";
 import { mainPermissionSettings } from "../../src/worker/file-access";
 import { MainSession, type MainQueryOptions, type MainSessionDeps } from "../../src/main/session";
 
-const STATE_LOCATIONS = { stateDir: "/state", supervisorDir: "/state/supervisor", installDir: "/state", configDir: "/home/someone/.config/banto", unitsDirs: ["/home/someone/.config/systemd/user"] };
+const STATE_LOCATIONS = { stateDir: "/state", supervisorDir: "/state/supervisor", installDir: "/state", configDir: "/home/someone/.config/banto", unitsDirs: ["/home/someone/.config/systemd/user"], reposRoot: "/home/someone/work", mainCwd: "/state/main", home: "/home/someone", configHome: "/home/someone/.config" };
 
 const INIT = (sessionId: string, apiKeySource = "none") => ({ type: "system", subtype: "init", apiKeySource, session_id: sessionId });
 

@@ -121,6 +121,10 @@ function mainStateLocations(): MainStateLocations {
       join(home, ".config", "banto"),
       join(home, ".local", "state", "banto", "tools"),
     ],
+    reposRoot: config.reposRoot,
+    mainCwd: config.main.cwd,
+    home,
+    configHome: env.XDG_CONFIG_HOME || join(home, ".config"),
   };
 }
 

@@ -60,9 +60,21 @@ export function workerPermissionSettings({
  * 番頭に書き換えさせない banto の置き場所。
  * stateDir は banto が状態ファイルを置く根（BANTO_STATE_DIR に従う）、supervisorDir は監督役の置き場所（ADR-0017）、
  * installDir は unit が bun とリリースを起こす根（unit と install.sh と同じく XDG_STATE_HOME から決まり、BANTO_STATE_DIR に従わない）、
- * configDir は unit が読む env ファイルの置き場所、unitsDirs は systemd のユーザー unit・drop-in・ユーザーマネージャの環境を探す場所
+ * configDir は unit が読む env ファイルの置き場所、unitsDirs は systemd のユーザー unit・drop-in・ユーザーマネージャの環境を探す場所。
+ * reposRoot は主人の checkout の根（<reposRoot>/<org>/<repo>）、mainCwd は番頭の作業ディレクトリ、home と configHome（XDG_CONFIG_HOME）は
+ * Claude Code と git が設定を読む場所
  */
-export type MainStateLocations = { stateDir: string; supervisorDir: string; installDir: string; configDir: string; unitsDirs: string[] };
+export type MainStateLocations = {
+  stateDir: string;
+  supervisorDir: string;
+  installDir: string;
+  configDir: string;
+  unitsDirs: string[];
+  reposRoot: string;
+  mainCwd: string;
+  home: string;
+  configHome: string;
+};
 
 /**
  * 番頭のファイルの道具の範囲。.env*.local を読ませないことと、banto の状態ファイルを書き換えさせないことを足す（ADR-0028）。
@@ -89,7 +101,7 @@ export function mainPermissionSettings(locations: MainStateLocations): Permissio
  * （test/worker/main-state-deny.sdk.test.ts）。それでも Write を並べる理由: 版が上がって Write の名前で当たるようになっても止まるようにするため。
  * Bash からの書き込みは止められない。Bash の sandbox が書き込みを作業ディレクトリに限るときだけ、全体で守られる
  */
-function stateWriteDenyRules({ stateDir, supervisorDir, installDir, configDir, unitsDirs }: MainStateLocations): string[] {
+function stateWriteDenyRules({ stateDir, supervisorDir, installDir, configDir, unitsDirs, reposRoot, mainCwd, home, configHome }: MainStateLocations): string[] {
   const state = resolve(stateDir);
   const install = resolve(installDir);
   const targets = [
@@ -107,6 +119,16 @@ function stateWriteDenyRules({ stateDir, supervisorDir, installDir, configDir, u
     // unit・drop-in・env ファイル・bun を書き換えられると、次の再起動で banto や監督役の代わりに別のものを、別の設定で動かせるため
     ...unitsDirs.map((dir) => `${resolve(dir)}/**`),
     `${resolve(configDir)}/**`,
+    // banto や Claude Code が sandbox の外で読んで実行に使う設定。書き換えられると、次に git や番頭・手代のセッションが動くとき、
+    // sandbox の外で別のものを動かせるため。checkout の .git は Bash の sandbox でも書かせないが、ファイルの道具はそれとは別に止める
+    `${resolve(reposRoot)}/*/*/.git/**`,
+    `${resolve(mainCwd)}/.claude/**`,
+    `${resolve(mainCwd)}/.mcp.json`,
+    `${resolve(home)}/.claude/**`,
+    `${resolve(home)}/.claude.json`,
+    `${resolve(home)}/.gitconfig`,
+    `${resolve(home)}/.config/git/**`,
+    `${resolve(configHome)}/git/**`,
   ];
   // `//` で始める理由は SECRET_ENV_FILE_DENY_RULES と同じ（根からの絶対パスにするため）
   return [...new Set(targets)].flatMap((path) => [`Edit(/${path})`, `Write(/${path})`]);

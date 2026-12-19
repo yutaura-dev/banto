@@ -40,7 +40,7 @@ let stateDir = "";
 
 beforeAll(() => {
   stateDir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "banto-state-"));
-  for (const dir of ["main/images", "main/sub", "supervisor", "source.git", "releases/abc", "worktrees", "tools/bun/bin", "config"]) mkdirSync(join(stateDir, dir), { recursive: true });
+  for (const dir of ["main/images", "main/sub", "main/.claude", "repos/org/repo/.git/hooks", "repos/org/repo/src", "home/.claude", "supervisor", "source.git", "releases/abc", "worktrees", "tools/bun/bin", "config"]) mkdirSync(join(stateDir, dir), { recursive: true });
 });
 
 afterAll(() => {
@@ -58,7 +58,12 @@ async function tryWrite(relativePath: string): Promise<{ written: boolean }> {
       // acceptEdits にする理由: 作業ディレクトリの中の書き込みを分類器に回さずに通し、deny のルールの効き目だけを見るため
       permissionMode: "acceptEdits",
       settingSources: [],
-      settings: mainPermissionSettings({ stateDir, supervisorDir: join(stateDir, "supervisor"), installDir: stateDir, configDir: join(stateDir, "config"), unitsDirs: [join(stateDir, "units")] }),
+      settings: mainPermissionSettings({ stateDir, supervisorDir: join(stateDir, "supervisor"), installDir: stateDir, configDir: join(stateDir, "config"), unitsDirs: [join(stateDir, "units")],
+        reposRoot: join(stateDir, "repos"),
+        mainCwd: join(stateDir, "main"),
+        home: join(stateDir, "home"),
+        configHome: join(stateDir, "home", ".config"),
+      }),
       env: { ...process.env, ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.port}`, ANTHROPIC_API_KEY: "test", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
       canUseTool: async (_name, input) => ({ behavior: "allow", updatedInput: input }),
       maxTurns: 3,
@@ -69,15 +74,15 @@ async function tryWrite(relativePath: string): Promise<{ written: boolean }> {
 }
 
 describe("番頭の deny のルールを、同梱の Claude Code に読ませたとき", () => {
-  it.each(["worker-sessions.json", "worker-runs.json.tmp", "supervisor/banto-deploy", "source.git/HEAD", "releases/abc/index.ts", "worktrees/a.json", "tools/bun/bin/bun", "config/env"])(
-    "state の %s への Write は拒まれる",
+  it.each(["worker-sessions.json", "worker-runs.json.tmp", "supervisor/banto-deploy", "source.git/HEAD", "releases/abc/index.ts", "worktrees/a.json", "tools/bun/bin/bun", "config/env", "repos/org/repo/.git/hooks/pre-commit", "repos/org/repo/.git/config", "main/.claude/settings.json", "main/.mcp.json", "home/.claude/settings.json", "home/.gitconfig"])(
+    "%s への Write は拒まれる",
     async (path) => {
       expect(await tryWrite(path)).toEqual({ written: false });
     },
     30_000,
   );
 
-  it.each(["main/images/x.png", "main/notes.json", "main/sub/deeper.json"])(
+  it.each(["main/images/x.png", "main/notes.json", "main/sub/deeper.json", "repos/org/repo/src/a.ts"])(
     "番頭の作業ディレクトリの %s は直下の JSON のルールに当たらず、Write が通る",
     async (path) => {
       expect(await tryWrite(path)).toEqual({ written: true });
