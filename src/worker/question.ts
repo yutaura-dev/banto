@@ -69,7 +69,7 @@ export function unansweredMessage(outcome: Exclude<QuestionOutcome, { kind: "ans
     case "aborted":
       return "手代が止められたため、相談を打ち切りました";
     case "cancelled":
-      return "banto の再起動のため取り消されました。再起動のあとに主人が続きを頼んだら、もう一度尋ねてください";
+      return "banto の再起動のため取り消されました。banto が立ち上がり直したあと、この続きから再開するので、そのときにもう一度尋ねてください。ここで作業を止めて、短く終えてください";
   }
 }
 

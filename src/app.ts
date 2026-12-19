@@ -26,12 +26,12 @@ import { MainSession, type MainQuery } from "./main/session";
 import { MainStatus } from "./main/status";
 import { FileMainState } from "./main/state-store";
 import { createMainToolHandlers } from "./main/tools";
-import { FileDelegatedRuns } from "./main/delegated-runs";
 import { DelegatedWorkers } from "./main/worker-reports";
 import { createAgentRunner, type ApprovalRequest } from "./worker/agent";
 import { ApprovalBook, type ApprovalOutcome } from "./worker/approval";
 import { loadWorkerConfig } from "./worker/config";
-import { WorkerRouter } from "./worker/router";
+import { WorkerRouter, type RecoveredRun } from "./worker/router";
+import { FileRunJournal } from "./worker/run-journal";
 import { FileSessionStore } from "./worker/session-store";
 import { WorkQueue } from "./worker/work-queue";
 import { WorkspacePreparer } from "./worker/workspace";
@@ -53,7 +53,10 @@ const run = promisify(execFile);
 const config = loadWorkerConfig(process.env);
 const sessions = await FileSessionStore.open(config.sessionStorePath);
 const mainState = await FileMainState.open(config.main.statePath);
-const delegatedRuns = await FileDelegatedRuns.open(join(dirname(config.main.statePath), "delegated-runs.json"));
+const workerRuns = await FileRunJournal.open(join(dirname(config.sessionStorePath), "worker-runs.json"), {
+  // 前の版は番頭の側に、番頭が頼んだ run だけを残していた（ADR-0016）。入れ替えの直前に止まった run を取りこぼさないよう取り込む
+  legacyDelegatedPath: join(dirname(config.main.statePath), "delegated-runs.json"),
+});
 await mkdir(config.main.cwd, { recursive: true });
 const approvals = new ApprovalBook(new Set([config.ownerId]));
 const trustedAuthorIds = new Set([config.ownerId]);
@@ -111,7 +114,6 @@ const workerChannelId = `slack:${config.slack.channelId}`;
 const delegatedWorkers = new DelegatedWorkers({
   push: (text) => mainSession.push(text, mainChannelId),
   isMainRunning: () => mainSession.isRunning(),
-  runs: delegatedRuns,
 });
 
 const workspaces = new WorkspacePreparer({ reposRoot: config.reposRoot, worktreesRoot: config.worktreesRoot });
@@ -129,6 +131,7 @@ const router = new WorkerRouter({
   approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
   observer: delegatedWorkers.observer,
   questions: delegatedWorkers.questions,
+  runs: workerRuns,
 });
 
 // 番頭の承認カードをチャンネルに出す理由: 主人は #main をチャンネルのまま読むので、スレッドの中のカードは見落とされるため
@@ -309,6 +312,15 @@ function sweepWorktrees(): void {
     .catch((error: unknown) => console.error("worktree sweep failed", { error }));
 }
 
+function logRecoveredRun(run: RecoveredRun): void {
+  if (run.kind === "interrupted") {
+    console.warn("interrupted worker not resumed", { threadId: run.threadId, reason: run.reason });
+    return;
+  }
+  console.log("interrupted worker resumed", { threadId: run.threadId });
+  run.done.catch((error: unknown) => console.error("worker failed", { threadId: run.threadId, error }));
+}
+
 function checkDeployResult(): void {
   deployResults.check().catch((error: unknown) => console.error("deploy result check failed", { error }));
 }
@@ -340,8 +352,11 @@ try {
 } catch (error) {
   console.warn("could not resolve the Slack team; worker progress cards are disabled", { error });
 }
-// 番頭を動かす前に知らせる理由: 番頭が動き出してすぐ、待っていた手代が止まったことを踏まえて主人と話せるようにするため
-await delegatedWorkers.reportInterrupted().catch((error: unknown) => console.error("reporting interrupted workers failed", { error }));
+// 番頭を動かす前に再開する理由: 番頭が動き出してすぐ、待っていた手代を再開したか止まったかを踏まえて主人と話せるようにするため
+await router
+  .recover()
+  .then((recovered) => recovered.forEach(logRecoveredRun))
+  .catch((error: unknown) => console.error("recovering interrupted workers failed", { error }));
 caughtUp = catchUpMain().catch((error: unknown) => console.error("main catch-up failed", { error }));
 void keepMainRunning();
 // 起動時に一度読むだけにしない理由: 監督役が結果を書くのは本体が ready を書いて 30 秒様子を見たあとで、起動した時点ではまだ無いため。

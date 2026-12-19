@@ -5,6 +5,7 @@ import type { WorkerMessage } from "./message";
 import { planRun, type SessionLookup, type WorkerRun, type WorkerSession } from "./plan";
 import type { WorkerEvent } from "./progress";
 import { questionNote, questionOutcomeNote, type QuestionOutcome, type QuestionRequest } from "./question";
+import type { RunJournal, RunOrigin, RunRecord } from "./run-journal";
 import type { RepoTarget } from "./target";
 import type { WorkQueue } from "./work-queue";
 import type { RestoreResult, WorkspaceResult } from "./workspace";
@@ -32,6 +33,10 @@ export type ApprovalCard = { settle(outcome: ApprovalOutcome): Promise<void> };
 export type WorkerObserver = {
   finished(threadId: string, outcome: WorkerOutcome): void;
   awaitingApproval(threadId: string, request: ApprovalRequest): void;
+  /** banto が止まって途中で切れた run を、起動したあとに続きから再開した（ADR-0018） */
+  resumed(threadId: string, origin: RunOrigin): void;
+  /** banto が止まって途中で切れた run を、再開できずに終わりにした（ADR-0018） */
+  interrupted(threadId: string, origin: RunOrigin): void;
 };
 
 /** 手代の相談の行き先。受け取らないスレッドの相談には undefined を返す。 */
@@ -60,12 +65,40 @@ export type WorkerRouterDeps = {
   approvalTimeoutMs: number;
   observer?: WorkerObserver;
   questions?: QuestionDesk;
+  /** 終わっていない run の記録。banto が止まったあとに、続きから再開するのに使う（ADR-0018） */
+  runs?: RunJournal;
+  /** run の記録に失敗したときの知らせ。手代は止めない */
+  onRecordError?: (error: unknown) => void;
 };
 
-/** run を始めたのが番頭の依頼か、主人の投稿か。 */
-type RunOrigin = "delegate" | "owner";
+/** 起動したときに、前の banto が終わらせられなかった run をどうしたか。 */
+export type RecoveredRun =
+  | { threadId: string; kind: "resumed"; done: Promise<void> }
+  | { threadId: string; kind: "interrupted"; reason: "no-session" | "resume-limit" };
+
+/** run が最後まで動いたか、banto の再起動で承認や相談を取り消されて切れたか。 */
+type RunEnd = "finished" | "cut-by-restart";
+
+// 1 回にする理由: 手代の出力そのものが banto を落とすなら、再開するたびにまた落ち、止まっては再開するのを繰り返すため。
+// 1 回で足りない落ち方は、番頭や主人が中身を見てから頼み直す
+const MAX_AUTO_RESUMES = 1;
 
 const RESTARTING = "banto を再起動しています。少し待ってから、もう一度送ってください。";
+
+const CONTINUE_AFTER_RESTART =
+  "banto が落ちたか再起動したため、あなたの作業は途中で止まりました。同じセッションと作業ディレクトリで、続きから進めてください。\n" +
+  "まず作業の状態を確かめてください: git status、今のブランチ、コミットと push が済んでいるか、PR があるか（gh pr view）。" +
+  "どこまで済んでいるかを確かめてから、残りの仕事を進めてください。済んだことをやり直さないでください。\n" +
+  "止まる前に承認や相談の答えを待っていた操作は、まだ実行されていません。要るなら、もう一度試してください。承認はあらためて主人に尋ねます。";
+
+const RESUMED_NOTE =
+  "banto が再起動したため、この手代は途中で止まっていました。続きから再開します。止まる前に出ていた承認のボタンはもう効きません。要る操作は、手代がもう一度尋ねます。";
+
+function interruptedNote(reason: "no-session" | "resume-limit"): string {
+  return reason === "resume-limit"
+    ? "banto の再起動で、この手代はまた途中で止まりました。自動の再開は 1 回までなので、もう再開しません。続けるときは、このスレッドに返信してください。"
+    : "banto の再起動で、この手代は作業場所を用意する前に止まりました。続けるセッションが無いので、再開しません。";
+}
 
 function recreatedNote(sessionId: string): string {
   return `しばらく動きが無かったので片付けていた作業場所を、ブランチ \`banto/${sessionId}\` から作り直して続けます。コミットしていなかったものや、依存のインストールなど git の外のものは残っていません。`;
@@ -98,9 +131,11 @@ export class WorkerRouter {
           reply.push({ kind: "text", text: refuseOrgMessage(plan.org) });
           return reply.finish();
         case "resume":
-          return this.resume(message.threadId, plan.session, plan.prompt, reply);
+          return this.tracked(this.begin(message.threadId, "owner"), () => this.resume(message.threadId, plan.session, plan.prompt, reply, "owner"));
         case "start":
-          return this.start(message.threadId, plan.sessionId, plan.target, plan.prompt, reply, "owner");
+          return this.tracked(this.begin(message.threadId, "owner"), () =>
+            this.start(message.threadId, plan.sessionId, plan.target, plan.prompt, reply, "owner"),
+          );
       }
     });
   }
@@ -117,18 +152,70 @@ export class WorkerRouter {
     // 依頼でも許可リストを確かめる理由: 番頭は会話の場の文を読んで動くので、番頭を通して他人が push できる org で手代を動かされないようにするため
     if (!this.deps.allowedOrgs.has(target.org.toLowerCase())) return { ok: false, error: refuseOrgMessage(target.org) };
     const sessionId = this.deps.newSessionId();
+    // キューに積む前に記録する理由: 同時に動ける数が埋まって順番を待っている間に落ちても、番頭に知らせられるようにするため
+    const record = this.begin(threadId, "delegate");
     const done = this.deps.queue.run(threadId, () =>
-      this.start(threadId, sessionId, target, prompt, new LazyReply(this.deps.conversation, threadId), "delegate"),
+      this.tracked(record, () => this.start(threadId, sessionId, target, prompt, new LazyReply(this.deps.conversation, threadId), "delegate")),
     );
     return { ok: true, done };
   }
 
-  private async start(threadId: string, sessionId: string, target: RepoTarget, prompt: string, reply: LazyReply, origin: RunOrigin): Promise<void> {
+  /**
+   * 前の banto が終わらせられなかった run を、同じスレッドのセッションで続きから再開する（ADR-0018）。
+   * 再開できないものは、止まったことをスレッドと番頭に知らせて記録から消す。
+   * 起動したときに、手代を新しく始める前に一度だけ呼ぶ。再開した run の終わりは待たない。
+   */
+  async recover(): Promise<RecoveredRun[]> {
+    const recovered: RecoveredRun[] = [];
+    for (const { threadId, origin, resumes } of this.deps.runs?.list() ?? []) {
+      const session = this.deps.sessions.get(threadId);
+      const reply = new LazyReply(this.deps.conversation, threadId);
+      if (session === undefined || resumes >= MAX_AUTO_RESUMES) {
+        const reason = session === undefined ? "no-session" : "resume-limit";
+        this.record(this.deps.runs?.remove(threadId));
+        this.deps.observer?.interrupted(threadId, origin);
+        await this.note(reply, interruptedNote(reason));
+        recovered.push({ threadId, kind: "interrupted", reason });
+        continue;
+      }
+      const record = this.begin(threadId, origin, resumes + 1);
+      this.deps.observer?.resumed(threadId, origin);
+      await this.note(reply, RESUMED_NOTE);
+      const done = this.deps.queue.run(threadId, () => this.tracked(record, () => this.resume(threadId, session, CONTINUE_AFTER_RESTART, reply, origin)));
+      recovered.push({ threadId, kind: "resumed", done });
+    }
+    return recovered;
+  }
+
+  private begin(threadId: string, origin: RunOrigin, resumes = 0): RunRecord {
+    const record = { threadId, origin, resumes };
+    this.record(this.deps.runs?.add(record));
+    return record;
+  }
+
+  /** run を動かし、最後まで動いたら記録から消す。再起動で切れた run は、立ち上がり直したあとに再開できるよう残す。 */
+  private async tracked(record: RunRecord, run: () => Promise<RunEnd>): Promise<void> {
+    let end: RunEnd = "finished";
+    try {
+      end = await run();
+    } finally {
+      // 投げたときも消す理由: 壊れて終わった run を、次にいつか再起動したときに思い出したように再開しないため
+      if (end === "finished") this.record(this.deps.runs?.remove(record.threadId));
+    }
+  }
+
+  private record(writing: Promise<void> | undefined): void {
+    // 待たない理由: 記録は banto が止まったときのための控えで、書けなくても手代の仕事は進めるため
+    writing?.catch(this.deps.onRecordError ?? ((error: unknown) => console.error("recording worker runs failed", { error })));
+  }
+
+  private async start(threadId: string, sessionId: string, target: RepoTarget, prompt: string, reply: LazyReply, origin: RunOrigin): Promise<RunEnd> {
     const workspace = await this.deps.workspaces.prepare(target, sessionId);
     if (!workspace.ok) {
       reply.push({ kind: "text", text: `手代を動かせませんでした: ${workspace.error}` });
       this.deps.observer?.finished(threadId, { ok: false, error: workspace.error });
-      return reply.finish();
+      await reply.finish();
+      return "finished";
     }
     const session = { sessionId, cwd: workspace.cwd };
     // 手代を動かす前に対応を保存する理由: 失敗しても、どこで失敗したかを同じスレッドで続けて尋ねられるようにするため
@@ -136,19 +223,22 @@ export class WorkerRouter {
     return this.runWorker(threadId, { kind: "start", ...session }, prompt, reply, origin);
   }
 
-  private async resume(threadId: string, session: WorkerSession, prompt: string, reply: LazyReply): Promise<void> {
+  private async resume(threadId: string, session: WorkerSession, prompt: string, reply: LazyReply, origin: RunOrigin): Promise<RunEnd> {
     const restored = await this.deps.workspaces.restore(session.cwd);
     if (!restored.ok) {
       reply.push({ kind: "text", text: `手代を動かせませんでした: ${restored.error}` });
       this.deps.observer?.finished(threadId, { ok: false, error: restored.error });
-      return reply.finish();
+      await reply.finish();
+      return "finished";
     }
     // 作り直したことを伝える理由: 片付けで失われた git の外のもの（依存のインストールなど）を、主人と手代が前提にしないようにするため
     if (restored.recreated) await this.note(reply, recreatedNote(session.sessionId));
-    return this.runWorker(threadId, { kind: "resume", ...session }, prompt, reply, "owner");
+    return this.runWorker(threadId, { kind: "resume", ...session }, prompt, reply, origin);
   }
 
-  private async runWorker(threadId: string, run: WorkerRun, prompt: string, reply: LazyReply, origin: RunOrigin): Promise<void> {
+  private async runWorker(threadId: string, run: WorkerRun, prompt: string, reply: LazyReply, origin: RunOrigin): Promise<RunEnd> {
+    // 再起動で取り消された承認や相談があれば、その操作は行われないまま run が終わるので、終わったとは扱わない
+    let cutByRestart = false;
     const outcome = await this.deps
       .runWorker(run, prompt, {
         onEvent: (event) => reply.push(event),
@@ -156,7 +246,9 @@ export class WorkerRouter {
           // カードの前で返信を閉じる理由: 開いたままだと、判断のあとの報告がカードより上の古い返信に書き足され、見落とされるため
           await reply.finish();
           this.deps.observer?.awaitingApproval(threadId, request);
-          return this.askOwner(threadId, request, signal);
+          const approval = await this.askOwner(threadId, request, signal);
+          if (approval.kind === "cancelled") cutByRestart = true;
+          return approval;
         },
         askQuestion: async (request, signal) => {
           // スレッドではなく run の起点で決める理由: 番頭が頼んだスレッドでも、主人が直接返信して続けた run は主人が見ており、
@@ -169,6 +261,7 @@ export class WorkerRouter {
           // スレッドにも残す理由: 主人がスレッドを見て、番頭が何を答えたかを確かめ、割り込めるようにするため（ADR-0007）
           await this.note(reply, questionNote(request));
           const settled = await outcome;
+          if (settled.kind === "cancelled") cutByRestart = true;
           await this.note(reply, questionOutcomeNote(settled));
           return settled;
         },
@@ -176,9 +269,11 @@ export class WorkerRouter {
       .catch((error: unknown): WorkerOutcome => ({ ok: false, error: error instanceof Error ? error.message : String(error) }));
     if (!outcome.ok) reply.push({ kind: "text", text: `手代が失敗しました: ${outcome.error}` });
     await reply.finish();
-    this.deps.observer?.finished(threadId, outcome);
+    // 切れた run を番頭に「終わった」と知らせない理由: 立ち上がり直したあとに再開するので、番頭はその知らせを待てばよいため
+    if (!cutByRestart) this.deps.observer?.finished(threadId, outcome);
     // 終わったときだけ記録する理由: 動いている間と承認・相談待ちの間は、キューが片付けを止めるため
     await this.deps.sessions.touch(threadId);
+    return cutByRestart ? "cut-by-restart" : "finished";
   }
 
   private async note(reply: LazyReply, text: string): Promise<void> {

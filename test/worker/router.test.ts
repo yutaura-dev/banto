@@ -9,6 +9,7 @@ import type { RestoreResult } from "../../src/worker/workspace";
 import { WorkerRouter } from "../../src/worker/router";
 import { WorkQueue } from "../../src/worker/work-queue";
 import type { QuestionOutcome, QuestionRequest } from "../../src/worker/question";
+import type { RunRecord } from "../../src/worker/run-journal";
 
 const OWNER = "owner-1";
 
@@ -40,6 +41,7 @@ function setup(
   const steps: string[] = [];
   const observed: { event: string; threadId: string; detail: unknown }[] = [];
   const approvals = new ApprovalBook(new Set([OWNER]));
+  const journal = new Map<string, RunRecord>();
   const router = new WorkerRouter({
     trustedAuthorIds: new Set([OWNER]),
     allowedOrgs: new Set(["some-org"]),
@@ -88,6 +90,13 @@ function setup(
     observer: {
       finished: (threadId, outcome) => void observed.push({ event: "finished", threadId, detail: outcome }),
       awaitingApproval: (threadId, request) => void observed.push({ event: "awaiting-approval", threadId, detail: request.toolName }),
+      resumed: (threadId, origin) => void observed.push({ event: "resumed", threadId, detail: origin }),
+      interrupted: (threadId, origin) => void observed.push({ event: "interrupted", threadId, detail: origin }),
+    },
+    runs: {
+      list: () => [...journal.values()],
+      add: async (record) => void journal.set(record.threadId, record),
+      remove: async (threadId) => void journal.delete(threadId),
     },
     questions: {
       ask: (threadId, request, { timeoutMs, signal }) => {
@@ -97,7 +106,7 @@ function setup(
       },
     },
   });
-  return { router, sessions, runs, replies, cards, approvals, timeline, prepared, observed, questionCalls, restored, touched, workspace, steps };
+  return { router, sessions, runs, replies, cards, approvals, timeline, prepared, observed, questionCalls, restored, touched, workspace, steps, journal };
 }
 
 // 承認待ちが登録されるまでの非同期の段数に、テストを依存させない
@@ -604,5 +613,176 @@ describe("WorkerRouter", () => {
 
       expect(stopped).toBe(true);
     });
+  });
+});
+
+describe("WorkerRouter の run の記録と、banto が止まったあとの再開", () => {
+  const THREAD = "thread-1";
+  const SESSION = { sessionId: "session-1", cwd: "/worktrees/x" };
+
+  it("番頭の依頼は、手代が動き始める前から記録し、終わったら記録から消す", async () => {
+    let duringRun: RunRecord[] = [];
+    const { router, journal } = setup(async () => {
+      duringRun = [...journal.values()];
+      return { ok: true, result: "" };
+    });
+
+    const accepted = router.delegate("thread-9", { org: "some-org", repo: "some-repo" }, "調べて");
+    expect([...journal.values()]).toEqual([{ threadId: "thread-9", origin: "delegate", resumes: 0 }]);
+    if (accepted.ok) await accepted.done;
+
+    expect(duringRun).toEqual([{ threadId: "thread-9", origin: "delegate", resumes: 0 }]);
+    expect([...journal.values()]).toEqual([]);
+  });
+
+  it("主人が始めた run と続けた run も、主人の run として記録し、終わったら記録から消す", async () => {
+    const seen: RunRecord[][] = [];
+    const { router, journal } = setup(async () => {
+      seen.push([...journal.values()]);
+      return { ok: true, result: "" };
+    });
+
+    await router.handle(message());
+    await router.handle(message({ startsThread: false, text: "続けて" }));
+
+    expect(seen).toEqual([[{ threadId: THREAD, origin: "owner", resumes: 0 }], [{ threadId: THREAD, origin: "owner", resumes: 0 }]]);
+    expect([...journal.values()]).toEqual([]);
+  });
+
+  it("作業場所を用意できずに終わった run も、記録から消す", async () => {
+    const { router, journal } = setup();
+
+    await router.handle(message({ text: "[some-org/missing] 調べて" }));
+
+    expect([...journal.values()]).toEqual([]);
+  });
+
+  it("起動したとき、記録に残った run を、同じスレッドのセッションと worktree で、状態を確かめてから続ける指示とともに再開する", async () => {
+    const { router, sessions, journal, runs, restored } = setup();
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 0 });
+
+    const recovered = await router.recover();
+    await Promise.all(recovered.map((r) => (r.kind === "resumed" ? r.done : undefined)));
+
+    expect(recovered).toEqual([{ threadId: THREAD, kind: "resumed", done: expect.any(Promise) }]);
+    expect(restored).toEqual([SESSION.cwd]);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]?.run).toEqual({ kind: "resume", ...SESSION });
+    expect(runs[0]?.prompt).toContain("git status");
+  });
+
+  it("再開したことを手代のスレッドに一行残し、番頭にも起点とともに知らせる", async () => {
+    const { router, sessions, journal, replies, observed } = setup();
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 0 });
+
+    await router.recover();
+
+    expect(replies[0]?.threadId).toBe(THREAD);
+    expect(replies[0]?.events).toEqual([{ kind: "text", text: expect.stringContaining("続きから再開します") }]);
+    expect(observed[0]).toEqual({ event: "resumed", threadId: THREAD, detail: "delegate" });
+  });
+
+  it("再開した run は再開の回数を 1 つ増やして記録し、終われば記録から消す", async () => {
+    let duringRun: RunRecord[] = [];
+    const { router, sessions, journal } = setup(async () => {
+      duringRun = [...journal.values()];
+      return { ok: true, result: "" };
+    });
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "owner", resumes: 0 });
+
+    const [recovered] = await router.recover();
+    if (recovered?.kind === "resumed") await recovered.done;
+
+    expect(duringRun).toEqual([{ threadId: THREAD, origin: "owner", resumes: 1 }]);
+    expect([...journal.values()]).toEqual([]);
+  });
+
+  it("番頭が頼んだ run を再開したら、相談はこれまでどおり番頭に回す", async () => {
+    const { router, sessions, journal, questionCalls } = setup(async (hooks) => {
+      await hooks.askQuestion({ id: "q-1", questions: [] }, new AbortController().signal);
+      return { ok: true, result: "" };
+    });
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 0 });
+
+    const [recovered] = await router.recover();
+    if (recovered?.kind === "resumed") await recovered.done;
+
+    expect(questionCalls).toHaveLength(1);
+  });
+
+  it("主人の run を再開したら、相談は番頭に回さない", async () => {
+    const { router, sessions, journal, questionCalls } = setup(async (hooks) => {
+      await hooks.askQuestion({ id: "q-1", questions: [] }, new AbortController().signal);
+      return { ok: true, result: "" };
+    });
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "owner", resumes: 0 });
+
+    const [recovered] = await router.recover();
+    if (recovered?.kind === "resumed") await recovered.done;
+
+    expect(questionCalls).toEqual([]);
+  });
+
+  it("一度再開した run がまた止まっていたら、再開せずに、止まったことをスレッドと番頭に知らせて記録から消す", async () => {
+    const { router, sessions, journal, runs, replies, observed } = setup();
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 1 });
+
+    const recovered = await router.recover();
+
+    expect(recovered).toEqual([{ threadId: THREAD, kind: "interrupted", reason: "resume-limit" }]);
+    expect(runs).toEqual([]);
+    expect(replies[0]?.events).toEqual([{ kind: "text", text: expect.stringContaining("再開しません") }]);
+    expect(observed).toEqual([{ event: "interrupted", threadId: THREAD, detail: "delegate" }]);
+    expect([...journal.values()]).toEqual([]);
+  });
+
+  it("作業場所を用意する前に止まった run は、続けるセッションが無いので再開せず、止まったことを知らせる", async () => {
+    const { router, journal, runs, observed } = setup();
+    journal.set("thread-9", { threadId: "thread-9", origin: "delegate", resumes: 0 });
+
+    const recovered = await router.recover();
+
+    expect(recovered).toEqual([{ threadId: "thread-9", kind: "interrupted", reason: "no-session" }]);
+    expect(runs).toEqual([]);
+    expect(observed).toEqual([{ event: "interrupted", threadId: "thread-9", detail: "delegate" }]);
+    expect([...journal.values()]).toEqual([]);
+  });
+
+  it("再起動のために承認が取り消された run は、終わっても記録に残し、番頭に終わったとは知らせない", async () => {
+    const { router, journal, approvals, observed } = setup(async (hooks) => {
+      await ask(hooks);
+      return { ok: true, result: "取り消されたので止めました" };
+    });
+    const handling = router.handle(message());
+    await new Promise((resolve) => setTimeout(resolve, 1));
+
+    void router.shutdown();
+    approvals.cancelAll();
+    await handling;
+
+    expect([...journal.values()]).toEqual([{ threadId: THREAD, origin: "owner", resumes: 0 }]);
+    expect(observed.filter(({ event }) => event === "finished")).toEqual([]);
+  });
+
+  it("再起動のために相談が取り消された run も、終わっても記録に残す", async () => {
+    const { router, journal } = setup(
+      async (hooks) => {
+        await hooks.askQuestion({ id: "q-1", questions: [] }, new AbortController().signal);
+        return { ok: true, result: "" };
+      },
+      1_000,
+      () => Promise.resolve({ kind: "cancelled" }),
+    );
+
+    const accepted = router.delegate("thread-9", { org: "some-org", repo: "some-repo" }, "調べて");
+    if (accepted.ok) await accepted.done;
+
+    expect([...journal.values()]).toEqual([{ threadId: "thread-9", origin: "delegate", resumes: 0 }]);
   });
 });

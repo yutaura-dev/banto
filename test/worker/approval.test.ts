@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { ApprovalBook } from "../../src/worker/approval";
+import { ApprovalBook, denialMessage } from "../../src/worker/approval";
 
 const OWNER = "owner-1";
 
@@ -77,5 +77,14 @@ describe("ApprovalBook", () => {
     expect(await first).toEqual({ kind: "cancelled" });
     expect(await second).toEqual({ kind: "cancelled" });
     expect(book.decide("a-1", "owner-1", "allow")).toBe("unknown");
+  });
+});
+
+describe("denialMessage", () => {
+  it("再起動で取り消したときは、立ち上がり直したあとに続きから再開するので、ここで止めて終えるよう手代に伝える", () => {
+    const message = denialMessage({ kind: "cancelled" });
+
+    expect(message).toContain("再開");
+    expect(message).toContain("止めて");
   });
 });

@@ -50,6 +50,6 @@ export function denialMessage(outcome: Exclude<ApprovalOutcome, { kind: "allow" 
     case "expired":
       return "主人の承認が得られないまま期限が切れました";
     case "cancelled":
-      return "banto の再起動のため取り消されました。再起動のあとに主人が続きを頼んだら、もう一度試してください";
+      return "banto の再起動のため取り消されました。banto が立ち上がり直したあと、この続きから再開します。この操作の代わりの手を探さず、ここで作業を止めて、短く終えてください";
   }
 }
