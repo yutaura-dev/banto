@@ -24,6 +24,8 @@ export function approvalCard(request: ApprovalRequest, ownerId: string): CardEle
   return Card({
     title: approvalTitle(request),
     children: [
+      // カードそのものでメンションする理由: 通知からカードへ直接飛べるようにするため。別の投稿でリンクを渡すと、iPhone ではスレッドの先頭で開いてしまう
+      CardText(`<@${ownerId}>`),
       CardText(inputPreview(request)),
       Actions([
         // visibleTo は見た目を絞るだけで、押せる人の判定は ApprovalBook が持つ
