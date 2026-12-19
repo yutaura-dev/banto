@@ -57,7 +57,7 @@ describe("MainStatus", () => {
     status.inputSent();
     await status.settled();
 
-    expect(writes).toEqual([{ kind: "post", view: { title: "考え中…", tasks: [] } }]);
+    expect(writes).toEqual([{ kind: "post", view: { title: "考え中…", tasks: [{ id: "now", title: "考え中…", status: "in_progress" }] } }]);
   });
 
   it("番頭が道具を使い始めたら、見出しをその道具にし、使った道具を並べる", async () => {
@@ -80,7 +80,49 @@ describe("MainStatus", () => {
     status.observe(toolResult("t-1", true));
     await status.settled();
 
-    expect(writes.at(-1)).toEqual({ kind: "update", view: { title: "考え中…", tasks: [{ id: "t-1", title: "Read", status: "error" }] } });
+    expect(writes.at(-1)).toEqual({
+      kind: "update",
+      view: {
+        title: "考え中…",
+        tasks: [
+          { id: "t-1", title: "Read", status: "error" },
+          { id: "now", title: "考え中…", status: "in_progress" },
+        ],
+      },
+    });
+  });
+
+  it("道具がすべて終わって次を考えているあいだは、いまの様子を実行中のタスクとして末尾に足し、全体が完了に見えないようにする", async () => {
+    const { status, writes } = setup();
+    status.inputSent();
+    status.observe(toolUse("t-1", "Read"));
+    status.observe(toolResult("t-1"));
+    await status.settled();
+
+    expect(writes.at(-1)).toEqual({
+      kind: "update",
+      view: {
+        title: "考え中…",
+        tasks: [
+          { id: "t-1", title: "Read", status: "complete" },
+          { id: "now", title: "考え中…", status: "in_progress" },
+        ],
+      },
+    });
+  });
+
+  it("主人の承認を待っているあいだも、実行中の道具が無ければ、待っていることを実行中のタスクとして足す", async () => {
+    const { status, writes } = setup();
+    status.inputSent();
+    status.observe(toolUse("t-1", "Read"));
+    status.observe(toolResult("t-1"));
+    status.observe({ type: "system", subtype: "session_state_changed", state: "requires_action" });
+    await status.settled();
+
+    expect(writes.at(-1)).toMatchObject({
+      kind: "update",
+      view: { title: "主人の承認を待っています", tasks: [{ id: "t-1" }, { id: "now", title: "主人の承認を待っています", status: "in_progress" }] },
+    });
   });
 
   it("番頭の番が終わったら、表示を消す", async () => {

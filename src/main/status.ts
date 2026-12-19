@@ -18,6 +18,7 @@ export type MainStatusDeps = {
 const THINKING = "考え中…";
 const AWAITING_APPROVAL = "主人の承認を待っています";
 const DONE = "終わりました";
+const CURRENT_TASK_ID = "now";
 // 並べる道具の数。plan ブロックは 50 件までで、多すぎても読めないため、直近のものだけにする
 const MAX_TASKS = 20;
 
@@ -138,7 +139,7 @@ export class MainStatus {
   }
 
   private async step(): Promise<void> {
-    const desired = this.turn === undefined ? undefined : { title: this.turn.title, tasks: [...this.turn.tasks] };
+    const desired = this.turn === undefined ? undefined : viewWhileRunning(this.turn);
     if (desired === undefined) return this.remove();
     if (this.shown !== undefined && JSON.stringify(this.shown.view) === JSON.stringify(desired)) return;
     const wait = this.lastWriteAt + this.deps.minIntervalMs - this.deps.clock.now();
@@ -172,4 +173,12 @@ export class MainStatus {
       await shown.handle.update({ title: DONE, tasks: this.finishedTasks }).catch(this.deps.onError);
     }
   }
+}
+
+// 実行中の道具が無いときにいまの様子を足す理由: 道具がすべて終わって次を考えているあいだは tasks がすべて完了になり、
+// Slack の plan ブロックが全体を完了（☑）として描いて、「考え中…」なのに終わったように見えるため。
+// adapter で足さない理由: adapter からは、番が続いているのか終わったのかを見分けられないため
+function viewWhileRunning(turn: StatusView): StatusView {
+  const running = turn.tasks.some((task) => task.status === "in_progress");
+  return { title: turn.title, tasks: running ? [...turn.tasks] : [...turn.tasks, { id: CURRENT_TASK_ID, title: turn.title, status: "in_progress" }] };
 }
