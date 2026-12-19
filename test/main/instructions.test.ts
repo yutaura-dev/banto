@@ -290,4 +290,10 @@ describe("チーフの役割の文", () => {
     expect(MAIN_INSTRUCTIONS).toContain("設定のファイルを、Edit や Write、Bash で直接書き換えないでください");
     expect(MAIN_INSTRUCTIONS).toContain("秘匿値");
   });
+
+  it("設定のファイルで立ち上がれず、banto が退避したり前の中身に戻したりしたときの知らせと、主人への伝え方を書いている", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("<settings-recovered");
+    expect(MAIN_INSTRUCTIONS).toContain("restored-previous");
+    expect(MAIN_INSTRUCTIONS).toContain("set-aside");
+  });
 });

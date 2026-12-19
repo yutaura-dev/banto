@@ -12,3 +12,8 @@ function formatOne(message: MainMessage): string {
 export function escape(text: string): string {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
+
+/** 属性や本文に入れる文。escape に加え、改行を空白にして、知らせの 1 行の形を崩さない */
+export function escapeAttribute(text: string): string {
+  return escape(text).replace(/[\r\n]+/g, " ");
+}

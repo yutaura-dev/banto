@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -37,7 +37,7 @@ import { MainStatus } from "./main/status";
 import { FileMainState } from "./main/state-store";
 import { createPostImageHandler } from "./main/post-image";
 import { createChangeSettingsHandler, createShowSettingsHandler, takeSettingsApplied } from "./main/settings-tool";
-import { applySettings, overriddenKeys, parseSettingsFile, settingsFilePath, settingsPolicyFor } from "./settings";
+import { applySettings, checkReadPathOnDisk, loadSettingsAtStartup, overriddenKeys, settingsFilePath, settingsPolicyFor, settingsRecoveryNotice } from "./settings";
 import { createMainToolHandlers } from "./main/tools";
 import { DelegatedWorkers } from "./main/worker-reports";
 import { createAgentRunner, type ApprovalRequest, type WorkerTools } from "./worker/agent";
@@ -111,14 +111,13 @@ const settingsPolicy = settingsPolicyFor({
   stateDir: stateDir(baselineEnv),
   installDir: join(baselineEnv.XDG_STATE_HOME || join(homedir(), ".local", "state"), "banto"),
 });
-// 壊れた設定のファイルで起動を止める理由: 黙って飛ばすと、主人が承認した設定が効かないまま動き続けるため
-const fileSettings = parseSettingsFile(
-  await readFile(settingsPath, "utf8").catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return "";
-    throw error;
-  }),
-  settingsPolicy,
-);
+// 壊れた設定のファイルで起動を止めない理由と、戻し方は loadSettingsAtStartup に書いた。戻したことはチーフに知らせる
+const { settings: fileSettings, recovery: settingsRecovery } = await loadSettingsAtStartup({
+  path: settingsPath,
+  policy: settingsPolicy,
+  validate: (settingsEnv) => void loadWorkerConfig({ ...baselineEnv, ...settingsEnv }),
+});
+if (settingsRecovery !== undefined) console.error("settings file rejected at startup", { kind: settingsRecovery.kind, rejected: settingsRecovery.rejectedPath, reason: settingsRecovery.reason });
 const overridden = overriddenKeys(baselineEnv, fileSettings);
 if (overridden.length > 0) console.log("settings file overrides env", { keys: overridden, path: settingsPath });
 const config = loadWorkerConfig(applySettings(baselineEnv, fileSettings));
@@ -325,6 +324,13 @@ const workerSandbox =
     ? undefined
     : async (run: WorkerRun) => {
         const checkout = workspaces.checkoutOf(run.cwd);
+        // 毎回ディスクの上で確かめ直す理由: 承認のあとに、読ませる場所が symlink に差し替えられても、その先を読ませないため
+        const extraReadPaths: string[] = [];
+        for (const path of bashSandbox.worker.extraReadPaths) {
+          const problem = await checkReadPathOnDisk(path);
+          if (problem === undefined) extraReadPaths.push(path);
+          else console.warn("worker read path skipped", { path, problem });
+        }
         return workerSandboxSettings({
           cwd: run.cwd,
           ...(checkout === undefined ? {} : { checkout }),
@@ -333,6 +339,7 @@ const workerSandbox =
           pathDirs,
           secretEnvFiles: await findSecretEnvFiles(checkout === undefined ? [run.cwd] : [run.cwd, checkout]),
           ...bashSandbox.worker,
+          extraReadPaths,
         });
       };
 const mainSandbox =
@@ -517,6 +524,8 @@ const changeSettings = createChangeSettingsHandler({
   baseline: baselineEnv,
   policy: settingsPolicy,
   validateConfig: (env) => void loadWorkerConfig(env),
+  checkReadPath: checkReadPathOnDisk,
+  log: (message, fields) => console.log(message, fields),
   deployRunning: async () => {
     const { stdout } = await run("systemctl", ["--user", "list-units", "--no-legend", "--plain", "--state=active,activating,deactivating", "banto-deploy@*.service"]);
     return stdout.trim() !== "";
@@ -820,6 +829,7 @@ await router
   .then((recovered) => recovered.forEach(logRecoveredRun))
   .catch((error: unknown) => console.error("recovering interrupted workers failed", { error }));
 if (sessionStoreCorruption !== undefined) mainSession.push(sessionStoreCorruptionNotice(sessionStoreCorruption), mainChannelId);
+if (settingsRecovery !== undefined) mainSession.push(settingsRecoveryNotice(settingsRecovery), mainChannelId);
 // 立ち上げ直しの前に change_settings が残した記録。道具の結果がチーフに届く前に止まっても、反映したことを知らせるため
 await takeSettingsApplied(join(dirname(config.sessionStorePath), "settings-applied.json"))
   .then((notice) => notice !== undefined && mainSession.push(notice, mainChannelId))

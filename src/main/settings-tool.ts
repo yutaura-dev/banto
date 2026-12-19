@@ -1,5 +1,4 @@
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { readFile, rm } from "node:fs/promises";
 import { denialMessage, type ApprovalOutcome } from "../worker/approval";
 import {
   applySettings,
@@ -9,6 +8,7 @@ import {
   SETTING_KEYS,
   updateSettingsContent,
   validateSetting,
+  writeFileAtomically,
   type SettingKey,
   type Settings,
   type SettingsPolicy,
@@ -33,6 +33,9 @@ export type ChangeSettingsDeps = {
   validateConfig: (env: Env) => void;
   /** 監督役がデプロイの途中か */
   deployRunning: () => Promise<boolean>;
+  /** 読ませる場所が、ディスクの上で symlink でない実在の場所か（checkReadPathOnDisk）。合わなければ理由を返す */
+  checkReadPath: (path: string) => Promise<string | undefined>;
+  log: (message: string, fields: Record<string, unknown>) => void;
   /** 主人に #main のカードで、この差分を書いてよいか尋ねる */
   askOwner: (input: Record<string, unknown>) => Promise<ApprovalOutcome>;
   /** banto を立ち上げ直すよう頼む。止まるのを待たずに戻る */
@@ -97,6 +100,10 @@ async function change(deps: ChangeSettingsDeps, changes: SettingChange[]): Promi
   const after = updateSettingsContent(before, next);
   if (after === before) return failure("設定のファイルは変わりません。書くことがないので、主人に尋ねませんでした");
   const afterSettings = parseSettingsFile(after, deps.policy);
+  for (const path of (afterSettings.get("BANTO_WORKER_BASH_SANDBOX_READ_PATHS") ?? "").split(",").filter((item) => item !== "")) {
+    const error = await deps.checkReadPath(path);
+    if (error !== undefined) return failure(`BANTO_WORKER_BASH_SANDBOX_READ_PATHS: ${error}`);
+  }
   try {
     deps.validateConfig(applySettings(deps.baseline, afterSettings));
   } catch (error) {
@@ -117,12 +124,26 @@ async function change(deps: ChangeSettingsDeps, changes: SettingChange[]): Promi
   if ((await readSettingsFile(deps.path)) !== before) {
     return failure("カードを出したあとに設定のファイルが変わったので、書きませんでした。新しい中身を読み直して、呼び直してください");
   }
-  await writeAtomically(deps.path, after);
+  // 承認のあとにもう一度確かめる理由: 承認を待つ（最大 1 時間）あいだにデプロイが始まると、その起動の見張りの最中に立ち上げ直すことになるため
+  if (await deps.deployRunning()) return failure("承認を待つあいだに banto のデプロイが始まったので、書きませんでした。<deploy-report> が届いてから呼び直してください");
+  try {
+    // 前の中身を残す理由: 書いた設定で banto が立ち上がれないとき、起動のときにこれに戻すため（loadSettingsAtStartup）
+    await writeFileAtomically(`${deps.path}.prev`, before);
+    await writeFileAtomically(deps.path, after);
+  } catch (error) {
+    deps.log("settings write failed", { keys, path: deps.path, error: errorText(error) });
+    return failure(`設定のファイルを書けませんでした: ${errorText(error)}。立ち上げ直していません。主人に伝えてください`);
+  }
+  deps.log("settings changed", { keys, approvedBy: outcome.by, path: deps.path });
   // 立ち上げ直す前に記録する理由: 立ち上げ直しで道具の結果がチーフに届かなくても、立ち上がったあとに知らせるため
-  await writeAtomically(deps.appliedPath, JSON.stringify({ keys, appliedAt: new Date().toISOString() }));
+  // 書けなくても立ち上げ直す理由: 承認された設定はもう書いたので、知らせが欠けても効かせるほうを選ぶため
+  await writeFileAtomically(deps.appliedPath, JSON.stringify({ keys, appliedAt: new Date().toISOString() })).catch((error: unknown) =>
+    deps.log("settings applied record not written", { path: deps.appliedPath, error: errorText(error) }),
+  );
   try {
     await deps.restart();
   } catch (error) {
+    deps.log("settings restart failed", { error: errorText(error) });
     return failure(
       `設定のファイルに書き込みましたが、banto を立ち上げ直せませんでした: ${errorText(error)}。次に banto が立ち上がったときに効きます。主人に伝えてください`,
     );
@@ -209,7 +230,7 @@ export function createShowSettingsHandler(deps: ShowSettingsDeps) {
  * change_settings が書いた記録があれば、<settings-applied> の知らせにして返し、記録を消す。
  * 記録が壊れていれば知らせずに消す（中身はチーフに渡さない）
  */
-export async function takeSettingsApplied(path: string): Promise<string | undefined> {
+export async function takeSettingsApplied(path: string, warn: (message: string, fields: Record<string, unknown>) => void = (message, fields) => console.warn(message, fields)): Promise<string | undefined> {
   let content: string;
   try {
     content = await readFile(path, "utf8");
@@ -223,9 +244,13 @@ export async function takeSettingsApplied(path: string): Promise<string | undefi
   try {
     keys = (JSON.parse(content) as { keys?: unknown }).keys;
   } catch {
+    warn("settings applied record is invalid; dropped", { path });
     return undefined;
   }
-  if (!Array.isArray(keys) || !keys.every((key): key is string => typeof key === "string" && isSettingKey(key))) return undefined;
+  if (!Array.isArray(keys) || !keys.every((key): key is string => typeof key === "string" && isSettingKey(key))) {
+    warn("settings applied record is invalid; dropped", { path });
+    return undefined;
+  }
   return `<settings-applied keys="${escape(keys.join(","))}" />`;
 }
 
@@ -236,14 +261,6 @@ async function readSettingsFile(path: string): Promise<string> {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
     throw error;
   }
-}
-
-// 一時のファイルに書いてから rename する理由: 書く途中で落ちても、半端な設定のファイルで banto が立ち上がらないようにするため
-async function writeAtomically(path: string, content: string): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  const tmp = `${path}.tmp`;
-  await writeFile(tmp, content, { mode: 0o644 });
-  await rename(tmp, path);
 }
 
 function errorText(error: unknown): string {

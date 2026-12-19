@@ -1,4 +1,6 @@
+import { lstat, mkdir, open, readFile, rename } from "node:fs/promises";
 import { join, posix } from "node:path";
+import { escapeAttribute } from "./main/prompt";
 
 /**
  * banto の秘匿値でない設定（ADR-0033）。
@@ -178,4 +180,105 @@ export function settingsPolicyFor({ home, configHome, stateDir, installDir }: Se
     home,
     protectedDirs: [...new Set([join(configHome, "banto"), join(home, ".config", "banto"), join(home, ".claude"), join(home, ".claude.json"), stateDir, installDir])],
   };
+}
+
+/**
+ * 読ませる場所が、ディスクの上で、途中も含めて symlink でない実在の場所かを確かめる。合えば undefined、合わなければ理由を返す。
+ * 文字列だけで確かめない理由: 守っている場所の外の名前に、守っている場所への symlink を置かれると、sandbox がそれをたどって
+ * 秘匿値の置き場を読ませうるため。無い場所を断る理由: 承認のあとに、その名前で symlink を置かれうるため。
+ * 道具で尋ねる前と、sandbox を組み立てるたびの両方で確かめる（承認のあとに差し替えられても効かせないため）
+ */
+export async function checkReadPathOnDisk(path: string): Promise<string | undefined> {
+  let current = "/";
+  for (const part of path.split("/").filter((segment) => segment !== "")) {
+    current = posix.join(current, part);
+    try {
+      if ((await lstat(current)).isSymbolicLink()) return `${path} の途中の ${current} が symlink です。行き先の実際の場所を書いてください`;
+    } catch {
+      return `${path} がありません（無い場所は、あとから symlink を置かれうるので書けません）`;
+    }
+  }
+  return undefined;
+}
+
+export type SettingsRecovery = {
+  /** restored-previous: 前に書いた中身に戻した。set-aside: 退避して、env だけで動かした */
+  kind: "restored-previous" | "set-aside";
+  /** 退避した壊れたファイル */
+  rejectedPath: string;
+  reason: string;
+};
+
+export type LoadedSettings = { settings: Settings; recovery?: SettingsRecovery };
+
+/**
+ * 起動のときに設定のファイルを読む。読めない・形が違う・banto が立ち上がれない設定なら、<path>.rejected に退避し、
+ * change_settings が残した前の中身（<path>.prev）が使えればそれに戻し、使えなければ env だけで起動を続ける。
+ * 起動を止めない理由: systemd が 5 秒おきに立ち上げ直し続け、知らせる経路の banto 自身が動かないので、主人が気づけないため。
+ * 戻したことは、チーフに <settings-recovered> で知らせ、チーフが主人に伝える（黙って効かなくしない）
+ */
+export async function loadSettingsAtStartup({ path, policy, validate }: { path: string; policy: SettingsPolicy; validate: (env: Record<string, string>) => void }): Promise<LoadedSettings> {
+  const current = await readOptional(path);
+  if (current === undefined) return { settings: new Map() };
+  const tried = tryLoad(current, policy, validate);
+  if (tried.ok) return { settings: tried.settings };
+  const rejectedPath = `${path}.rejected`;
+  await rename(path, rejectedPath);
+  const previous = await readOptional(`${path}.prev`);
+  if (previous !== undefined) {
+    const fallback = tryLoad(previous, policy, validate);
+    if (fallback.ok) {
+      await writeFileAtomically(path, previous);
+      return { settings: fallback.settings, recovery: { kind: "restored-previous", rejectedPath, reason: tried.reason } };
+    }
+  }
+  return { settings: new Map(), recovery: { kind: "set-aside", rejectedPath, reason: tried.reason } };
+}
+
+function tryLoad(content: string, policy: SettingsPolicy, validate: (env: Record<string, string>) => void): { ok: true; settings: Settings } | { ok: false; reason: string } {
+  try {
+    const settings = parseSettingsFile(content, policy);
+    validate(Object.fromEntries(settings));
+    return { ok: true, settings };
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** チーフに渡す知らせ。理由は parseSettingsFile と loadWorkerConfig の文で、値は入れていない */
+export function settingsRecoveryNotice(recovery: SettingsRecovery): string {
+  return `<settings-recovered kind="${recovery.kind}" rejected="${escapeAttribute(recovery.rejectedPath)}">${escapeAttribute(recovery.reason)}</settings-recovered>`;
+}
+
+async function readOptional(path: string): Promise<string | undefined> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+/**
+ * 一時のファイルに書いて fsync してから rename し、ディレクトリも fsync する。
+ * 書く途中や rename の直後に落ちても、半端な設定のファイルや空のファイルで banto が立ち上がらないようにするため
+ */
+export async function writeFileAtomically(path: string, content: string): Promise<void> {
+  const dir = posix.dirname(path);
+  await mkdir(dir, { recursive: true });
+  const tmp = `${path}.tmp`;
+  const file = await open(tmp, "w", 0o644);
+  try {
+    await file.writeFile(content);
+    await file.sync();
+  } finally {
+    await file.close();
+  }
+  await rename(tmp, path);
+  const directory = await open(dir, "r");
+  try {
+    await directory.sync();
+  } finally {
+    await directory.close();
+  }
 }

@@ -40,18 +40,25 @@ type SetupOptions = {
   maxCardChars?: number;
   /** カードを出したあと、主人が答えるまでのあいだに起きること */
   whileAsking?: () => Promise<void>;
+  /** 承認のあとの 2 度目の確かめで、デプロイが始まっているか */
+  deployRunningAfterApproval?: boolean;
+  checkReadPath?: (path: string) => Promise<string | undefined>;
 };
 
 function setup(options: SetupOptions = {}) {
   const cards: Record<string, unknown>[] = [];
   const events: string[] = [];
+  const logs: { message: string; fields: Record<string, unknown> }[] = [];
+  let deployChecks = 0;
   const handler = createChangeSettingsHandler({
     path,
     appliedPath,
     baseline: options.baseline ?? {},
     policy: POLICY,
     validateConfig: options.validateConfig ?? (() => {}),
-    deployRunning: async () => options.deployRunning ?? false,
+    deployRunning: async () => (deployChecks++ === 0 ? (options.deployRunning ?? false) : (options.deployRunningAfterApproval ?? options.deployRunning ?? false)),
+    checkReadPath: options.checkReadPath ?? (async () => undefined),
+    log: (message, fields) => logs.push({ message, fields }),
     askOwner: async (input) => {
       cards.push(input);
       events.push("ask");
@@ -65,7 +72,7 @@ function setup(options: SetupOptions = {}) {
     maxCardChars: options.maxCardChars ?? 1500,
   });
   const change = (changes: SettingChange[]) => handler({ changes });
-  return { change, cards, events };
+  return { change, cards, events, logs };
 }
 
 describe("change_settings の道具", () => {
@@ -156,7 +163,7 @@ describe("change_settings の道具", () => {
     let release: () => void = () => {};
     const first = setup({ whileAsking: () => new Promise<void>((resolve) => (release = resolve)) });
     const pending = first.change([{ key: "BANTO_WORKER_REVIEW", op: "set", value: "off" }]);
-    await Bun.sleep(0);
+    while (first.cards.length === 0) await Bun.sleep(1);
 
     const second = await first.change([{ key: "BANTO_WORKER_MAX_CONCURRENCY", op: "set", value: "4" }]);
 
@@ -248,6 +255,50 @@ describe("change_settings の道具", () => {
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain("書き込みました");
     expect(await fileContent()).toBe("BANTO_WORKER_REVIEW=off\n");
+  });
+
+  it("読ませる場所がディスクの上で symlink なら、カードを出さずに断る", async () => {
+    const { change, cards } = setup({ checkReadPath: async (p) => (p === "/home/someone/link" ? "symlink です" : undefined) });
+    const result = await change([{ key: "BANTO_WORKER_BASH_SANDBOX_READ_PATHS", op: "add", value: "/home/someone/.aws,/home/someone/link" }]);
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("symlink です");
+    expect(cards).toHaveLength(0);
+  });
+
+  it("承認を待つあいだにデプロイが始まったら、許可されても書かない", async () => {
+    const { change, events } = setup({ deployRunningAfterApproval: true });
+    const result = await change([{ key: "BANTO_WORKER_REVIEW", op: "set", value: "off" }]);
+    expect(result.isError).toBe(true);
+    expect(await fileContent()).toBeUndefined();
+    expect(events).toEqual(["ask"]);
+  });
+
+  it("書く前の中身を .prev に残し、起動できないときに戻せるようにする", async () => {
+    await seed("BANTO_WORKER_REVIEW=on\n");
+    const { change } = setup();
+    await change([{ key: "BANTO_WORKER_REVIEW", op: "set", value: "off" }]);
+    expect(await readFile(`${path}.prev`, "utf8")).toBe("BANTO_WORKER_REVIEW=on\n");
+  });
+
+  it("書いたことを、鍵と承認した人と一緒にログに残す", async () => {
+    const { change, logs } = setup();
+    await change([{ key: "BANTO_WORKER_REVIEW", op: "set", value: "off" }]);
+    expect(logs).toContainEqual({ message: "settings changed", fields: { keys: ["BANTO_WORKER_REVIEW"], approvedBy: "owner-1", path } });
+  });
+
+  it("反映の記録を書けなくても、立ち上げ直して設定を効かせる", async () => {
+    await mkdir(appliedPath, { recursive: true });
+    const { change, events, logs } = setup();
+    const result = await change([{ key: "BANTO_WORKER_REVIEW", op: "set", value: "off" }]);
+    expect(result.isError).toBeUndefined();
+    expect(events).toEqual(["ask", "restart"]);
+    expect(logs.some((log) => log.message === "settings applied record not written")).toBe(true);
+  });
+
+  it("立ち上げ直しに失敗したら、ログにも残す", async () => {
+    const { change, logs } = setup({ restartFails: true });
+    await change([{ key: "BANTO_WORKER_REVIEW", op: "set", value: "off" }]);
+    expect(logs.some((log) => log.message === "settings restart failed")).toBe(true);
   });
 
   it("書いたら、立ち上がり直したあとにチーフへ知らせる記録を残す", async () => {

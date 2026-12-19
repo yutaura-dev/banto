@@ -1,6 +1,12 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   applySettings,
+  checkReadPathOnDisk,
+  loadSettingsAtStartup,
+  settingsRecoveryNotice,
   isSettingKey,
   overriddenKeys,
   parseSettingsFile,
@@ -203,5 +209,103 @@ describe("設定のファイルを書き換える中身", () => {
 
   it("undefined の鍵は行を消す", () => {
     expect(updateSettingsContent("BANTO_WORKER_REVIEW=on\nBANTO_WORKER_MAX_CONCURRENCY=3\n", new Map([["BANTO_WORKER_REVIEW", undefined]]))).toBe("BANTO_WORKER_MAX_CONCURRENCY=3\n");
+  });
+});
+
+describe("読ませる場所を、ディスクの上で確かめる", () => {
+  let root: string;
+  beforeEach(async () => {
+    root = await realpath(await mkdtemp(join(tmpdir(), "banto-readpath-")));
+    await mkdir(join(root, "real", "docs"), { recursive: true });
+    await mkdir(join(root, "secret"), { recursive: true });
+  });
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("途中に symlink の無い、ある場所を受け付ける", async () => {
+    expect(await checkReadPathOnDisk(join(root, "real", "docs"))).toBeUndefined();
+  });
+
+  it("symlink そのものは、行き先が見えないので断る", async () => {
+    await symlink(join(root, "secret"), join(root, "link"));
+    expect(await checkReadPathOnDisk(join(root, "link"))).toBeString();
+  });
+
+  it("途中の段が symlink なら断る", async () => {
+    await symlink(join(root, "real"), join(root, "via"));
+    expect(await checkReadPathOnDisk(join(root, "via", "docs"))).toBeString();
+  });
+
+  it("無い場所は、あとから symlink を置かれうるので断る", async () => {
+    expect(await checkReadPathOnDisk(join(root, "missing"))).toBeString();
+  });
+});
+
+describe("起動のときに設定のファイルを読む", () => {
+  let root: string;
+  let path: string;
+  const accept = () => {};
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "banto-startup-"));
+    path = join(root, "settings", "banto.env");
+    await mkdir(join(root, "settings"), { recursive: true });
+  });
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("ファイルが無ければ、空の設定で知らせも無い", async () => {
+    await rm(join(root, "settings"), { recursive: true });
+    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validate: accept });
+    expect(loaded.settings.size).toBe(0);
+    expect(loaded.recovery).toBeUndefined();
+  });
+
+  it("正しいファイルは、そのまま読む", async () => {
+    await writeFile(path, "BANTO_WORKER_REVIEW=off\n");
+    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validate: accept });
+    expect(loaded.settings.get("BANTO_WORKER_REVIEW")).toBe("off");
+    expect(loaded.recovery).toBeUndefined();
+  });
+
+  it("壊れていて前の中身があれば、壊れたものを退避し、前の中身に戻して起動を続ける", async () => {
+    await writeFile(path, "BANTO_UNKNOWN=1\n");
+    await writeFile(`${path}.prev`, "BANTO_WORKER_REVIEW=off\n");
+
+    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validate: accept });
+
+    expect(loaded.settings.get("BANTO_WORKER_REVIEW")).toBe("off");
+    expect(loaded.recovery?.kind).toBe("restored-previous");
+    expect(await readFile(path, "utf8")).toBe("BANTO_WORKER_REVIEW=off\n");
+    expect(await readFile(`${path}.rejected`, "utf8")).toBe("BANTO_UNKNOWN=1\n");
+  });
+
+  it("壊れていて前の中身も使えなければ、退避して env だけで起動を続ける", async () => {
+    await writeFile(path, "壊れた行\n");
+    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validate: accept });
+    expect(loaded.settings.size).toBe(0);
+    expect(loaded.recovery?.kind).toBe("set-aside");
+    expect(await readFile(path, "utf8").catch(() => undefined)).toBeUndefined();
+  });
+
+  it("形は正しくても banto が立ち上がれない設定なら、同じく退避する", async () => {
+    await writeFile(path, "BANTO_WORKER_REVIEW=off\n");
+    const loaded = await loadSettingsAtStartup({
+      path,
+      policy: POLICY,
+      validate: (env) => {
+        if (env.BANTO_WORKER_REVIEW === "off") throw new Error("立ち上がれません");
+      },
+    });
+    expect(loaded.recovery?.kind).toBe("set-aside");
+    expect(loaded.recovery?.reason).toContain("立ち上がれません");
+  });
+
+  it("知らせには値を入れない", async () => {
+    await writeFile(path, "BANTO_SLACK_BOT_TOKEN=xoxb-secret\n");
+    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validate: accept });
+    expect(settingsRecoveryNotice(loaded.recovery!)).not.toContain("xoxb-secret");
+    expect(settingsRecoveryNotice(loaded.recovery!)).toContain("<settings-recovered");
   });
 });

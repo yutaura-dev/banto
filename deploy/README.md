@@ -58,7 +58,8 @@ journalctl --user -u banto -n 20     # 「Bash の sandbox に要るコマンド
 | `~/.local/state/banto/settings/banto.env`（`BANTO_STATE_DIR` を変えたらその下の `settings/banto.env`） | 秘匿値でない設定。許可リストの鍵だけ（`BANTO_WORKER_MAX_CONCURRENCY`、`BANTO_WORKER_WORKTREE_IDLE_DAYS`、`BANTO_WORKER_REVIEW`、`BANTO_MAIN_BASH_SANDBOX_DOMAINS`、`BANTO_WORKER_BASH_SANDBOX_DOMAINS`、`BANTO_WORKER_BASH_SANDBOX_READ_PATHS`）。banto が起動のときに読む | 読める。書くのは `change_settings` の道具だけで、毎回主人のカードで尋ねる |
 
 - 同じ鍵が両方にあるときは、**設定のファイルが勝つ**。起動のときに、env と違う値で上書きした鍵を `settings file overrides env` としてログに出す
-- 設定のファイルに許可リストの外の鍵（トークンなど）や形の違う値があると、banto は起動をやめて行番号と鍵の名前をログに出す（値は出さない）。秘匿値は env ファイルへ戻す
+- 設定のファイルに許可リストの外の鍵（トークンなど）や形の違う値があるとき、その設定では起動できないときは、banto は起動を止めずに、ファイルを `banto.env.rejected` に退避し、`change_settings` が書く前に残した `banto.env.prev` に戻す（無ければ設定のファイル無しで動く）。ログ（`settings file rejected at startup`）に行番号と鍵の名前を出し（値は出さない）、チーフが #main で伝える。秘匿値を書いてしまったときは、`.rejected` から env ファイルへ移して `.rejected` を消す
+- 担当に読ませる場所（`BANTO_WORKER_BASH_SANDBOX_READ_PATHS`）は、途中も含めて symlink でない、実在の場所だけが効く。合わないものは担当が動くたびに外し、`worker read path skipped` をログに出す
 - チーフの `change_settings` が書くと、banto は立ち上がり直す（デプロイのときと同じ停止と再開）。立ち上がるとチーフに `<settings-applied>` が届き、チーフが #main で伝える
 
 ### 移行
@@ -68,7 +69,7 @@ journalctl --user -u banto -n 20     # 「Bash の sandbox に要るコマンド
 チーフに頼んで変えたい鍵が env ファイルにあるときは、どちらかにする。
 
 - そのままチーフに頼む: カードには env ファイルの値が「いまの値」として出る。`add` / `remove` は、その値をもとに足し引きした並びを設定のファイルに書く。以後は設定のファイルの値が効く。env ファイルの行は効かなくなるので、混乱しないよう、あとで手で消す
-- 先に手で移す（主人の手が要る）:
+- 先に手で移す（主人の手が要る。`BANTO_STATE_DIR` を変えているときは、下のパスもその下の `settings/banto.env` に読み替える）:
 
 ```sh
 mkdir -p ~/.local/state/banto/settings
