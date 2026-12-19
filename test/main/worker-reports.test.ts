@@ -326,49 +326,45 @@ describe("DelegatedWorkers", () => {
   });
 });
 
-function memoryRuns(initial: string[] = []) {
-  const threads = new Set(initial);
-  return {
-    threads,
-    list: () => [...threads],
-    add: async (threadId: string) => void threads.add(threadId),
-    remove: async (threadId: string) => void threads.delete(threadId),
-  };
-}
+describe("DelegatedWorkers の、banto が止まって切れた手代", () => {
+  it("番頭が頼んだ手代を続きから再開したら、そのことを番頭に知らせる", () => {
+    const pushed: string[] = [];
+    const workers = new DelegatedWorkers({ push: (text) => void pushed.push(text), isMainRunning: () => true });
 
-describe("DelegatedWorkers の止められた手代", () => {
-  it("番頭が頼んだ手代は、始めたときに記録し、終わったら記録から消す", () => {
-    const runs = memoryRuns();
-    const workers = new DelegatedWorkers({ push: () => {}, isMainRunning: () => true, runs });
+    workers.observer.resumed(DELEGATED, "delegate");
 
-    workers.track(DELEGATED);
-    expect([...runs.threads]).toEqual([DELEGATED]);
-
-    workers.observer.finished(DELEGATED, { ok: true, result: "終わりました" });
-    expect([...runs.threads]).toEqual([]);
+    expect(pushed).toEqual([`<worker-resumed thread_id="${DELEGATED}" />`]);
   });
 
-  it("前の banto が終わらせられなかった手代を、途中で止まったと番頭に知らせ、記録から消す", async () => {
+  it("再開した番頭の手代が終わったら、立ち上がり直す前と同じように最後の報告を番頭に渡す", () => {
     const pushed: string[] = [];
-    const runs = memoryRuns([DELEGATED, OWNER_STARTED]);
-    const workers = new DelegatedWorkers({ push: (text) => void pushed.push(text), isMainRunning: () => true, runs });
+    const workers = new DelegatedWorkers({ push: (text) => void pushed.push(text), isMainRunning: () => true });
 
-    await workers.reportInterrupted();
+    workers.observer.resumed(DELEGATED, "delegate");
+    workers.observer.finished(DELEGATED, { ok: true, result: "終わりました" });
 
-    expect(pushed).toHaveLength(2);
+    expect(pushed[1]).toBe(`<worker-report thread_id="${DELEGATED}" status="done">\n終わりました\n</worker-report>`);
+  });
+
+  it("番頭が頼んだ手代を再開できなかったら、途中で止まったと番頭に知らせる", () => {
+    const pushed: string[] = [];
+    const workers = new DelegatedWorkers({ push: (text) => void pushed.push(text), isMainRunning: () => true });
+
+    workers.observer.interrupted(DELEGATED, "delegate");
+
+    expect(pushed).toHaveLength(1);
     expect(pushed[0]).toStartWith(`<worker-report thread_id="${DELEGATED}" status="interrupted">\n`);
     expect(pushed[0]).toContain("途中で止まりました");
-    expect([...runs.threads]).toEqual([]);
   });
 
-  it("記録に失敗しても track は投げず、失敗を知らせる", async () => {
-    const errors: unknown[] = [];
-    const runs = { list: () => [], add: async () => Promise.reject(new Error("EROFS")), remove: async () => {} };
-    const workers = new DelegatedWorkers({ push: () => {}, isMainRunning: () => true, runs, onRecordError: (error) => void errors.push(error) });
+  it("主人が始めた手代の再開や停止は、番頭に知らせない", () => {
+    const pushed: string[] = [];
+    const workers = new DelegatedWorkers({ push: (text) => void pushed.push(text), isMainRunning: () => true });
 
-    workers.track(DELEGATED);
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    workers.observer.resumed(OWNER_STARTED, "owner");
+    workers.observer.interrupted(OWNER_STARTED, "owner");
+    workers.observer.finished(OWNER_STARTED, { ok: true, result: "終わりました" });
 
-    expect(errors).toHaveLength(1);
+    expect(pushed).toEqual([]);
   });
 });

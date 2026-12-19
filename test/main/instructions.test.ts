@@ -36,4 +36,9 @@ describe("番頭の役割の文", () => {
     expect(MAIN_INSTRUCTIONS).toContain('status="done|failed|interrupted"');
     expect(MAIN_INSTRUCTIONS).toContain("interrupted は");
   });
+
+  it("止まった手代を自動で再開した知らせ（worker-resumed）を受けたら、待ち続けてよいことを書いている", () => {
+    expect(MAIN_INSTRUCTIONS).toContain('<worker-resumed thread_id="…" />');
+    expect(MAIN_INSTRUCTIONS).toContain("worker-resumed は");
+  });
 });

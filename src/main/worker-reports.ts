@@ -1,6 +1,5 @@
 import { MAIN_ANSWER_MARK, visibleText, type QuestionOutcome, type QuestionRequest, type WorkerQuestion } from "../worker/question";
 import type { QuestionDesk, WorkerObserver } from "../worker/router";
-import type { DelegatedRuns } from "./delegated-runs";
 import { escape } from "./prompt";
 import type { ToolResult } from "./tools";
 
@@ -12,14 +11,11 @@ export type DelegatedWorkersDeps = {
   isMainRunning: () => boolean;
   /** 相談の行方の記録。質問と答えの本文は渡さない */
   log?: (event: QuestionLogEvent, fields: Record<string, unknown>) => void;
-  /** 終わっていない run の記録。banto が止まったあとに、止まった手代を番頭に知らせるのに使う */
-  runs?: DelegatedRuns;
-  /** run の記録に失敗したときの知らせ。手代は止めない */
-  onRecordError?: (error: unknown) => void;
 };
 
 const INTERRUPTED_REPORT =
   "banto が落ちたか再起動したため、この手代の run は途中で止まりました。最後の報告はありません。" +
+  "自動の再開は 1 回までで、再開してもまた止まったか、作業場所を用意する前に止まったため、もう再開しません。" +
   "どこまで進んだかは、手代のスレッドと、作っていたブランチや PR で確かめてください。";
 
 type PendingQuestion = { threadId: string; questions: WorkerQuestion[]; finish: (outcome: QuestionOutcome) => void };
@@ -36,35 +32,30 @@ export class DelegatedWorkers {
   private readonly pending = new Map<string, PendingQuestion>();
   private cancelled = false;
   private readonly log: (event: QuestionLogEvent, fields: Record<string, unknown>) => void;
-  private readonly onRecordError: (error: unknown) => void;
 
   constructor(private readonly deps: DelegatedWorkersDeps) {
     this.log = deps.log ?? ((event, fields) => console.log("worker question", { event, ...fields }));
-    this.onRecordError = deps.onRecordError ?? ((error) => console.error("recording delegated runs failed", { error }));
   }
 
   track(threadId: string): void {
     this.delegated.add(threadId);
-    this.record(this.deps.runs?.add(threadId));
   }
 
-  /**
-   * 前の banto が終わらせられなかった run を、途中で止まったと番頭に知らせ、記録から消す。
-   * 起動したときに、手代を新しく頼む前に一度だけ呼ぶ。
-   */
-  async reportInterrupted(): Promise<void> {
-    const runs = this.deps.runs;
-    if (runs === undefined) return;
-    for (const threadId of runs.list()) {
-      this.deps.push(report(threadId, "interrupted", INTERRUPTED_REPORT));
-      await runs.remove(threadId);
-    }
-  }
-
+  // 再開と停止は、スレッドではなく run の起点で決める理由: 立ち上がり直すと、どのスレッドを番頭が頼んだかのメモリの記録は消えていて、
+  // 手掛かりは run の記録に残した起点だけのため
   readonly observer: WorkerObserver = {
+    resumed: (threadId, origin) => {
+      if (origin !== "delegate") return;
+      // 頼んだ手代として覚え直す理由: 再開した run の相談と最後の報告を、立ち上がり直す前と同じく番頭に渡すため
+      this.delegated.add(threadId);
+      this.deps.push(`<worker-resumed thread_id="${escape(threadId)}" />`);
+    },
+    interrupted: (threadId, origin) => {
+      if (origin !== "delegate") return;
+      this.deps.push(report(threadId, "interrupted", INTERRUPTED_REPORT));
+    },
     finished: (threadId, outcome) => {
       if (!this.delegated.has(threadId)) return;
-      this.record(this.deps.runs?.remove(threadId));
       this.deps.push(outcome.ok ? report(threadId, "done", outcome.result) : report(threadId, "failed", outcome.error));
     },
     awaitingApproval: (threadId, request) => {
@@ -116,11 +107,6 @@ export class DelegatedWorkers {
   cancelQuestions(): void {
     this.cancelled = true;
     for (const { finish } of [...this.pending.values()]) finish({ kind: "cancelled" });
-  }
-
-  private record(writing: Promise<void> | undefined): void {
-    // 待たない理由: 記録は banto が止まったときのための控えで、書けなくても手代の仕事と番頭への知らせは進めるため
-    writing?.catch(this.onRecordError);
   }
 
   private reject(questionId: string, reason: AnswerRejection, pending?: PendingQuestion): void {

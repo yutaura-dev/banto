@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { parseQuestions, questionNote, visibleText } from "../../src/worker/question";
+import { parseQuestions, questionNote, unansweredMessage, visibleText } from "../../src/worker/question";
 
 const option = (label: string) => ({ label, description: `${label} の説明` });
 const question = (text: string, options = [option("A"), option("B")]) => ({ question: text, header: "H", options, multiSelect: false });
@@ -45,5 +45,14 @@ describe("visibleText", () => {
 describe("questionNote", () => {
   it("手代のスレッドに残す相談は、質問に改行があっても一行にする", () => {
     expect(questionNote({ id: "q-1", questions: [question("一行目\n二行目")] })).not.toContain("\n");
+  });
+});
+
+describe("unansweredMessage", () => {
+  it("再起動で取り消したときは、立ち上がり直したあとに続きから再開するので、ここで止めて終えるよう手代に伝える", () => {
+    const message = unansweredMessage({ kind: "cancelled" });
+
+    expect(message).toContain("再開");
+    expect(message).toContain("止めて");
   });
 });
