@@ -477,9 +477,9 @@ export class WorkerRouter {
   }
 
   private async resume(threadId: string, session: WorkerSession, turn: WorkerTurn, reply: LazyReply, record: RunRecord): Promise<RunEnd> {
-    if (this.stopping) return this.cut(threadId);
+    if (this.stopping) return this.stopBeforeResume(threadId, turn, reply);
     const restored = await this.deps.workspaces.restore(session.cwd);
-    if (!restored.ok && this.stopping) return this.cut(threadId);
+    if (!restored.ok && this.stopping) return this.stopBeforeResume(threadId, turn, reply);
     if (!restored.ok) {
       const error = errorLine(restored.error);
       reply.push({ kind: "text", text: `担当を動かせませんでした: ${error}` });
@@ -490,8 +490,19 @@ export class WorkerRouter {
     // 作り直したことを伝える理由: 片付けで失われた git の外のもの（依存のインストールなど）を、主人と手代が前提にしないようにするため
     if (restored.recreated) await this.note(reply, recreatedNote(session.sessionId));
     // 戻せたあとも確かめる理由: 中断の合図は待ちのあとにしか来ないので、ここで動かした担当は止めるまで中断されず、停止を延ばすため（ADR-0032）
-    if (this.stopping) return this.cut(threadId);
+    if (this.stopping) return this.stopBeforeResume(threadId, turn, reply);
     return this.runWorker(threadId, { kind: "resume", ...session }, turn, reply, record);
+  }
+
+  /**
+   * 止め始めたため、続きの run で担当を動かさずに止める（ADR-0032）。
+   * 主人の文は記録に残らず、再開では渡し直せないので、切れたことにせず記録を消して送り直してもらう。
+   * チーフの文と banto の知らせは記録から渡し直せるので、再起動で切れたものとして残す
+   */
+  private async stopBeforeResume(threadId: string, turn: WorkerTurn, reply: LazyReply): Promise<RunEnd> {
+    if (turn.from !== "owner") return this.cut(threadId);
+    await this.note(reply, RESTARTING);
+    return "finished";
   }
 
   private async continueReview(threadId: string, session: WorkerSession, reply: LazyReply, record: RunRecord, progress: ReviewProgress): Promise<RunEnd> {

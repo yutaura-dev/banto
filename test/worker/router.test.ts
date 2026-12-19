@@ -1295,6 +1295,27 @@ describe("WorkerRouter", () => {
       expect(context.observed.filter((event) => event.event === "finished")).toEqual([]);
     });
 
+    for (const restoreResult of [
+      { ok: true, recreated: false },
+      { ok: false, error: "git was killed" },
+    ] as const) {
+      it(`主人の返信で作業場所を戻しているあいだに止め始めたら（戻せた: ${restoreResult.ok}）、担当を動かさず記録を消し、送り直すよう返す`, async () => {
+        const context = setup();
+        context.sessions.set("thread-1", { sessionId: "session-1", cwd: "/worktrees/x" });
+        context.router["deps"].workspaces.restore = async () => {
+          void context.router.shutdown();
+          return restoreResult;
+        };
+
+        await context.router.handle(message({ startsThread: false, text: "続けて" }));
+
+        expect(context.runs).toEqual([]);
+        expect(context.journal.has("thread-1")).toBe(false);
+        const texts = context.replies.flatMap((reply) => reply.events);
+        expect(texts).toEqual([{ kind: "text", text: expect.stringContaining("再起動") }]);
+      });
+    }
+
     it("中断した担当を、スレッドと段とともにログに出す", async () => {
       const stopLogs: Record<string, unknown>[] = [];
       const context = setup(stopsOnSignal);
