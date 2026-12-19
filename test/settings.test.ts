@@ -7,6 +7,7 @@ import {
   checkReadPathOnDisk,
   workerReadPathsToUse,
   clearSettingsRecovery,
+  settingsIgnoredOwnerMessage,
   acknowledgeSettingsEdit,
   findEditOutsideTool,
   settingsEditedOutsideNotice,
@@ -298,6 +299,31 @@ describe("起動のときに設定のファイルを読む", () => {
   });
   afterEach(async () => {
     await rm(root, { recursive: true, force: true });
+  });
+
+  it("チーフの Bash の sandbox が off なら、設定のファイルを読まず、触らず、読まなかったことを返す", async () => {
+    await writeFile(path, "BANTO_WORKER_REVIEW=off\n");
+    await writeFile(`${path}.recovery.json`, JSON.stringify({ kind: "set-aside", rejectedPath: `${path}.rejected`, reason: "x" }));
+
+    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept, enabled: false });
+
+    expect(loaded.settings.size).toBe(0);
+    expect(loaded.recovery).toBeUndefined();
+    expect(loaded.ignored).toBe(true);
+    expect(await readFile(path, "utf8")).toBe("BANTO_WORKER_REVIEW=off\n");
+  });
+
+  it("sandbox が off でも、設定のファイルが無ければ、読まなかったことを知らせない", async () => {
+    await rm(join(root, "settings"), { recursive: true });
+    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept, enabled: false });
+    expect(loaded.ignored).toBeUndefined();
+  });
+
+  it("sandbox が off で設定のファイルを読まなかったときの主人への文には、理由と戻し方を書く", () => {
+    const text = settingsIgnoredOwnerMessage(path);
+    expect(text).toContain(path);
+    expect(text).toContain("BANTO_BASH_SANDBOX");
+    expect(text).toContain("env ファイル");
   });
 
   it("ファイルが無ければ、空の設定で知らせも無い", async () => {

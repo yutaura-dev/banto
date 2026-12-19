@@ -37,7 +37,7 @@ import { MainStatus } from "./main/status";
 import { FileMainState } from "./main/state-store";
 import { createPostImageHandler } from "./main/post-image";
 import { createChangeSettingsHandler, createShowSettingsHandler, takeSettingsApplied } from "./main/settings-tool";
-import { acknowledgeSettingsEdit, applySettings, checkReadPathOnDisk, clearSettingsRecovery, findEditOutsideTool, settingsEditedOutsideNotice, settingsEditedOutsideOwnerMessage, loadSettingsAtStartup, overriddenKeys, settingsFilePath, settingsPolicyFor, settingsRecoveryNotice, settingsRecoveryOwnerMessage, workerReadPathsToUse } from "./settings";
+import { acknowledgeSettingsEdit, applySettings, checkReadPathOnDisk, clearSettingsRecovery, findEditOutsideTool, settingsEditedOutsideNotice, settingsEditedOutsideOwnerMessage, settingsIgnoredOwnerMessage, loadSettingsAtStartup, overriddenKeys, settingsFilePath, settingsPolicyFor, settingsRecoveryNotice, settingsRecoveryOwnerMessage, workerReadPathsToUse } from "./settings";
 import { createMainToolHandlers } from "./main/tools";
 import { DelegatedWorkers } from "./main/worker-reports";
 import { createAgentRunner, type ApprovalRequest, type WorkerTools } from "./worker/agent";
@@ -115,15 +115,26 @@ const settingsPolicy = settingsPolicyFor({
   reposRoot: baselineConfig.reposRoot,
 });
 // 壊れた設定のファイルで起動を止めない理由と、戻し方は loadSettingsAtStartup に書いた。戻したことはチーフに知らせる
-const { settings: fileSettings, recovery: settingsRecovery } = await loadSettingsAtStartup({
+// BANTO_BASH_SANDBOX は設定のファイルでは変えられないので、env だけで決まる
+const settingsFileEnabled = baselineConfig.bashSandbox !== undefined;
+const {
+  settings: fileSettings,
+  recovery: settingsRecovery,
+  ignored: settingsFileIgnored,
+} = await loadSettingsAtStartup({
   path: settingsPath,
   policy: settingsPolicy,
   validateBaseline: () => void loadWorkerConfig(baselineEnv),
   validate: (settingsEnv) => void loadWorkerConfig({ ...baselineEnv, ...settingsEnv }),
+  enabled: settingsFileEnabled,
 });
+if (settingsFileIgnored) console.error("settings file ignored because BANTO_BASH_SANDBOX is off", { path: settingsPath });
 if (settingsRecovery !== undefined) console.error("settings file rejected at startup", { kind: settingsRecovery.kind, rejected: settingsRecovery.rejectedPath, reason: settingsRecovery.reason, revertedKeys: settingsRecovery.revertedKeys ?? [] });
 // 退避や戻しのあとは、承認の記録と中身がずれるのは banto 自身のせいで、退避の知らせが伝えるので、今の中身を承認の記録にする
-const settingsEditedOutside = settingsRecovery === undefined ? await findEditOutsideTool(settingsPath) : await acknowledgeSettingsEdit(settingsPath).then(
+const settingsEditedOutside = !settingsFileEnabled
+  ? undefined
+  : settingsRecovery === undefined
+    ? await findEditOutsideTool(settingsPath) : await acknowledgeSettingsEdit(settingsPath).then(
       () => undefined,
       (error: unknown) => void console.error("settings approved record not written after recovery", { error }),
     );
@@ -538,7 +549,7 @@ const nixosSwitch =
         switcher: nixosSwitchWatcher,
       });
 const BANTO_UNIT = "banto.service";
-const showSettings = createShowSettingsHandler({ path: settingsPath, baseline: baselineEnv, policy: settingsPolicy, bashSandboxEnabled: config.bashSandbox !== undefined });
+const showSettings = createShowSettingsHandler({ path: settingsPath, baseline: baselineEnv, policy: settingsPolicy, bashSandboxEnabled: settingsFileEnabled });
 const changeSettings = createChangeSettingsHandler({
   path: settingsPath,
   appliedPath: join(dirname(config.sessionStorePath), "settings-applied.json"),
@@ -557,6 +568,7 @@ const changeSettings = createChangeSettingsHandler({
   // 止めるのは SIGTERM で、デプロイのときと同じ停止（担当を待って、承認待ちを取り消す）と、立ち上がったあとの再開に乗る
   restart: async () => void (await run("systemctl", ["--user", "restart", "--no-block", BANTO_UNIT])),
   maxCardChars: INPUT_PREVIEW_LIMIT,
+  bashSandboxEnabled: settingsFileEnabled,
 });
 const delegate = createDelegateHandler({
   postRequest: personas.speaking(mainPersona, async (text: string) => {
@@ -858,6 +870,11 @@ if (settingsRecovery !== undefined) {
     .speakAs(mainPersona, () => postMarkdown(bot.channel(mainChannelId), settingsRecoveryOwnerMessage(settingsRecovery)))
     .then(() => clearSettingsRecovery(settingsPath))
     .catch((error: unknown) => console.error("settings recovery notice failed; will retry on next start", { error }));
+}
+if (settingsFileIgnored) {
+  void personas
+    .speakAs(mainPersona, () => postMarkdown(bot.channel(mainChannelId), settingsIgnoredOwnerMessage(settingsPath)))
+    .catch((error: unknown) => console.error("settings ignored notice failed", { error }));
 }
 if (settingsEditedOutside !== undefined) {
   mainSession.push(settingsEditedOutsideNotice(settingsEditedOutside), mainChannelId);

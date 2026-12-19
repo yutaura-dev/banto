@@ -43,8 +43,12 @@ export type ChangeSettingsDeps = {
   restart: () => Promise<void>;
   /** カードに見せられる入力の長さ（JSON にした文字数）。これを超える差分は、末尾が隠れるので尋ねない */
   maxCardChars: number;
+  /** チーフの Bash の sandbox が on か。off なら、設定のファイルは起動のときに読まれないので、書かずに断る */
+  bashSandboxEnabled: boolean;
 };
 
+const SANDBOX_OFF_REFUSAL =
+  "BANTO_BASH_SANDBOX が off なので、設定のファイルは使えません（banto は起動のときに読みません）。書いても効かないので書きませんでした。変えたい値は、主人に env ファイルで変えてもらうよう伝えてください";
 const SOURCE_FILE = "設定のファイル";
 const SOURCE_ENV = "env ファイルか既定";
 
@@ -70,6 +74,7 @@ export function createChangeSettingsHandler(deps: ChangeSettingsDeps) {
 }
 
 async function change(deps: ChangeSettingsDeps, changes: SettingChange[]): Promise<ToolResult> {
+  if (!deps.bashSandboxEnabled) return failure(SANDBOX_OFF_REFUSAL);
   if (changes.length === 0) return failure("changes が空です");
   const seen = new Set<string>();
   for (const { key } of changes) {
@@ -212,18 +217,21 @@ export type ShowSettingsDeps = { path: string; baseline: Env; policy: SettingsPo
 /** チーフの settings の道具。書ける鍵ごとに、いま設定のファイルと env から効く値と出どころを返す。許可リストの外の鍵は返さない */
 export function createShowSettingsHandler(deps: ShowSettingsDeps) {
   return async (): Promise<ToolResult> => {
-    let settings: Settings;
-    try {
-      settings = parseSettingsFile(await readSettingsFile(deps.path), deps.policy);
-    } catch (error) {
-      return failure(`設定のファイルが壊れています: ${errorText(error)}`);
+    let settings: Settings = new Map();
+    if (deps.bashSandboxEnabled) {
+      try {
+        settings = parseSettingsFile(await readSettingsFile(deps.path), deps.policy);
+      } catch (error) {
+        return failure(`設定のファイルが壊れています: ${errorText(error)}`);
+      }
     }
     const lines = SETTING_KEYS.map((key) => {
       const shown = describe(key, settings, deps.baseline);
       return shown === "（未設定）" ? `${key}${shown}` : `${key}=${shown}`;
     });
-    const notes = [`設定のファイル: ${deps.path}（両方にある鍵は設定のファイルが勝ちます。書き換えは banto が次に立ち上がったときから効きます）`];
-    if (!deps.bashSandboxEnabled) notes.push("BANTO_BASH_SANDBOX が off なので、*_BASH_SANDBOX_* の鍵はいまは効きません");
+    const notes = deps.bashSandboxEnabled
+      ? [`設定のファイル: ${deps.path}（両方にある鍵は設定のファイルが勝ちます。書き換えは banto が次に立ち上がったときから効きます）`]
+      : [`BANTO_BASH_SANDBOX が off なので、設定のファイル（${deps.path}）は読んでいません。上は env ファイルか既定の値で、change_settings も使えません。*_BASH_SANDBOX_* の鍵もいまは効きません`];
     return { content: [{ type: "text", text: [...lines, "", ...notes].join("\n") }] };
   };
 }

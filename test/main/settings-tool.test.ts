@@ -43,6 +43,7 @@ type SetupOptions = {
   /** 承認のあとの 2 度目の確かめで、デプロイが始まっているか */
   deployRunningAfterApproval?: boolean;
   checkReadPath?: (path: string) => Promise<string | undefined>;
+  bashSandboxEnabled?: boolean;
 };
 
 function setup(options: SetupOptions = {}) {
@@ -70,6 +71,7 @@ function setup(options: SetupOptions = {}) {
       if (options.restartFails) throw new Error("systemctl が見つかりません");
     },
     maxCardChars: options.maxCardChars ?? 1500,
+    bashSandboxEnabled: options.bashSandboxEnabled ?? true,
   });
   const change = (changes: SettingChange[]) => handler({ changes });
   return { change, cards, events, logs };
@@ -273,6 +275,19 @@ describe("change_settings の道具", () => {
     expect(events).toEqual(["ask"]);
   });
 
+  it("チーフの Bash の sandbox が off なら、カードを出さず、何も書かずに理由を返して断る", async () => {
+    await seed("BANTO_WORKER_REVIEW=on\n");
+    const { change, cards, events } = setup({ bashSandboxEnabled: false });
+
+    const result = await change([{ key: "BANTO_WORKER_REVIEW", op: "set", value: "off" }]);
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("BANTO_BASH_SANDBOX");
+    expect(cards).toHaveLength(0);
+    expect(events).not.toContain("restart");
+    expect(await fileContent()).toBe("BANTO_WORKER_REVIEW=on\n");
+  });
+
   it("書く前の中身を .prev に残し、起動できないときに戻せるようにする", async () => {
     await seed("BANTO_WORKER_REVIEW=on\n");
     const { change } = setup();
@@ -322,7 +337,7 @@ describe("change_settings の道具", () => {
 describe("settings の道具", () => {
   it("書ける鍵ごとに、いま効いている値と出どころを返す", async () => {
     await seed("BANTO_WORKER_REVIEW=off\n");
-    const show = createShowSettingsHandler({ path, baseline: { BANTO_WORKER_MAX_CONCURRENCY: "3", BANTO_SLACK_BOT_TOKEN: "xoxb-secret" }, policy: POLICY, bashSandboxEnabled: false });
+    const show = createShowSettingsHandler({ path, baseline: { BANTO_WORKER_MAX_CONCURRENCY: "3", BANTO_SLACK_BOT_TOKEN: "xoxb-secret" }, policy: POLICY, bashSandboxEnabled: true });
 
     const text = (await show()).content[0]?.text ?? "";
 
@@ -331,6 +346,17 @@ describe("settings の道具", () => {
     expect(text).toContain("BANTO_WORKER_BASH_SANDBOX_DOMAINS（未設定）");
     expect(text).toContain(path);
     expect(text).not.toContain("xoxb-secret");
+  });
+
+  it("チーフの Bash の sandbox が off なら、設定のファイルを読まず、env の値だけと、使えないことを返す", async () => {
+    await seed("BANTO_WORKER_REVIEW=off\n");
+    const show = createShowSettingsHandler({ path, baseline: { BANTO_WORKER_MAX_CONCURRENCY: "3" }, policy: POLICY, bashSandboxEnabled: false });
+
+    const text = (await show()).content[0]?.text ?? "";
+
+    expect(text).not.toContain("BANTO_WORKER_REVIEW=off");
+    expect(text).toContain("BANTO_WORKER_MAX_CONCURRENCY=3（env ファイルか既定）");
     expect(text).toContain("BANTO_BASH_SANDBOX が off");
+    expect(text).toContain("は読んでいません");
   });
 });

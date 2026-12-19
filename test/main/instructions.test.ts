@@ -302,6 +302,10 @@ describe("チーフの役割の文", () => {
     expect(MAIN_INSTRUCTIONS).toContain("widened に鍵があるとき");
   });
 
+  it("sandbox が off の構成では設定のファイルを使えないことを書いている", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("BANTO_BASH_SANDBOX が off の構成では、banto は設定のファイルを読まず");
+  });
+
   it("設定のファイルが道具の外で書き換えられたときの知らせと、主人への伝え方を書いている", () => {
     expect(MAIN_INSTRUCTIONS).toContain("<settings-edited-outside");
     expect(MAIN_INSTRUCTIONS).toContain("あなたが書いたものなら");

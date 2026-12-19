@@ -222,7 +222,12 @@ export type SettingsRecovery = {
   revertedKeys?: SettingKey[];
 };
 
-export type LoadedSettings = { settings: Settings; recovery?: SettingsRecovery };
+export type LoadedSettings = {
+  settings: Settings;
+  recovery?: SettingsRecovery;
+  /** enabled が false で、設定のファイルがあったのに読まなかった */
+  ignored?: true;
+};
 
 type StartupValidate = (env: Record<string, string>) => void;
 
@@ -241,13 +246,20 @@ export async function loadSettingsAtStartup({
   policy,
   validateBaseline,
   validate,
+  enabled = true,
 }: {
   path: string;
   policy: SettingsPolicy;
   validateBaseline: () => void;
   validate: StartupValidate;
+  /**
+   * false なら設定のファイルを読まず、触らない（チーフの Bash の sandbox が off のとき）。
+   * sandbox が off だと、チーフの Bash は設定のファイルも承認の記録も前の中身も書けるので、主人の承認を通らない変更を効かなくするには読まないしかないため
+   */
+  enabled?: boolean;
 }): Promise<LoadedSettings> {
   validateBaseline();
+  if (!enabled) return { settings: new Map(), ...((await readOptional(path)) === undefined ? {} : { ignored: true as const }) };
   const recordPath = recoveryRecordPath(path);
   let pending = await readRecovery(recordPath);
   let current = await readOptional(path);
@@ -398,6 +410,11 @@ export function settingsEditedOutsideOwnerMessage(keys: readonly SettingKey[]): 
       ? ""
       : `\n${widened.join(", ")} は、担当に読ませる場所・つなげる先です。承認していない場所が足されて、広がっている場合があります。`;
   return `⚠️ banto の設定のファイルが、change_settings の外で書き換えられています（最後に承認した中身と違います）。ご自分で書いたのでなければ、設定のファイルを確かめてください。\n${changed}${warning}`;
+}
+
+/** sandbox が off で設定のファイルを読まなかったときに、主人に #main で直接見せる文 */
+export function settingsIgnoredOwnerMessage(path: string): string {
+  return `⚠️ BANTO_BASH_SANDBOX が off なので、banto の設定のファイル（${path}）を読まずに、env ファイルと既定の値だけで動いています。sandbox が off だとチーフの Bash が設定のファイルを直接書けて、主人の承認を通らない変更を見分けられないためです。change_settings も使えません。設定のファイルの値を効かせるには、env ファイルに移すか、BANTO_BASH_SANDBOX を on にしてください。`;
 }
 
 /** チーフに渡す知らせ。値は入れていない */
