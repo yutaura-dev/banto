@@ -86,6 +86,8 @@ journalctl --user -u banto -n 20     # 起動をやめていないか、上書�
 
 主人がカードで許した agent の定義の権限の欄は、state の直下の 2 つのファイルに残る（`BANTO_STATE_DIR` を変えたらその下）。どちらもチーフと担当は書けない。
 
+ここには運用の手順だけを書く。なぜこう動くか（効く値の三段の形、印を先に書く理由、読めない記録からの戻り方、保留した run の扱い）は [ADR-0037](../docs/decisions/0037-agents-defined-outside-banto.md) の「段 2 で決めたこと」にある。
+
 | ファイル | 中身 |
 |----------|------|
 | `agent-definitions-applied.json` | 最後に効いた定義（欄ごとの値と出どころ）、拒んだ中身と知らせた中身の hash |
