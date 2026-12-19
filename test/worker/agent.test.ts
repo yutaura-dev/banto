@@ -4,10 +4,10 @@ import { workerSandboxSettings } from "../../src/worker/bash-sandbox";
 import { workerPermissionSettings } from "../../src/worker/file-access";
 import type { WorkerRun } from "../../src/worker/plan";
 import type { WorkerEvent } from "../../src/worker/progress";
-import { MAIN_ANSWER_MARK, OWNER_QUESTION_DENIAL, type QuestionOutcome, type QuestionRequest } from "../../src/worker/question";
+import { MAIN_ANSWER_MARK, type QuestionOutcome, type QuestionRequest } from "../../src/worker/question";
 
 const ACCESS: Pick<AgentRunnerOptions, "fileAccess" | "tools"> = {
-  fileAccess: { reposRoot: "/home/someone/work", home: "/home/someone" },
+  fileAccess: { reposRoot: "/home/someone/work", home: "/home/someone", stateDir: "/home/someone/.local/state/banto" },
   tools: () => ({ mcpServers: {}, allowedTools: [] }),
 };
 
@@ -25,6 +25,8 @@ function fakeQuery(script: Script) {
   return { query, calls };
 }
 
+const UNROUTED_DENIAL = "回せなかった相談を断る文";
+
 function recordingHooks(decision: PermissionDecision = { behavior: "allow" }, answer?: QuestionOutcome) {
   const events: WorkerEvent[] = [];
   const approvals: { toolName: string; input: unknown }[] = [];
@@ -39,6 +41,7 @@ function recordingHooks(decision: PermissionDecision = { behavior: "allow" }, an
       questions.push(request);
       return answer;
     },
+    unroutedQuestionDenial: UNROUTED_DENIAL,
   };
   return { hooks, events, approvals, questions };
 }
@@ -113,7 +116,7 @@ describe("createAgentRunner", () => {
 
     await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
 
-    expect(calls[0]?.options.settings).toEqual(workerPermissionSettings({ reposRoot: "/home/someone/work", home: "/home/someone", bashSandboxed: false }));
+    expect(calls[0]?.options.settings).toEqual(workerPermissionSettings({ reposRoot: "/home/someone/work", home: "/home/someone", stateDir: "/home/someone/.local/state/banto", bashSandboxed: false }));
   });
 
   it("Bash の sandbox を使わないときは、settings に sandbox を入れない", async () => {
@@ -150,7 +153,7 @@ describe("createAgentRunner", () => {
 
     expect(seen).toEqual([{ kind: "start", sessionId: "s-1", cwd: "/work" }]);
     expect(calls[0]?.options.settings).toEqual({
-      ...workerPermissionSettings({ reposRoot: "/home/someone/work", home: "/home/someone", bashSandboxed: true }),
+      ...workerPermissionSettings({ reposRoot: "/home/someone/work", home: "/home/someone", stateDir: "/home/someone/.local/state/banto", bashSandboxed: true }),
       sandbox,
     });
   });
@@ -316,13 +319,13 @@ describe("createAgentRunner", () => {
       }
     });
 
-    it("相談を回す先が無いときは、承認のカードにせず、質問を報告に書いて終えるよう断る", async () => {
+    it("相談を回す先が無いときは、承認のカードにせず、run ごとに決めた文で断る", async () => {
       const { hooks, approvals } = recordingHooks({ behavior: "allow" }, undefined);
 
       const decision = await askUserQuestion(hooks);
 
       expect(approvals).toEqual([]);
-      expect(decision).toEqual({ behavior: "deny", message: OWNER_QUESTION_DENIAL });
+      expect(decision).toEqual({ behavior: "deny", message: UNROUTED_DENIAL });
     });
 
     it("質問の数や文の長さが上限を超える相談は回さず、カードにもせずに断る", async () => {
@@ -333,7 +336,7 @@ describe("createAgentRunner", () => {
 
       expect(questions).toEqual([]);
       expect(approvals).toEqual([]);
-      expect(decision).toEqual({ behavior: "deny", message: OWNER_QUESTION_DENIAL });
+      expect(decision).toEqual({ behavior: "deny", message: UNROUTED_DENIAL });
     });
 
     it("質問の形が読めないときは相談として回さず、カードにもせずに断る", async () => {
@@ -343,7 +346,7 @@ describe("createAgentRunner", () => {
 
       expect(questions).toEqual([]);
       expect(approvals).toEqual([]);
-      expect(decision).toEqual({ behavior: "deny", message: OWNER_QUESTION_DENIAL });
+      expect(decision).toEqual({ behavior: "deny", message: UNROUTED_DENIAL });
     });
   });
 

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { ApprovalState } from "../../src/worker/approval-desk";
 import { FileApprovalStore } from "../../src/worker/approval-store";
 
@@ -16,20 +16,24 @@ const STATE: ApprovalState = {
       requester: { kind: "worker", threadId: "slack:C:1", origin: "delegate" },
       toolName: "Bash",
       input: { command: "ls" },
+      digest: "1".repeat(64),
       card: { threadId: "slack:C:1", messageId: "111.222" },
       askedAt: 1,
       expiresAt: 2,
     },
-    { id: "a-2", requester: { kind: "main" }, toolName: "mcp__banto__deploy", input: { sha: "x" }, askedAt: 3, expiresAt: 4 },
+    { id: "a-2", requester: { kind: "main" }, toolName: "mcp__banto__deploy", input: { sha: "x" }, digest: "2".repeat(64), askedAt: 3, expiresAt: 4 },
   ],
   grants: [{ id: "a-3", requester: { kind: "main" }, toolName: "Bash", digest: "d".repeat(64), grantedAt: 5, expiresAt: 6 }],
+  outbox: [{ id: "a-4", requester: { kind: "worker", threadId: "slack:C:2", origin: "owner" }, toolName: "Bash", outcome: { kind: "allow", by: "owner-1" } }],
 };
+
+const EMPTY: ApprovalState = { pending: [], grants: [], outbox: [] };
 
 describe("FileApprovalStore", () => {
   it("初めて開いたときは、承認待ちも許可も無い", async () => {
     const { state } = await FileApprovalStore.open(await tempPath());
 
-    expect(state).toEqual({ pending: [], grants: [] });
+    expect(state).toEqual(EMPTY);
   });
 
   it("保存したものを、開き直すと読める", async () => {
@@ -46,9 +50,9 @@ describe("FileApprovalStore", () => {
     const path = await tempPath();
     const { store } = await FileApprovalStore.open(path);
 
-    await Promise.all([store.save(STATE), store.save({ pending: [], grants: [] })]);
+    await Promise.all([store.save(STATE), store.save(EMPTY)]);
 
-    expect(JSON.parse(await readFile(path, "utf8"))).toEqual({ pending: [], grants: [] });
+    expect(JSON.parse(await readFile(path, "utf8"))).toEqual(EMPTY);
   });
 
   it("形の合わない項目は読み飛ばす", async () => {
@@ -65,16 +69,41 @@ describe("FileApprovalStore", () => {
     expect(reopened.state).toEqual(STATE);
   });
 
-  it("壊れたファイルは、知らせたうえで空として開く", async () => {
+  it("壊れたファイルは、退避して知らせたうえで空として開く", async () => {
     const path = await tempPath();
     const { store } = await FileApprovalStore.open(path);
     await store.save(STATE);
     await writeFile(path, "{ not json");
-    const errors: unknown[] = [];
+    const reports: { error: unknown; backupPath: string | undefined }[] = [];
 
-    const reopened = await FileApprovalStore.open(path, { onCorrupt: (error) => errors.push(error) });
+    const reopened = await FileApprovalStore.open(path, { onCorrupt: (error, backupPath) => reports.push({ error, backupPath }), now: () => 1234 });
 
-    expect(reopened.state).toEqual({ pending: [], grants: [] });
-    expect(errors).toHaveLength(1);
+    expect(reopened.state).toEqual(EMPTY);
+    expect(reports).toHaveLength(1);
+    expect(reports[0]?.backupPath).toBe(`${path}.corrupt-1234`);
+    expect(await readFile(`${path}.corrupt-1234`, "utf8")).toBe("{ not json");
+    expect(await readdir(dirname(path))).not.toContain("approvals.json");
+  });
+
+  it("outbox の無い前の形のファイルは、outbox を空として読む", async () => {
+    const path = await tempPath();
+    const { store } = await FileApprovalStore.open(path);
+    await store.save(STATE);
+    const { outbox: _, ...legacy } = JSON.parse(await readFile(path, "utf8"));
+    await writeFile(path, JSON.stringify(legacy));
+
+    const reopened = await FileApprovalStore.open(path);
+
+    expect(reopened.state.outbox).toEqual([]);
+    expect(reopened.state.pending).toEqual(STATE.pending);
+  });
+
+  it("記録のファイルは、持ち主だけが読み書きできる", async () => {
+    const path = await tempPath();
+    const { store } = await FileApprovalStore.open(path);
+
+    await store.save(STATE);
+
+    expect((await stat(path)).mode & 0o777).toBe(0o600);
   });
 });

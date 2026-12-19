@@ -3,6 +3,12 @@ import { cardToBlockKit, cardToFallbackText } from "@chat-adapter/slack";
 import { approvalCard, describeOutcome, settledApprovalCard } from "../../../src/adapters/chat/render";
 
 describe("approvalCard", () => {
+  it("承認すると、見えている内容がそのまま 1 回だけ実行されると書く", () => {
+    const card = JSON.stringify(approvalCard({ id: "a-1", toolName: "Bash", input: { command: "ls" } }, "U-owner"));
+
+    expect(card).toContain("承認すると、この内容がそのまま 1 回だけ実行されます");
+  });
+
   it("入力が長くて全部を出せないときは、省いた文字数をカードに明記する", () => {
     const request = { id: "a-1", toolName: "Write", input: { content: "x".repeat(5000) } };
 

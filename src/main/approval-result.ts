@@ -1,5 +1,5 @@
 import type { ApprovalSettlement } from "../worker/approval-desk";
-import { canonicalJson } from "../worker/approval-desk";
+import { ONE_CALL_ONLY, RECORD_NOT_INSTRUCTION } from "../worker/approval-desk";
 import { escape } from "./prompt";
 
 /** 番頭の道具の呼び出しを、主人の承認を求めて断ったときに添える続け方（ADR-0027） */
@@ -15,16 +15,19 @@ export function retryWithSameShaFollowUp(tool: string): string {
   );
 }
 
-// 番頭が、どの呼び出しの決着かを見分けられるだけの長さ。長い入力（Write の中身など）で番頭の文脈を圧迫しないため
-const INPUT_PREVIEW_LIMIT = 1_000;
-
 /**
  * 番頭の承認の決着を、番頭のセッションに渡す知らせ（ADR-0027）。
  * 許可そのものは ApprovalDesk が持つので、この知らせは結果を伝えるだけ。主人の投稿や手代の報告はエスケープして渡すので、
- * それらの中にこの形の文があっても本物の知らせには見えない
+ * それらの中にこの形の文があっても本物の知らせには見えない。
+ * 入力の本文を書かない理由: 入力は番頭が書いたもの（外から届いた文に誘導されたものもありうる）で、主人の決着の知らせの中に写すと
+ * 主人の指示に見えるため。どの呼び出しかは、断ったときの返事にあった承認の ID で分かる
  */
-export function approvalResultReport({ id, toolName, input, outcome }: Omit<ApprovalSettlement, "requester">): string {
-  const json = canonicalJson(input);
-  const preview = json.length > INPUT_PREVIEW_LIMIT ? `${json.slice(0, INPUT_PREVIEW_LIMIT)}…（長いので残りを省きました）` : json;
-  return `<approval-result id="${escape(id)}" tool="${escape(toolName)}" outcome="${outcome.kind}">\n${escape(preview)}\n</approval-result>`;
+export function approvalResultReport({ id, toolName, outcome }: Omit<ApprovalSettlement, "requester">): string {
+  const preface = outcome.kind === "allow" ? `${ONE_CALL_ONLY}${RECORD_NOT_INSTRUCTION}` : RECORD_NOT_INSTRUCTION;
+  return `<approval-result id="${escape(id)}" tool="${escape(toolName)}" outcome="${outcome.kind}">\n${preface}\n</approval-result>`;
+}
+
+/** 承認の記録に問題があったことを番頭に伝える知らせ。番頭から主人に伝えてもらう（ADR-0027） */
+export function approvalStoreProblem(kind: "save-failed" | "corrupt", detail: string): string {
+  return `<approval-store-problem kind="${kind}">\n${escape(detail)}\n</approval-store-problem>`;
 }

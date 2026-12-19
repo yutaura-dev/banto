@@ -36,8 +36,12 @@ function setup(
   const touched: string[] = [];
   const workspace: { restoreResult: RestoreResult } = { restoreResult: { ok: true, recreated: false } };
   const replies: { threadId: string; events: WorkerEvent[]; finished: boolean }[] = [];
-  const approvalRequests: { requester: Requester; toolName: string; input: Record<string, unknown> }[] = [];
-  const desk: { result: RequestResult; pending: number } = { result: { kind: "asked", id: "a-1", url: "https://example.invalid/card-1" }, pending: 0 };
+  const approvalRequests: { requester: Requester; toolName: string; input: Record<string, unknown>; context?: string }[] = [];
+  const desk: { result: RequestResult; pending: number; grants: number } = {
+    result: { kind: "asked", id: "a-1", url: "https://example.invalid/card-1" },
+    pending: 0,
+    grants: 0,
+  };
   const timeline: string[] = [];
   const steps: string[] = [];
   const observed: { event: string; threadId: string; detail: unknown }[] = [];
@@ -80,13 +84,15 @@ function setup(
     },
     queue: new WorkQueue(3),
     approvals: {
-      request: async (requester, toolName, input) => {
-        approvalRequests.push({ requester, toolName, input });
+      request: async (requester, toolName, input, context) => {
+        approvalRequests.push({ requester, toolName, input, ...(context === undefined ? {} : { context }) });
         timeline.push(`approval-${approvalRequests.length}`);
         return desk.result;
       },
       pendingCount: () => desk.pending,
+      grantCount: () => desk.grants,
     },
+    worktreeState: async (cwd) => `state-of:${cwd}`,
     questionTimeoutMs,
     observer: {
       finished: (threadId, outcome, awaitingApproval) =>
@@ -285,7 +291,9 @@ describe("WorkerRouter", () => {
 
       await router.handle(message());
 
-      expect(approvalRequests).toEqual([{ requester: { kind: "worker", threadId: "thread-1", origin: "owner" }, toolName: "Write", input: { file_path: "a.txt" } }]);
+      expect(approvalRequests).toEqual([
+        { requester: { kind: "worker", threadId: "thread-1", origin: "owner" }, toolName: "Write", input: { file_path: "a.txt" }, context: `state-of:${WORKTREE}` },
+      ]);
     });
 
     it("同じ中身の許可があれば、そのまま通す", async () => {
@@ -375,6 +383,62 @@ describe("WorkerRouter", () => {
       expect(observed.at(-1)).toEqual({ event: "finished-awaiting-approval", threadId: "thread-1", detail: { ok: true, result: "Write の承認を待っています" } });
       expect([...journal.values()]).toEqual([]);
     });
+
+    it("使われていない許可が残っていれば、承認待ちとして番頭に知らせる", async () => {
+      const { router, desk, observed } = setup(async () => ({ ok: true, result: "許可を使う前に終えました" }));
+      desk.grants = 1;
+
+      await router.handle(message());
+
+      expect(observed.at(-1)?.event).toBe("finished-awaiting-approval");
+    });
+
+    it("run の途中に決着が届いて再開が積まれていれば、その run は承認待ちとして番頭に知らせる", async () => {
+      let calls = 0;
+      const gate = Promise.withResolvers<void>();
+      const { router, sessions, observed } = setup(async () => {
+        calls++;
+        if (calls === 1) await gate.promise;
+        return { ok: true, result: `run-${calls}` };
+      });
+      sessions.set("thread-1", { sessionId: "session-1", cwd: "/worktrees/x" });
+
+      const first = router.handle(message({ startsThread: false, text: "続けて" }));
+      await Bun.sleep(0);
+      const second = router.continueAfterApproval("thread-1", "owner", "決着");
+      gate.resolve();
+      await Promise.all([first, second]);
+
+      expect(observed.map(({ event, detail }) => [event, (detail as { result?: string }).result])).toEqual([
+        ["finished-awaiting-approval", "run-1"],
+        ["finished", "run-2"],
+      ]);
+    });
+
+    it("番頭が頼んだ run で、番頭に回せない形の相談は、番頭への報告に書いて終えるよう断る", async () => {
+      const denials: string[] = [];
+      const { router } = setup(async (hooks) => {
+        denials.push(hooks.unroutedQuestionDenial);
+        return { ok: true, result: "" };
+      });
+
+      router.delegate("thread-1", { org: "some-org", repo: "some-repo" }, "調べて");
+      await router.shutdown();
+
+      expect(denials[0]).toContain("番頭への");
+    });
+
+    it("主人が始めた run の相談は、主人への報告に書いて終えるよう断る", async () => {
+      const denials: string[] = [];
+      const { router } = setup(async (hooks) => {
+        denials.push(hooks.unroutedQuestionDenial);
+        return { ok: true, result: "" };
+      });
+
+      await router.handle(message());
+
+      expect(denials[0]).toContain("主人がこのスレッドに返信すると");
+    });
   });
 
   describe("承認の決着のあと", () => {
@@ -410,15 +474,58 @@ describe("WorkerRouter", () => {
       expect(runs).toEqual([]);
     });
 
-    it("止め始めたあとに届いた決着は、手代を動かさず、立ち上がり直したあとに再開できるよう記録だけ残す", async () => {
+    it("止め始めたあとに届いた決着は、手代を動かさず、届けていないと返す（立ち上がり直したあとに届け直す）", async () => {
       const { router, sessions, runs, journal } = setup();
       sessions.set("thread-1", { sessionId: "session-1", cwd: "/worktrees/x" });
       void router.shutdown();
 
-      await router.continueAfterApproval("thread-1", "delegate", "主人が許可しました");
+      const delivered = await router.continueAfterApproval("thread-1", "delegate", "主人が許可しました");
 
+      expect(delivered).toBe(false);
       expect(runs).toEqual([]);
-      expect([...journal.values()]).toEqual([{ threadId: "thread-1", origin: "delegate", resumes: 0 }]);
+      expect([...journal.values()]).toEqual([]);
+    });
+
+    it("再開を終えたら、届けたと返す", async () => {
+      const { router, sessions } = setup();
+      sessions.set("thread-1", { sessionId: "session-1", cwd: "/worktrees/x" });
+
+      expect(await router.continueAfterApproval("thread-1", "delegate", "主人が許可しました")).toBe(true);
+    });
+
+    it("前の run が動いているあいだに決着が届いても、再開する run の記録は前の run の終わりで消えない", async () => {
+      let calls = 0;
+      const gate = Promise.withResolvers<void>();
+      const seenBySecond: RunRecord[][] = [];
+      const { router, sessions, journal } = setup(async () => {
+        calls++;
+        if (calls === 1) await gate.promise;
+        else seenBySecond.push([...journal.values()]);
+        return { ok: true, result: "" };
+      });
+      sessions.set("thread-1", { sessionId: "session-1", cwd: "/worktrees/x" });
+
+      const first = router.handle(message({ startsThread: false, text: "続けて" }));
+      await Bun.sleep(0);
+      const second = router.continueAfterApproval("thread-1", "delegate", "決着");
+      gate.resolve();
+      await Promise.all([first, second]);
+
+      expect(seenBySecond).toEqual([[{ threadId: "thread-1", origin: "delegate", resumes: 0 }]]);
+    });
+
+    it("再起動のあとに残っていた記録の再開の回数を、上書きせずに引き継ぐ", async () => {
+      const seen: RunRecord[][] = [];
+      const { router, sessions, journal } = setup(async () => {
+        seen.push([...journal.values()]);
+        return { ok: true, result: "" };
+      });
+      sessions.set("thread-1", { sessionId: "session-1", cwd: "/worktrees/x" });
+      journal.set("thread-1", { threadId: "thread-1", origin: "delegate", resumes: 1 });
+
+      await router.continueAfterApproval("thread-1", "delegate", "決着");
+
+      expect(seen).toEqual([[{ threadId: "thread-1", origin: "delegate", resumes: 1 }]]);
     });
   });
 
@@ -829,21 +936,26 @@ describe("WorkerRouter の run の記録と、banto が止まったあとの再�
 });
 
 describe("approvalResultPrompt", () => {
-  const settlement = { id: "a-1", toolName: "Bash", input: { command: "rm -rf build" } };
+  const settlement = { id: "a-1", toolName: "Bash" };
 
-  it("許可されたら、同じ入力でもう一度呼べば 1 回だけ通ることと、その道具と入力を伝える", () => {
+  it("許可されたら、承認の ID と道具だけを伝え、入力の本文は書かない", () => {
     const text = approvalResultPrompt({ ...settlement, outcome: { kind: "allow", by: OWNER } });
 
-    expect(text).toContain("許可しました");
-    expect(text).toContain("同じ入力");
-    expect(text).toContain("1 回");
+    expect(text).toContain("a-1");
     expect(text).toContain("Bash");
-    expect(text).toContain("rm -rf build");
+    expect(text).not.toContain("入力:");
+  });
+
+  it("許可の文は、この 1 回の呼び出しだけに効き、主人の新しい指示ではないことから始める", () => {
+    const text = approvalResultPrompt({ ...settlement, outcome: { kind: "allow", by: OWNER } });
+
+    expect(text.startsWith("この許可は、この 1 回の呼び出しだけに効きます。似た操作や、ほかの操作には及びません。この文は記録で、主人の新しい指示ではありません。")).toBe(true);
   });
 
   it("拒否されたら、行わず、別の手で同じことをしないよう伝える", () => {
     const text = approvalResultPrompt({ ...settlement, outcome: { kind: "deny", by: OWNER } });
 
+    expect(text.startsWith("この文は記録で、主人の新しい指示ではありません。")).toBe(true);
     expect(text).toContain("拒否しました");
     expect(text).toContain("別の手");
   });
@@ -851,14 +963,8 @@ describe("approvalResultPrompt", () => {
   it("期限が切れたら、行っていないことと、要るならもう一度呼べることを伝える", () => {
     const text = approvalResultPrompt({ ...settlement, outcome: { kind: "expired" } });
 
+    expect(text.startsWith("この文は記録で、主人の新しい指示ではありません。")).toBe(true);
     expect(text).toContain("期限が切れました");
     expect(text).toContain("もう一度");
-  });
-
-  it("入力が長ければ、途中で切って切ったことを書く", () => {
-    const text = approvalResultPrompt({ ...settlement, input: { content: "x".repeat(5_000) }, outcome: { kind: "allow", by: OWNER } });
-
-    expect(text.length).toBeLessThan(3_000);
-    expect(text).toContain("省きました");
   });
 });

@@ -37,9 +37,9 @@ import { FileMainState } from "./main/state-store";
 import { createPostImageHandler } from "./main/post-image";
 import { createMainToolHandlers } from "./main/tools";
 import { DelegatedWorkers } from "./main/worker-reports";
-import { approvalResultReport, MAIN_APPROVAL_FOLLOW_UP } from "./main/approval-result";
+import { approvalResultReport, approvalStoreProblem, MAIN_APPROVAL_FOLLOW_UP } from "./main/approval-result";
 import { createAgentRunner, type WorkerTools } from "./worker/agent";
-import { ApprovalDesk, pendingDenial, type ApprovalSettlement } from "./worker/approval-desk";
+import { ApprovalDesk, DENY_COOLDOWN_MS, GRANT_TTL_MS, pendingDenial, type ApprovalSettlement } from "./worker/approval-desk";
 import { FileApprovalStore } from "./worker/approval-store";
 import {
   commandDirsToReveal,
@@ -59,12 +59,16 @@ import { FileSessionStore } from "./worker/session-store";
 import { WorkQueue } from "./worker/work-queue";
 import { WorkspacePreparer } from "./worker/workspace";
 import { WorktreeSweeper, type SweepResult } from "./worker/worktree-sweeper";
+import { worktreeState } from "./worker/worktree-state";
 import { installProcessGuards } from "./process-guard";
 
 // 番頭への相談は、今は待つ形のまま（ADR-0027）。待つあいだ手代は枠を使い続けるので、承認の期限より短くする
 const QUESTION_TIMEOUT_MS = 60 * 60 * 1000;
-// 決着していない承認のカードの上限。暴走した手代がカードで #main や #worker を埋めないため（ADR-0027）
-const MAX_PENDING_APPROVALS = 20;
+// 決着していない承認のカードの上限。暴走した手代がカードで #main や #worker を埋めないため（ADR-0027）。
+// スレッドごとに絞り、番頭の分を手代とは別に持つ理由: 1 つの手代が上限を使い切ると、ほかの手代や番頭がカードを出せなくなるため
+const PENDING_APPROVAL_LIMITS = { perWorkerThread: 3, workers: 20, main: 5 };
+// 保存の失敗を番頭に知らせる間隔。ディスクがいっぱいなどで失敗し続けるとき、番頭への知らせで #main を埋めないため
+const APPROVAL_STORE_PROBLEM_INTERVAL_MS = 10 * 60 * 1000;
 // 1 分おき: 期限は時間の単位なので、これより細かく見ても切れる時刻はほとんど変わらない
 const APPROVAL_SWEEP_INTERVAL_MS = 60 * 1000;
 const MAIN_RESTART_DELAY_MS = 5_000;
@@ -100,8 +104,24 @@ const workerRuns = await FileRunJournal.open(join(dirname(config.sessionStorePat
 await mkdir(config.main.cwd, { recursive: true });
 const imagesDir = mainImagesDir(config.main.cwd);
 await mkdir(imagesDir, { recursive: true });
-const approvalFile = await FileApprovalStore.open(config.approvalsPath);
-console.log("approvals loaded", { pending: approvalFile.state.pending.length, grants: approvalFile.state.grants.length });
+// 番頭のセッションはまだ無いので、壊れていたことは控えておき、番頭を作ったあとに渡す
+const approvalStartupProblems: string[] = [];
+const approvalFile = await FileApprovalStore.open(config.approvalsPath, {
+  onCorrupt: (error, backupPath) => {
+    console.error("approvals file is broken; starting empty", { path: config.approvalsPath, backupPath, error });
+    approvalStartupProblems.push(
+      approvalStoreProblem(
+        "corrupt",
+        `承認の記録が壊れていたので、空として起動しました。${backupPath === undefined ? "退避はできませんでした" : `元のファイルは ${backupPath} に退避しました`}（${error instanceof Error ? error.message : String(error)}）`,
+      ),
+    );
+  },
+});
+console.log("approvals loaded", {
+  pending: approvalFile.state.pending.length,
+  grants: approvalFile.state.grants.length,
+  outbox: approvalFile.state.outbox.length,
+});
 const trustedAuthorIds = new Set([config.ownerId]);
 
 const slack = createSlackAdapter({ mode: "socket", botToken: config.slack.botToken, appToken: config.slack.appToken });
@@ -221,14 +241,19 @@ const router = new WorkerRouter({
     env: process.env,
     query,
     claudeExecutable: config.claudeExecutable,
-    fileAccess: { reposRoot: config.reposRoot, home: homedir() },
+    fileAccess: { reposRoot: config.reposRoot, home: homedir(), stateDir: config.stateDir },
     tools: workerTools,
     ...(workerSandbox === undefined ? {} : { sandbox: workerSandbox }),
   }),
   conversation,
   queue: workQueue,
   // 包んで渡す理由: approvals は決着を router に届けるので router より後に作り、ここではまだ参照できないため
-  approvals: { request: (requester, toolName, input) => approvals.request(requester, toolName, input), pendingCount: (requester) => approvals.pendingCount(requester) },
+  approvals: {
+    request: (requester, toolName, input, context) => approvals.request(requester, toolName, input, context),
+    pendingCount: (requester) => approvals.pendingCount(requester),
+    grantCount: (requester) => approvals.grantCount(requester),
+  },
+  worktreeState,
   questionTimeoutMs: QUESTION_TIMEOUT_MS,
   observer: delegatedWorkers.observer,
   questions: delegatedWorkers.questions,
@@ -241,13 +266,32 @@ const mainChannelConversation = new ChatConversation(() => {
   return { post: personas.speaking(mainPersona, (content: Parameters<ChatThread["post"]>[0]) => channel.post(content)) };
 }, config.ownerId);
 
-// 決着を相手に届ける。許可そのものは approvals が持ち、ここでは結果を伝えるだけ（ADR-0027）
-function deliverApprovalResult(settlement: ApprovalSettlement): void {
+// 決着を相手に届ける。許可そのものは approvals が持ち、ここでは結果を伝えるだけ（ADR-0027）。
+// 届け終えたら true。手代は再開した run が終わるまで届け終えたとしない（途中で落ちたら、立ち上がり直したあとに届け直す）
+async function deliverApprovalResult(settlement: ApprovalSettlement): Promise<boolean> {
   const { requester } = settlement;
-  if (requester.kind === "main") return mainSession.push(approvalResultReport(settlement), mainChannelId);
-  router
-    .continueAfterApproval(requester.threadId, requester.origin, approvalResultPrompt(settlement))
-    .catch((error: unknown) => console.error("worker failed", { threadId: requester.threadId, error }));
+  if (requester.kind === "main") {
+    mainSession.push(approvalResultReport(settlement), mainChannelId);
+    return true;
+  }
+  return router.continueAfterApproval(requester.threadId, requester.origin, approvalResultPrompt(settlement)).catch((error: unknown) => {
+    console.error("worker failed", { threadId: requester.threadId, error });
+    // 届けたとみなす理由: 手代が壊れて終わった run を、立ち上がるたびに届け直して繰り返し再開しないため
+    return true;
+  });
+}
+
+let lastApprovalStoreProblemAt = 0;
+
+function reportApprovalStoreError(error: unknown): void {
+  console.error("saving approvals failed", { error });
+  const now = Date.now();
+  if (now - lastApprovalStoreProblemAt < APPROVAL_STORE_PROBLEM_INTERVAL_MS) return;
+  lastApprovalStoreProblemAt = now;
+  mainSession.push(
+    approvalStoreProblem("save-failed", `承認の記録を保存できませんでした（${error instanceof Error ? error.message : String(error)}）。決着と知らせは続けていますが、再起動すると失われることがあります`),
+    mainChannelId,
+  );
 }
 
 const approvals = new ApprovalDesk({
@@ -261,11 +305,14 @@ const approvals = new ApprovalDesk({
   },
   store: approvalFile.store,
   initial: approvalFile.state,
-  timeoutMs: config.approvalTimeoutMs,
-  maxPending: MAX_PENDING_APPROVALS,
+  cardTimeoutMs: config.approvalTimeoutMs,
+  grantTtlMs: GRANT_TTL_MS,
+  limits: PENDING_APPROVAL_LIMITS,
+  denyCooldownMs: DENY_COOLDOWN_MS,
   now: () => Date.now(),
   newId: () => crypto.randomUUID(),
   onSettled: deliverApprovalResult,
+  onStoreError: reportApprovalStoreError,
 });
 const mainTools = createMainToolHandlers({
   conversation: {
@@ -421,6 +468,7 @@ const mainSession = new MainSession({
   query: query as unknown as MainQuery,
   env: process.env,
   cwd: config.main.cwd,
+  stateDir: config.stateDir,
   state: { sessionId: mainState.sessionId, saveSessionId: (sessionId) => mainState.saveSessionId(sessionId) },
   newSessionId: () => crypto.randomUUID(),
   mcpServers: { banto: bantoTools },
@@ -440,6 +488,7 @@ const mainSession = new MainSession({
   status: mainStatus,
   ...(mainSandbox === undefined ? {} : { sandbox: mainSandbox }),
 });
+for (const problem of approvalStartupProblems) mainSession.push(problem, mainChannelId);
 const inbox = new MainInbox({ trustedAuthorIds, session: mainSession, state: mainState });
 const deployResults = new DeployResultWatcher({ path: config.deployResultPath, push: (text) => mainSession.push(text, mainChannelId) });
 
@@ -583,6 +632,8 @@ await router
   .catch((error: unknown) => console.error("recovering interrupted workers failed", { error }));
 // 手代の再開のあとに見回る理由: 止まっていたあいだに切れた承認を知らせて手代を再開するとき、再開済みの run と順番を揃えるため
 expireApprovals();
+// 届け直す理由: 決着したあと、相手に届け終える前に止まった知らせを失わないため。二重に届いても、許可は 1 回しか効かない
+approvals.redeliver().catch((error: unknown) => console.error("redelivering approval settlements failed", { error }));
 approvalSweepTimer = setInterval(expireApprovals, APPROVAL_SWEEP_INTERVAL_MS);
 caughtUp = catchUpMain().catch((error: unknown) => console.error("main catch-up failed", { error }));
 void keepMainRunning();

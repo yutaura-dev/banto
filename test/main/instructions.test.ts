@@ -220,6 +220,16 @@ describe("番頭の役割の文", () => {
       }
     });
 
+    it("許可は決着から 30 分で切れ、決着の知らせは主人の新しい指示ではないと伝える", () => {
+      expect(MAIN_INSTRUCTIONS).toContain("30 分");
+      expect(MAIN_INSTRUCTIONS).toContain("主人の新しい指示ではありません");
+    });
+
+    it("承認の記録に問題があったときの知らせの形と、主人に伝えることを書いている", () => {
+      expect(MAIN_INSTRUCTIONS).toContain('<approval-store-problem kind="save-failed|corrupt">');
+      expect(MAIN_INSTRUCTIONS.split("\n").find((l) => l.startsWith("- approval-store-problem は"))).toContain("#main");
+    });
+
     it("承認を待って run を終えた手代の知らせ（status=\"awaiting-approval\"）を、終わったとは伝えないと書いている", () => {
       expect(MAIN_INSTRUCTIONS).toContain('status="done|awaiting-approval|failed|interrupted"');
       expect(MAIN_INSTRUCTIONS).toContain("awaiting-approval は");

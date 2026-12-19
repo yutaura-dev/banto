@@ -15,10 +15,12 @@ export type WorkerConfig = {
   maxConcurrency: number;
   /** 手代が最後に動いてから、worktree を片付けるまでの長さ（ADR-0015） */
   worktreeIdleMs: number;
-  /** 承認のカードと、主人が出した許可の期限（ADR-0027） */
+  /** 承認のカードの期限。許可の期限は別に決着から 30 分（ADR-0027） */
   approvalTimeoutMs: number;
-  /** 決着していない承認のカードと許可の記録。再起動のあともボタンと許可を効かせるため（ADR-0027） */
+  /** 決着していない承認のカードと許可と、届け終えていない決着の記録。再起動のあともボタンと許可と知らせを効かせるため（ADR-0027） */
   approvalsPath: string;
+  /** banto の状態ファイルの置き場所。番頭と手代のファイルの道具から守る（ADR-0027） */
+  stateDir: string;
   sessionStorePath: string;
   worktreesRoot: string;
   main: { cwd: string; statePath: string };
@@ -89,6 +91,7 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
     worktreeIdleMs: parseWorktreeIdleDays(env.BANTO_WORKER_WORKTREE_IDLE_DAYS) * DAY_MS,
     approvalTimeoutMs: parseApprovalTimeoutMinutes(env.BANTO_APPROVAL_TIMEOUT_MINUTES) * MINUTE_MS,
     approvalsPath: join(stateDir(env), "approvals.json"),
+    stateDir: stateDir(env),
     sessionStorePath: join(stateDir(env), "worker-sessions.json"),
     worktreesRoot: join(stateDir(env), "worktrees"),
     // 番頭の作業ディレクトリをリポジトリの外の動かない場所に置く理由: セッションの記録は作業ディレクトリごとに保存され、同じ場所でないと再開できないため

@@ -66,6 +66,13 @@ describe("workerSandboxSettings", () => {
     expect(allowRead.filter((path) => path === "/home/someone/.bun")).toHaveLength(1);
   });
 
+  it("banto の状態ファイル（approvals.json など）は、ホームの下として隠したまま読めるようにしない", () => {
+    const approvals = "/home/someone/.local/state/banto/approvals.json";
+    expect(settings.filesystem.denyRead).toContain("/home/someone");
+    expect((settings.filesystem.allowRead ?? []).some((path) => approvals === path || approvals.startsWith(`${path}/`))).toBe(false);
+    expect(settings.filesystem.allowWrite.some((path) => approvals === path || approvals.startsWith(`${path}/`))).toBe(false);
+  });
+
   it("主人が足した読み込み先とドメインを、既定のものに加える", () => {
     const extended = workerSandboxSettings({ ...base, extraDomains: ["pypi.org"], extraReadPaths: ["/home/someone/.cargo"] });
     expect(extended.filesystem.allowRead).toContain("/home/someone/.cargo");

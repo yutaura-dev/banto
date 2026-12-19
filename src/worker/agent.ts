@@ -5,7 +5,7 @@ import { workerPermissionSettings, type SessionSettings, type WorkerFileAccessOp
 import type { WorkerRun } from "./plan";
 import { WORKER_INSTRUCTIONS } from "./instructions";
 import { ProgressTracker, type WorkerEvent } from "./progress";
-import { ASK_USER_QUESTION, OWNER_QUESTION_DENIAL, parseQuestions, unansweredMessage, type QuestionOutcome, type QuestionRequest } from "./question";
+import { ASK_USER_QUESTION, parseQuestions, unansweredMessage, type QuestionOutcome, type QuestionRequest } from "./question";
 
 export type ApprovalRequest = { id: string; toolName: string; input: Record<string, unknown> };
 
@@ -17,6 +17,8 @@ export type RunHooks = {
   requestApproval: (toolName: string, input: Record<string, unknown>) => Promise<PermissionDecision>;
   /** 相談を答える側に回す。回す先が無ければ undefined を返す。 */
   askQuestion: (request: QuestionRequest, signal: AbortSignal) => Promise<QuestionOutcome | undefined>;
+  /** 答える側に回せなかった相談を断る文。run を頼んだのが番頭か主人かで、質問の書き先が違う */
+  unroutedQuestionDenial: string;
 };
 
 export type WorkerOutcome = { ok: true; result: string } | { ok: false; error: string };
@@ -98,7 +100,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
           if (answer?.kind === "answered") return { behavior: "allow", updatedInput: { ...input, answers: answer.answers } };
           if (answer !== undefined) return { behavior: "deny", message: unansweredMessage(answer) };
           // 承認のカードにしない理由: カードでは許可か拒否しか選べず答えを渡せないうえ、許可しても答えの無いまま呼び直すだけになるため（ADR-0027）
-          return { behavior: "deny", message: OWNER_QUESTION_DENIAL };
+          return { behavior: "deny", message: hooks.unroutedQuestionDenial };
         },
       },
     });

@@ -29,6 +29,7 @@ describe("loadWorkerConfig", () => {
       worktreeIdleMs: 3 * 24 * 60 * 60 * 1000,
       approvalTimeoutMs: 24 * 60 * 60 * 1000,
       approvalsPath: "/home/someone/.local/state/banto/approvals.json",
+      stateDir: "/home/someone/.local/state/banto",
       sessionStorePath: "/home/someone/.local/state/banto/worker-sessions.json",
       worktreesRoot: "/home/someone/.local/state/banto/worktrees",
       main: {

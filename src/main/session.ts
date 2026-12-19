@@ -35,6 +35,8 @@ export type MainSessionDeps = {
   query: MainQuery;
   env: Record<string, string | undefined>;
   cwd: string;
+  /** banto の状態ファイルの置き場所。番頭に書き換えさせない（ADR-0027） */
+  stateDir: string;
   state: { sessionId: string | undefined; saveSessionId(sessionId: string): Promise<void> };
   newSessionId: () => string;
   mcpServers: Record<string, unknown>;
@@ -135,6 +137,10 @@ export class MainSession {
     }
   }
 
+  private permissionSettings() {
+    return mainPermissionSettings({ stateDir: this.deps.stateDir });
+  }
+
   private options(abortController: AbortController, resuming: string | undefined, sandbox: BashSandboxSettings | undefined): MainQueryOptions {
     return {
       cwd: this.deps.cwd,
@@ -145,7 +151,7 @@ export class MainSession {
       permissionMode: "auto",
       settingSources: ["user", "project"],
       // 番頭も .env*.local を読まない理由: 番頭は手代の報告など外から届く文も読むので、値を読めると誘導されて漏らす経路になるため（ADR-0019）
-      settings: sandbox === undefined ? mainPermissionSettings() : { ...mainPermissionSettings(), sandbox },
+      settings: sandbox === undefined ? this.permissionSettings() : { ...this.permissionSettings(), sandbox },
       ...(resuming === undefined ? { sessionId: this.deps.newSessionId() } : { resume: resuming }),
       ...(this.deps.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: this.deps.claudeExecutable }),
       mcpServers: this.deps.mcpServers,
