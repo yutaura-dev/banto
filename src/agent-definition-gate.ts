@@ -528,7 +528,8 @@ export class DefinitionGate {
     const kind = this.state.kind === "ok" || this.state.kind === "fresh" ? "corrupt" : this.state.kind;
     const hash = createHash("sha256").update(JSON.stringify([kind, degraded])).digest("hex");
     const last = await this.deps.noticeWindow?.read().catch(() => undefined);
-    if (last?.hash === hash && this.now() - last.at < DEGRADED_REMIND_MS) return;
+    // 今より先の時刻は退ける: 書き換えられた値で、劣化の知らせを黙らせられないようにするため
+    if (last?.hash === hash && last.at <= this.now() && this.now() - last.at < DEGRADED_REMIND_MS) return;
     const fields = degraded.map(([id, keys]) => `- ${this.deps.labels[id]}: ${keys.join(", ")}`).join("\n");
     const minimum = "最低限の値（チーフは話す・答えるだけ、担当は道具もリポジトリも無し）";
     const text = (() => {

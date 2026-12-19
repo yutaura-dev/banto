@@ -261,6 +261,13 @@ describe("watchUnreadableRecord", () => {
     expect(restarts()).toBe(1);
   });
 
+  it("回復の時刻が今より先なら、書き換えられた値として退け、立ち上げ直しを止めない", async () => {
+    const { deps, restarts } = watch(["ok"], { readLastRecovery: async () => 10 * HOUR + 10 * MINUTE });
+
+    expect(await watchUnreadableRecord(deps)).toBe("restarted");
+    expect(restarts()).toBe(1);
+  });
+
   it("止めている最中は、読み直しをやめる", async () => {
     const { deps, restarts } = watch(["ok"], { stopping: () => true });
 

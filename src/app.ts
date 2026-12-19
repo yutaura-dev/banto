@@ -183,6 +183,8 @@ function mainStateLocations(): MainStateLocations {
       // unit が %h で決め打ちしている env ファイルと bun の置き場
       join(home, ".config", "banto"),
       join(home, ".local", "state", "banto", "tools"),
+      // 回復の時刻と劣化の知らせの窓。書き換えられると、回復の立ち上げ直しを止めたり、劣化の知らせを黙らせたりできるため
+      ...(env.XDG_RUNTIME_DIR ? [join(env.XDG_RUNTIME_DIR, "banto")] : []),
     ],
     reposRoot: config.reposRoot,
     mainCwd: config.main.cwd,

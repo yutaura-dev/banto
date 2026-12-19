@@ -245,7 +245,8 @@ export async function watchUnreadableRecord(deps: UnreadableWatchDeps): Promise<
       await deps.notify(NO_RUNTIME_DIR_TEXT);
       return "unrecorded";
     }
-    if (last !== undefined && deps.now() - last < RECOVERY_COOLDOWN_MS) {
+    // 今より先の時刻は退ける: 書き換えられた値で、回復の立ち上げ直しを止められないようにするため
+    if (last !== undefined && last <= deps.now() && deps.now() - last < RECOVERY_COOLDOWN_MS) {
       await deps.notify(FLAPPING_TEXT);
       return "flapping";
     }

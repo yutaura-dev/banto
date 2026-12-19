@@ -720,6 +720,20 @@ describe("劣化したまま黙らない（記録が壊れたあと）", () => {
     expect(await readFile(storePath, "utf8")).toBe("{ broken");
   });
 
+  it("知らせを抑える窓の時刻が今より先なら、書き換えられた値として退けて知らせる", async () => {
+    await writeFile(storePath, "{ broken");
+    const first = setup({ outcome: { kind: "expired" } });
+    first.deps.now = () => 0;
+    await (await DefinitionGate.open(first.deps)).review();
+    noticeWindow = { hash: noticeWindow?.hash ?? "", at: 100 * 60 * 60 * 1000 };
+    const second = setup({ outcome: { kind: "expired" } });
+    second.deps.now = () => 60 * 60 * 1000;
+
+    await (await DefinitionGate.open(second.deps)).review();
+
+    expect(second.notices.some((notice) => notice.text.includes("壊れていた"))).toBe(true);
+  });
+
   it("知らせを抑える窓を置けないときは、立ち上がるたびに知らせる", async () => {
     await writeFile(storePath, "{ broken");
     const first = setup({ outcome: { kind: "expired" } });
