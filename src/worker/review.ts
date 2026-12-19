@@ -101,8 +101,9 @@ export const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
   // banto の決まりのレビューの skill（ADR-0030）。変えると、banto 自身の PR を何で確かめるかが変わるため
   /^review-skills\//,
   /^src\/main\/worker-reports\.ts$/,
-  // 無害化とエスケープ
+  // 無害化とエスケープ、担当に渡すターンの出どころ（ADR-0031）
   /^src\/worker\/question\.ts$/,
+  /^src\/worker\/turn\.ts$/,
   /^src\/main\/prompt\.ts$/,
   // 信頼と承認（手代と番頭のセッションの権限・環境変数・作業場所）
   /^src\/worker\/(?:accept|approval|target|workspace|file-access|env|env-keys|agent)\.ts$/,

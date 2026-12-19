@@ -86,7 +86,7 @@ const NIXOS_SWITCH_JOURNAL_LINES = 40;
 // 番頭の様子を書き換える間隔。chat.update は Tier 3（毎分 50 回ほど）なので、それより十分に少なくする
 const MAIN_STATUS_INTERVAL_MS = 3_000;
 /**
- * 担当を止める時間の区切り（ADR-0031）。子の片付けと合わせて 1 分に収め、TimeoutStopSec（90 秒）より短くする。
+ * 担当を止める時間の区切り（ADR-0032）。子の片付けと合わせて 1 分に収め、TimeoutStopSec（90 秒）より短くする。
  * 30 秒: 承認や相談を取り消された担当が短い報告を書き終えられる長さ。止めた担当は再開するので run の最後までは待たない。
  * 15 秒: SDK が中断のあと約 2 秒で SIGTERM、さらに 5 秒で SIGKILL を送り終える長さ
  */

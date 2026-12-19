@@ -1,4 +1,4 @@
-/** 担当を止める時間の区切り（ADR-0031） */
+/** 担当を止める時間の区切り（ADR-0032） */
 export type ShutdownTimings = {
   /** 止め始めてから、動いている担当が自分で終わるのを待つ時間 */
   drainMs: number;

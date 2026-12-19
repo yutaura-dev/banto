@@ -1,6 +1,6 @@
 > **Stability**: 🌊 living
 > **最終更新**: 2026-12-19
-> **直近の変更 ADR**: [ADR-0031](decisions/0031-stop-workers-within-a-minute.md)
+> **直近の変更 ADR**: [ADR-0032](decisions/0032-stop-workers-within-a-minute.md)
 >
 > **呼び名**: ADR-0029 から、番頭を「チーフ」、手代を「担当」と呼ぶ。今後の文書は新しい呼び名を使う。この文書と ADR-0028 までの文書の「番頭」は「チーフ」、「手代」は「担当」と読み替える
 
@@ -90,7 +90,8 @@
 - [ADR-0028: 番頭が、自分の頼んだ手代のスレッドを continue で続けさせる](decisions/0028-main-continues-delegated-worker.md)
 - [ADR-0029: 役の呼び名をチーフ・担当に変え、人格を状態ディレクトリのファイルで差し替える](decisions/0029-persona-files-and-new-role-names.md)
 - [ADR-0030: banto 自身の PR は、動いているリリースにある banto の決まりの skill でもレビューする](decisions/0030-banto-rules-review-from-running-release.md)
-- [ADR-0031: banto を止めるとき、担当を 1 分以内に中断して子のプロセスまで止める](decisions/0031-stop-workers-within-a-minute.md)
+- [ADR-0031: 担当に渡すターンを、主人・チーフ・banto の知らせで構造から分ける](decisions/0031-separate-turn-sources-for-worker.md)
+- [ADR-0032: banto を止めるとき、担当を 1 分以内に中断して子のプロセスまで止める](decisions/0032-stop-workers-within-a-minute.md)
 
 ## 外部依存
 
@@ -113,7 +114,7 @@
   - 番頭と手代は `.env*.local` を読めない（Read と Edit の deny ルール）。手代は key の一覧と値が空かどうかだけを `mcp__banto__env_keys` で確かめられる。値は返さず、worktree と元の checkout の中のファイルに限る
   - Bash は、`BANTO_BASH_SANDBOX=on` のときだけ Claude Code の sandbox（bubblewrap）で動く。既定は off で、そのあいだは `cat` や `head` のように Claude Code が読み解ける形だけが deny ルールで止まり、`python3` や `grep -r` で `.env*.local` を読むこと、worktree の外を読み書きすることは、分類器と役割の文に頼る（ADR-0019）
   - sandbox は番頭と手代で別々の設定を Agent SDK の `settings.sandbox` で渡す（`src/worker/bash-sandbox.ts`。ADR-0021）。手代の Bash は worktree（と元の checkout の `.git`、bun のキャッシュ、一時の場所）にだけ書け、ホームの下では作業場所・worktree・skill と plugin・git と gh の設定などだけを読める。番頭の Bash は作業ディレクトリ（画像の置き場を含む）と checkout の `.git` などにだけ書け、読み込みは広いまま。どちらも `.env*.local` の実際のパス（とよく作られる名前）と、番頭は `~/.config/banto` を読めない。ネットワークは許可ドメイン（GitHub と npm のレジストリ。env で足せる）の外を、auto の分類器がコマンドごとに審査する
-- **可用性**: 常駐プロセスは落ちても自動で再起動する（`Restart=always`）。止めるときは動いている担当を 30 秒待ち、終わらない担当は query を中断して 15 秒待ち、最後に banto の子孫のプロセスを止める。止め終えるまでは約 50 秒が上限で、unit の `TimeoutStopSec` はそれより長い 90 秒（`src/shutdown.ts`、`src/process-tree.ts`。ADR-0031）。中断した担当は、立ち上がり直したあとに再開する（ADR-0018）。再起動しても、スレッドとセッションの対応は失わない
+- **可用性**: 常駐プロセスは落ちても自動で再起動する（`Restart=always`）。止めるときは動いている担当を 30 秒待ち、終わらない担当は query を中断して 15 秒待ち、最後に banto の子孫のプロセスを止める。止め終えるまでは約 50 秒が上限で、unit の `TimeoutStopSec` はそれより長い 90 秒（`src/shutdown.ts`、`src/process-tree.ts`。ADR-0032）。中断した担当は、立ち上がり直したあとに再開する（ADR-0018）。再起動しても、スレッドとセッションの対応は失わない
 - **コスト**: 同時に動く手代の数に上限を設ける（`BANTO_WORKER_MAX_CONCURRENCY`。既定 3）
 
 ## テスト戦略
