@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { chmod, lstat, mkdir, readdir, readFile, readlink, realpath, rename, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { bareRepo, LOCAL_GIT_TIMEOUT_MS, type Git } from "../git";
+import { bareRepo, LOCAL_GIT_TIMEOUT_MS, NETWORK_GIT_TIMEOUT_MS, type Git } from "../git";
 import { errorMessage } from "./error-message";
 import { GH_TIMEOUT_MS } from "./pull-request";
 import { brokenMirrorReason, createMirror, githubOriginUrl, MISSING_MIRROR, onReviewMirror, removeAbandonedCreations, removeInterruptedFetchLeftovers } from "./review-mirror";
@@ -41,6 +41,11 @@ const UNSUPPORTED_MODE = "unsupported";
 const SHOWN_PATHS = 10;
 const REPO_SEGMENT = /^[A-Za-z0-9_.-]+$/;
 const BRANCH_NAME = /^[A-Za-z0-9._/-]+$/;
+// 比べる項目の数と、1 つのファイルの大きさの上限。超えるものは、走査を期限の中に収めるため、違うものとして扱う
+const MAX_COMPARED_ENTRIES = 20_000;
+const MAX_CONFIG_FILE_BYTES = 8 * 1024 * 1024;
+// 作業場所の外でも、手代が書けず中身の変わらない場所。nix の build の結果（./result）や direnv がここを指す
+const READ_ONLY_STORES = ["/nix/store/"];
 
 /**
  * Claude Code がプロジェクト設定として読むパスか。リポジトリの根からの / 区切りの相対パスで渡す。
@@ -89,7 +94,8 @@ export function createProjectConfigGuard(options: ProjectConfigGuardOptions): (c
     }
     let differing: Difference[];
     try {
-      differing = diffProjectConfig(trusted.entries, await readWorktreeConfig(cwd, Date.now() + (options.walkTimeoutMs ?? WALK_TIMEOUT_MS)));
+      const deadline = Date.now() + (options.walkTimeoutMs ?? WALK_TIMEOUT_MS);
+      differing = diffProjectConfig(trusted.entries, await readWorktreeConfig(cwd, deadline, trackedDirectories(trusted.entries)));
     } catch (error) {
       log("unverified", { commit: trusted.commit, reason: errorMessage(error) });
       return { ok: false, error: `作業場所のプロジェクト設定を読み切れなかったので、手代を起動しませんでした: ${errorMessage(error)}` };
@@ -106,8 +112,11 @@ type Difference = { path: string; kind: "worktree-only" | "default-only" | "chan
 
 const DIFFERENCE_LABEL: Record<Difference["kind"], string> = { "worktree-only": "作業場所にだけある", "default-only": "既定のブランチにだけある", changed: "中身が違う" };
 
+/** 作り直してやり直しても同じ結果になる失敗 */
+class NotRetriedError extends Error {}
+
 /** GitHub の既定のブランチが、最初に確かめたときのブランチから変わった */
-class DefaultBranchChangedError extends Error {}
+class DefaultBranchChangedError extends NotRetriedError {}
 
 function mismatchMessage(name: string, trusted: TrustedTree, differing: Difference[]): string {
   // JSON の文字列にする理由: パスは手代が決められ、改行や記号でスレッドや番頭への文を崩しうるため
@@ -141,7 +150,7 @@ async function trustedDefaultTree(options: ProjectConfigGuardOptions, org: strin
     try {
       return await syncAndList(options.git, mirror, url, false);
     } catch (error) {
-      if (error instanceof DefaultBranchChangedError) throw error;
+      if (error instanceof NotRetriedError) throw error;
       // 1 度だけ作り直してやり直す理由: この mirror は浅く中身も持たないので作り直しは安く、止まった取得が残した lock や
       // 壊れた shallow で、そのリポジトリの手代がずっと起動できなくなるのを避けるため。一時的なネットワークの失敗もここで取り直す
       console.warn("config mirror: retrying with a fresh mirror", { mirror, reason: errorMessage(error) });
@@ -161,16 +170,22 @@ async function syncAndList(git: Git, mirror: string, url: string, fresh: boolean
   }
   await removeInterruptedFetchLeftovers(mirror);
   const branch = await defaultBranch(git, mirror, local);
-  await checkPinnedBranch(mirror, branch);
+  await checkPinnedBranch(mirror, branch).catch((error: unknown) => {
+    if (error instanceof NotRetriedError) throw error;
+    throw new NotRetriedError(`既定のブランチの固定を読み書きできませんでした: ${errorMessage(error)}`);
+  });
   // 名前を付けて取る理由: 確かめた名前のブランチを取り、名前を確かめたあとで GitHub の HEAD が変わっても、確かめていないブランチを取らないため。
   // --depth=1 と --filter=blob:none にする理由: 比べるのは木に書かれた blob の SHA だけで、履歴も中身も要らないため。
   // 大きなリポジトリでも、手代を起動するたびに待たせる時間を短くする
   await git(
     ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-gc", "--no-auto-maintenance", "--depth=1", "--filter=blob:none", "origin", `+refs/heads/${branch}:${DEFAULT_REF}`],
-    { ...local, timeout: GH_TIMEOUT_MS },
+    { ...local, timeout: NETWORK_GIT_TIMEOUT_MS },
   );
   const commit = (await git(["rev-parse", "--verify", `${DEFAULT_REF}^{commit}`], local)).trim();
-  return { branch, commit, entries: await listTree(git, local, commit) };
+  const entries = await listTree(git, local, commit).catch((error: unknown) => {
+    throw new NotRetriedError(`既定のブランチの木を読めませんでした: ${errorMessage(error)}`);
+  });
+  return { branch, commit, entries };
 }
 
 // origin/HEAD を見ない理由: 手代が書ける checkout の refs/remotes/origin/HEAD ではなく、GitHub に既定のブランチを尋ねるため
@@ -231,7 +246,20 @@ async function listTree(git: Git, local: Parameters<Git>[1], commit: string): Pr
  */
 type WorktreeConfig = { entries: Map<string, Entry>; followed: Set<string>; escaping: string[] };
 
-async function readWorktreeConfig(cwd: string, deadline: number): Promise<WorktreeConfig> {
+/** 既定のブランチの木にあるディレクトリ。. で始まるディレクトリは、ここにあるものだけを辿る */
+function trackedDirectories(entries: ReadonlyMap<string, Entry>): Set<string> {
+  const dirs = new Set<string>();
+  for (const path of entries.keys()) {
+    for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) dirs.add(path.slice(0, slash));
+  }
+  return dirs;
+}
+
+function checkDeadline(deadline: number): void {
+  if (Date.now() >= deadline) throw new Error("作業場所の走査が期限までに終わりませんでした");
+}
+
+async function readWorktreeConfig(cwd: string, deadline: number, trackedDirs: ReadonlySet<string>): Promise<WorktreeConfig> {
   const root = await realpath(cwd);
   const config: WorktreeConfig = { entries: new Map(), followed: new Set(), escaping: [] };
   const links: string[] = [];
@@ -240,6 +268,7 @@ async function readWorktreeConfig(cwd: string, deadline: number): Promise<Worktr
     return path === "" || path.startsWith("..") || isAbsolute(path) ? undefined : path;
   };
   const record = async (path: string): Promise<void> => {
+    if (config.entries.size >= MAX_COMPARED_ENTRIES) throw new Error(`比べる設定のファイルが ${MAX_COMPARED_ENTRIES} 件を超えました`);
     const entry = await entryOf(join(root, path));
     config.entries.set(path, entry);
     if (entry.mode === SYMLINK_MODE) links.push(path);
@@ -248,13 +277,15 @@ async function readWorktreeConfig(cwd: string, deadline: number): Promise<Worktr
     if (isProjectConfigPath(path)) return record(path);
     if (isLink && (await linksToUnwalkedDirectory(root, path, inside))) config.escaping.push(path);
   };
-  await walk(root, "", false, visit, deadline);
-  for (let link = links.shift(); link !== undefined; link = links.shift()) {
+  await walk(root, "", { everything: false, trackedDirs }, visit, deadline);
+  for (let index = 0; index < links.length; index++) {
+    checkDeadline(deadline);
+    const link = links[index] ?? "";
     const hop = await nextHop(root, link);
     // 行き先の無い symlink は、Claude Code も読めないので、symlink そのものだけを比べる
     if (hop === undefined) continue;
-    const target = inside(hop);
-    if (target === undefined) {
+    const target = hop === UNRESOLVABLE ? undefined : inside(hop);
+    if (hop === UNRESOLVABLE || target === undefined) {
       config.escaping.push(link);
       continue;
     }
@@ -262,19 +293,25 @@ async function readWorktreeConfig(cwd: string, deadline: number): Promise<Worktr
     config.followed.add(target);
     const stats = await lstat(hop).catch(() => undefined);
     if (stats === undefined) continue;
-    if (stats.isDirectory()) await walk(root, target, true, (path) => record(path), deadline);
+    if (stats.isDirectory()) await walk(root, target, { everything: true, trackedDirs }, (path) => record(path), deadline);
     else await record(target);
   }
   return config;
 }
 
+const UNRESOLVABLE = Symbol("unresolvable");
+
 /**
- * symlink の一段先を返す。途中のディレクトリは解決し、最後の名前は解決しない。行き先のディレクトリが無ければ undefined。
+ * symlink の一段先を返す。途中に .. を含み、字面で行き先を決められないときは UNRESOLVABLE。途中のディレクトリは解決し、最後の名前は解決しない。行き先のディレクトリが無ければ undefined。
  * 一段ずつにする理由: 最後まで解決すると、途中の symlink（CLAUDE.md → AGENTS.md → 別のファイル）を比べずに飛ばしてしまうため
  */
-async function nextHop(root: string, link: string): Promise<string | undefined> {
+async function nextHop(root: string, link: string): Promise<string | typeof UNRESOLVABLE | undefined> {
   const absolute = join(root, link);
-  const pointed = resolve(dirname(absolute), await readlink(absolute));
+  const text = await readlink(absolute);
+  // 途中の .. を字面で畳まない理由: その手前の名前が symlink なら、OS は行き先の親へ戻るので、字面の行き先と実際に読む場所がずれるため
+  const parts = text.split("/");
+  if (parts.some((part, index) => part === ".." && parts.slice(0, index).some((before) => before !== ".." && before !== "" && before !== "."))) return UNRESOLVABLE;
+  const pointed = resolve(dirname(absolute), text);
   const parent = await realpath(dirname(pointed)).catch(() => undefined);
   return parent === undefined ? undefined : join(parent, basename(pointed));
 }
@@ -282,7 +319,7 @@ async function nextHop(root: string, link: string): Promise<string | undefined> 
 /** 設定でない symlink が、走査しないディレクトリ（作業場所の外、node_modules や .git の下）を指すか */
 async function linksToUnwalkedDirectory(root: string, link: string, inside: (absolute: string) => string | undefined): Promise<boolean> {
   const resolved = await realpath(join(root, link)).catch(() => undefined);
-  if (resolved === undefined) return false;
+  if (resolved === undefined || READ_ONLY_STORES.some((store) => resolved.startsWith(store))) return false;
   const isDirectory = await lstat(resolved).then((stats) => stats.isDirectory(), () => false);
   if (!isDirectory) return false;
   const target = inside(resolved);
@@ -291,17 +328,19 @@ async function linksToUnwalkedDirectory(root: string, link: string, inside: (abs
 
 /**
  * dir の下のファイルと symlink を、root からの相対パスで visit に渡す。.git は辿らない。symlink の先は辿らない。
- * everything でなければ、.claude の外の node_modules も辿らない（isProjectConfigPath と同じ線引き）。deadline を過ぎたら投げる
+ * everything でなければ、.claude の外の node_modules（isProjectConfigPath と同じ線引き）と、既定のブランチに無い . で始まるディレクトリも辿らない。
+ * 既定のブランチに無い . で始まるディレクトリを辿らない理由: .venv や .direnv のように道具が作る大きなディレクトリで、走査が期限を超えたり、
+ * 道具の中身の CLAUDE.md で手代が起動できなくなったりするため。deadline を過ぎたら投げる
  */
 async function walk(
   root: string,
   dir: string,
-  everything: boolean,
+  scope: { everything: boolean; trackedDirs: ReadonlySet<string> },
   visit: (path: string, isLink: boolean) => Promise<void>,
   deadline: number,
   insideClaude = false,
 ): Promise<void> {
-  if (Date.now() > deadline) throw new Error("作業場所の走査が期限までに終わりませんでした");
+  checkDeadline(deadline);
   let entries;
   try {
     entries = await readdir(join(root, dir), { withFileTypes: true });
@@ -310,6 +349,7 @@ async function walk(
     throw error;
   }
   for (const entry of entries) {
+    checkDeadline(deadline);
     const path = dir === "" ? entry.name : `${dir}/${entry.name}`;
     if (!entry.isDirectory()) {
       await visit(path, entry.isSymbolicLink());
@@ -317,8 +357,8 @@ async function walk(
     }
     if (entry.name === ".git") continue;
     const inside = insideClaude || entry.name === ".claude";
-    if (!everything && !inside && skippedDirectory(entry.name)) continue;
-    await walk(root, path, everything, visit, deadline, inside);
+    if (!scope.everything && !inside && (skippedDirectory(entry.name) || (entry.name.startsWith(".") && !scope.trackedDirs.has(path)))) continue;
+    await walk(root, path, scope, visit, deadline, inside);
   }
 }
 
@@ -328,7 +368,7 @@ async function entryOf(path: string): Promise<Entry> {
   if (stats.isSymbolicLink()) return { mode: SYMLINK_MODE, oid: blobOid(await readlink(path, { encoding: "buffer" })) };
   // hardlink を一致させない理由: 作業場所の外のファイルとつながっていると、確かめたあとに外から中身を書き換えられるため。
   // git の checkout が作るファイルは hardlink にならない
-  if (!stats.isFile() || stats.nlink > 1) return { mode: UNSUPPORTED_MODE, oid: "" };
+  if (!stats.isFile() || stats.nlink > 1 || stats.size > MAX_CONFIG_FILE_BYTES) return { mode: UNSUPPORTED_MODE, oid: "" };
   // git は実行の権限を所有者の x で決める
   return { mode: stats.mode & 0o100 ? "100755" : "100644", oid: blobOid(await readFile(path)) };
 }

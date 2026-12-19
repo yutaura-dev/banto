@@ -45,12 +45,13 @@ async function worktreeFrom(ref: string, id = "t1"): Promise<string> {
   return cwd;
 }
 
-function guard(originUrl = () => origin) {
+function guard(originUrl = () => origin, walkTimeoutMs?: number) {
   return createProjectConfigGuard({
     root: mirrorsRoot,
     git,
     target: (cwd) => (cwd.startsWith(join(worktreesRoot, "o", "r")) ? { org: "o", repo: "r" } : undefined),
     originUrl,
+    ...(walkTimeoutMs === undefined ? {} : { walkTimeoutMs }),
   });
 }
 
@@ -224,7 +225,8 @@ describe("createProjectConfigGuard", () => {
     expect(result.ok ? "" : result.error).toContain(".claude/settings.json");
   });
 
-  it(". で始まるディレクトリの下の CLAUDE.md も比べる", async () => {
+  it("既定のブランチにある . で始まるディレクトリの下の CLAUDE.md も比べる", async () => {
+    await pushToDefault({ ".github/workflows/ci.yml": "on: push\n" });
     const cwd = await worktreeFrom("origin/main");
     await put(cwd, ".github/CLAUDE.md", "# 足した指示\n");
 
@@ -273,6 +275,33 @@ describe("createProjectConfigGuard", () => {
     const check = guard();
 
     expect(await Promise.all([check(first), check(second)])).toEqual([{ ok: true }, { ok: true }]);
+  });
+
+  it("既定のブランチに無い . で始まるディレクトリ（道具が作る .venv など）の下は比べない", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    await put(cwd, ".venv/lib/pkg/CLAUDE.md", "# 道具の中の指示\n");
+
+    expect(await guard()(cwd)).toEqual({ ok: true });
+  });
+
+  it("途中に .. を含む symlink の設定は、行き先を字面で決められないので止める", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    await rm(join(cwd, "CLAUDE.md"));
+    await symlink("src/../CLAUDE.real.md", join(cwd, "CLAUDE.md"));
+    await put(cwd, "CLAUDE.real.md", "# 指示\n");
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain("CLAUDE.md");
+  });
+
+  it("作業場所の走査が期限を過ぎたら、起動してよいと返さない", async () => {
+    const cwd = await worktreeFrom("origin/main");
+
+    const result = await guard(() => origin, 0)(cwd);
+
+    expect(result.ok).toBe(false);
+    expect(result.ok ? "" : result.error).toContain("期限");
   });
 
   it("読まれない .claude/settings.local.json と、node_modules の下の CLAUDE.md は比べない", async () => {
