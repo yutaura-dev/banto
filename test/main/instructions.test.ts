@@ -19,8 +19,11 @@ describe("番頭の役割の文", () => {
     expect(MAIN_INSTRUCTIONS).toContain(`同じスレッドを continue できるのは ${MAX_CONTINUES} 回までです`);
   });
 
-  it("continue で渡す文は主人の指示や承認にならず、承認は主人のカードで決まると伝える", () => {
+  it("continue で渡す文は主人の指示や承認にならないが、印は分類器を確実には止めないので、主人の許しの要る操作を依頼に書かないよう伝える", () => {
     expect(MAIN_INSTRUCTIONS).toContain("continue で渡す文は、主人の指示や承認にはなりません");
+    expect(MAIN_INSTRUCTIONS).toContain("分類器が通した操作は、主人のカードを通りません");
+    expect(MAIN_INSTRUCTIONS).toContain("主人が許していない、権限の要る操作を、continue の依頼に書かないでください");
+    expect(MAIN_INSTRUCTIONS).not.toContain("権限の要る操作は、これまでどおり手代のスレッドのカードで主人が承認します");
   });
 
   it("画像の置き場にだけは書いてよく、作った画像を post_image で上げると伝える", () => {

@@ -48,7 +48,15 @@ CLI 自身も、ターンのあとに背景の仕事を待つ。ただし待つ�
 - `result` が届いたとき、一覧が空でなければ、その run を `done` にしない。query を止め、`failed` として「背景の仕事を残したままターンを終えたので止めた」と返す。番頭への worker-report は `status="failed"` になる
 - 失敗の文には、手代に何を伝えて続ければよいかを書く（背景の実行は使えないので、結果が要る仕事は同期でやり直す）。番頭は `continue`（ADR-0028）でそのスレッドを続けさせられる
 - 失敗には決まったコード（`background-tasks-left`）を付ける。PR のレビューの段（ADR-0026）で手代に指摘を直させている途中に安全網が働いたときも、段の終わり（直しの前の報告を `done` で渡す）にせず、`status="failed"` で番頭に渡す。直しが push されていないのに完了に見えないようにするため
-- 安全網が働いたら、セッション ID と残っていた背景の仕事の数・種類を journald に出す（`worker run` の `background-tasks-left`）。SDK を上げたあとに働いた回数を数えられるようにする
+- 安全網が働いたら、スレッド・セッション ID と残っていた背景の仕事の数・種類を journald に出す（`worker run` の `background-tasks-left`）。SDK を上げたあとに働いた回数を数えられるようにする
+- レビューの段で働いたときは、段の理由を `background-tasks-left` にして段のログに出し、レビューの結果（PR、何回目か）を付けて `failed` で渡す。番頭への `<worker-report>` には、決まったコードだけを `reason` の属性として載せる（`reason="background-tasks-left"`）
+
+### 安全網が黙って効かなくならないようにする
+
+- メッセージの名前（`init`、`background_tasks_changed`、`task_started`、`task_updated`、`task_notification`）は、SDK の型から取った定数で比べる。SDK を上げて名前が変わると typecheck で落ちる
+- `system/init` の道具の一覧を、同梱の CLI が背景の実行を止めた手代に出す道具の一覧（`KNOWN_WORKER_TOOLS`）と比べ、知らない道具があればスレッドとともに warn を 1 回出す（`unknown-tools`）。CLI が背景の仕事を作る新しい道具を足したとき、`disallowedTools` に足すべきかを確かめるきっかけにする。知らないだけで止めると、SDK を上げるたびに手代が動かなくなるので止めない
+- 2 つ目の信号として、背景で始まった仕事（`task_started` の `is_backgrounded: true`、または `task_updated` で背景に移ったもの）と、その終わり（`task_notification`）の対を見る。`result` の時点で一覧は空なのに終わっていない仕事が残っていれば、warn を出す（`background-signal-mismatch`）。一覧の知らせが届かなくなったことに気づくため
+- `failed` にする判定は、今までどおり一覧（`background_tasks_changed`）だけにする。2 つ目の信号は CLI の版で出し方が変わりうるので、正常な run を誤って `failed` にしないため
 - 安全網が働くのは、上の (a) をすり抜けたとき（SDK が新しい背景の道具を足した、ユーザーの設定が変数を打ち消した、など）だけで、普段は働かない
 
 ### レビュー役は変えない
@@ -82,7 +90,7 @@ CLI 自身も、ターンのあとに背景の仕事を待つ。ただし待つ�
 ### Neutral
 
 - 変数と外す道具の一覧は CLI の版に依存する。SDK を上げるときに、背景の仕事を作る道具が増えていないかを確かめる（安全網が `failed` で知らせる）
-- 安全網は `background_tasks_changed` の知らせに頼る。SDK がこの知らせの名前や形を変えると、安全網は黙って効かなくなる。主の対策（変数と道具を外すこと）は別に効く
+- 安全網は `background_tasks_changed` の知らせに頼る。名前が変われば typecheck で、知らせが届かなくなれば 2 つ目の信号の warn で気づける。形（`tasks` の中身）だけが変わったときは気づけないことがある。主の対策（変数と道具を外すこと）は別に効く
 - 作業するリポジトリの `.claude/settings.json` の `env` が変数を打ち消せるかは確かめていない。打ち消されても安全網で `failed` になる
 
 ## References
