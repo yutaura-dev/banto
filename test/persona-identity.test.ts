@@ -45,7 +45,7 @@ describe("iconKey", () => {
 
 describe("findIdentityConflict", () => {
   const reserved: ReservedName[] = [
-    { label: "主人の表示名", name: "Yuta" },
+    { label: "主人の表示名", name: "OwnerName" },
     { label: "banto の app の名前", name: "banto" },
   ];
 
@@ -61,7 +61,7 @@ describe("findIdentityConflict", () => {
 
   it("主人の表示名や app の名前と重なれば、その相手を返す", () => {
     const other = { label: "担当", persona: { name: "蒙恬", iconEmoji: ":b:" } };
-    expect(findIdentityConflict({ name: "ｙｕｔａ", iconEmoji: ":a:" }, other, reserved)).toBe("主人の表示名");
+    expect(findIdentityConflict({ name: "ｏｗｎｅｒｎａｍｅ", iconEmoji: ":a:" }, other, reserved)).toBe("主人の表示名");
     expect(findIdentityConflict({ name: "BANTO", iconEmoji: ":a:" }, other, reserved)).toBe("banto の app の名前");
   });
 
@@ -101,7 +101,7 @@ describe("PersonaFiles が名前とアイコンの変更を主人のカードに
       onChange: (_role, persona) => void changes.push(persona),
       onReject: (_role, rejection) => void rejections.push(rejection),
       identity: {
-        reservedNames: options.reserved ?? (async () => [{ label: "主人の表示名", name: "Yuta" }]),
+        reservedNames: options.reserved ?? (async () => [{ label: "主人の表示名", name: "OwnerName" }]),
         ask: (role, change) =>
           options.autoAllow === true
             ? Promise.resolve({ kind: "allow", by: "owner" })
@@ -323,7 +323,7 @@ describe("PersonaFiles が名前とアイコンの変更を主人のカードに
 
   it("主人の表示名や app の名前と重なれば断る", async () => {
     await approveBoth();
-    await writeFile(join(dir, "developer.md"), personaFile("ＹＵＴＡ", ":dev:"));
+    await writeFile(join(dir, "developer.md"), personaFile("ＯＷＮＥＲＮＡＭＥ", ":dev:"));
     const { files, asks, rejections } = open();
 
     await files.get("developer");
