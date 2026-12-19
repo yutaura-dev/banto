@@ -11,6 +11,7 @@ import {
   missingSandboxCommands,
   sandboxUnavailableMessage,
   workerSandboxSettings,
+  workerSecretEnvRoots,
 } from "../../src/worker/bash-sandbox";
 
 describe("workerSandboxSettings", () => {
@@ -193,6 +194,73 @@ describe("findSecretEnvFiles", () => {
 
   it("無い根は飛ばす", async () => {
     expect(await findSecretEnvFiles([join(root, "missing")])).toEqual([]);
+  });
+});
+
+describe("workerSecretEnvRoots", () => {
+  let root: string;
+  let reposRoot: string;
+  let checkout: string;
+  let cwd: string;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "banto-sandbox-"));
+    reposRoot = join(root, "work");
+    checkout = join(reposRoot, "org", "repo");
+    cwd = join(root, "worktrees", "org", "repo", "t1");
+    await mkdir(checkout, { recursive: true });
+    await mkdir(cwd, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  async function settingsFor(extraReadPaths: string[] = []) {
+    const options = { cwd, checkout, reposRoot, home: root, pathDirs: [], extraDomains: [], extraReadPaths };
+    const secretEnvFiles = await findSecretEnvFiles(workerSecretEnvRoots(options));
+    return workerSandboxSettings({ ...options, secretEnvFiles });
+  }
+
+  it("ほかのリポジトリの checkout にある .env*.local も隠す", async () => {
+    await mkdir(join(reposRoot, "other-org", "other"), { recursive: true });
+    await writeFile(join(reposRoot, "other-org", "other", ".env.local"), "A=1");
+    await writeFile(join(reposRoot, "other-org", "other", ".env.staging.local"), "B=1");
+
+    const settings = await settingsFor();
+
+    expect(settings.filesystem.denyRead).toContain(join(reposRoot, "other-org", "other", ".env.local"));
+    expect(settings.filesystem.denyRead).toContain(join(reposRoot, "other-org", "other", ".env.staging.local"));
+  });
+
+  it("自分の worktree と checkout の .env*.local は、まだ無い名前も含めて隠す", async () => {
+    const settings = await settingsFor();
+
+    expect(settings.filesystem.denyRead).toContain(join(cwd, ".env.local"));
+    expect(settings.filesystem.denyRead).toContain(join(checkout, ".env.local"));
+  });
+
+  it("主人が足した読み込み先の .env*.local も隠す", async () => {
+    const extra = join(root, "extra");
+    await mkdir(extra);
+    await writeFile(join(extra, ".env.local"), "A=1");
+
+    const settings = await settingsFor([extra]);
+
+    expect(settings.filesystem.denyRead).toContain(join(extra, ".env.local"));
+  });
+
+  it("ほかのリポジトリの .env*.local でないファイルは、作業場所ごと読めるまま", async () => {
+    await mkdir(join(reposRoot, "other-org", "other"), { recursive: true });
+    await writeFile(join(reposRoot, "other-org", "other", ".env.local"), "A=1");
+    await writeFile(join(reposRoot, "other-org", "other", "README.md"), "");
+
+    const settings = await settingsFor();
+
+    expect(settings.filesystem.allowRead).toContain(reposRoot);
+    expect(settings.filesystem.allowRead).toContain(cwd);
+    const denied = settings.filesystem.denyRead.filter((path) => path !== root);
+    expect(denied.every((path) => /\/\.env[^/]*\.local$/.test(path))).toBe(true);
   });
 });
 
