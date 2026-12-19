@@ -1,3 +1,4 @@
+import type { WorkerFailureCode } from "../worker/agent";
 import { errorLine, escalationReasons, findingLine, oneLine, reviewOutcome, type ReviewReport } from "../worker/review";
 import { MAIN_ANSWER_MARK, visibleText, type QuestionOutcome, type QuestionRequest, type WorkerQuestion } from "../worker/question";
 import type { QuestionDesk, WorkerObserver } from "../worker/router";
@@ -57,11 +58,11 @@ export class DelegatedWorkers {
     },
     stoppedInReview: (threadId, origin, outcome, review) => {
       if (origin !== "delegate") return;
-      this.deps.push(outcome.ok ? report(threadId, "done", outcome.result, review) : report(threadId, "failed", outcome.error));
+      this.deps.push(outcome.ok ? report(threadId, "done", outcome.result, review) : report(threadId, "failed", outcome.error, review, outcome.code));
     },
     finished: (threadId, outcome, review) => {
       if (!this.delegated.has(threadId)) return;
-      this.deps.push(outcome.ok ? report(threadId, "done", outcome.result, review) : report(threadId, "failed", outcome.error));
+      this.deps.push(outcome.ok ? report(threadId, "done", outcome.result, review) : report(threadId, "failed", outcome.error, review, outcome.code));
     },
     awaitingApproval: (threadId, request, cardUrl) => {
       if (!this.delegated.has(threadId)) return;
@@ -150,9 +151,13 @@ export class DelegatedWorkers {
   }
 }
 
-function report(threadId: string, status: "done" | "failed" | "interrupted", body: string, review?: ReviewReport): string {
+// 載せるコードを決めておく理由: reason の属性は番頭が文を読まずに分けるためのもので、手代の出力が入りうる値を載せないため
+const REPORT_REASONS: ReadonlySet<string> = new Set<WorkerFailureCode>(["background-tasks-left"]);
+
+function report(threadId: string, status: "done" | "failed" | "interrupted", body: string, review?: ReviewReport, reason?: WorkerFailureCode): string {
   const reviewed = review === undefined ? "" : `${formatReview(review)}\n`;
-  return `<worker-report thread_id="${escape(threadId)}" status="${status}">\n${escape(body)}\n${reviewed}</worker-report>`;
+  const coded = reason !== undefined && REPORT_REASONS.has(reason) ? ` reason="${reason}"` : "";
+  return `<worker-report thread_id="${escape(threadId)}" status="${status}"${coded}>\n${escape(body)}\n${reviewed}</worker-report>`;
 }
 
 function formatReview(review: ReviewReport): string {

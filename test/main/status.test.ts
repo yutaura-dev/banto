@@ -73,6 +73,16 @@ describe("MainStatus", () => {
     });
   });
 
+  it("手代のスレッドを続ける道具は、手代に続きを頼んでいると見せる", async () => {
+    const { status, writes } = setup();
+    status.inputSent();
+
+    status.observe(toolUse("t-1", "mcp__banto__continue"));
+    await status.settled();
+
+    expect(writes.at(-1)).toMatchObject({ view: { title: "手代に続きを依頼 を実行中" } });
+  });
+
   it("道具の結果が返ったら、その道具を完了か失敗にし、考え中に戻す", async () => {
     const { status, writes } = setup();
     status.inputSent();

@@ -1,4 +1,11 @@
-import type { McpServerConfig } from "@anthropic-ai/claude-agent-sdk";
+import type {
+  McpServerConfig,
+  SDKBackgroundTasksChangedMessage,
+  SDKSystemMessage,
+  SDKTaskNotificationMessage,
+  SDKTaskStartedMessage,
+  SDKTaskUpdatedMessage,
+} from "@anthropic-ai/claude-agent-sdk";
 import { denialMessage, type ApprovalOutcome } from "./approval";
 import { workerEnv } from "./env";
 import type { BashSandboxSettings } from "./bash-sandbox";
@@ -11,13 +18,22 @@ import { ASK_USER_QUESTION, parseQuestions, unansweredMessage, type QuestionOutc
 export type ApprovalRequest = { id: string; toolName: string; input: Record<string, unknown> };
 
 export type RunHooks = {
+  /** 手代のスレッドと段。安全網などのログに載せ、どのスレッドのどの段で起きたかを追えるようにする。省けないようにして、ログから落ちないようにする */
+  threadId: string;
+  stage: WorkerStage;
   onEvent: (event: WorkerEvent) => void;
   askApproval: (request: ApprovalRequest, signal: AbortSignal) => Promise<ApprovalOutcome>;
   /** 相談を答える側に回す。回す先が無ければ undefined を返し、承認として尋ねる。 */
   askQuestion: (request: QuestionRequest, signal: AbortSignal) => Promise<QuestionOutcome | undefined>;
+  /** 手代のセッションが prompt を受け取って動き始めた（SDK の system/init が届いた）ときに 1 回呼ぶ */
+  onStarted?: () => void;
 };
 
-export type WorkerOutcome = { ok: true; result: string } | { ok: false; error: string };
+/** code は、失敗のうち router が扱いを変えるもの。background-tasks-left は ADR-0027 の安全網で止めたこと */
+export type WorkerOutcome = { ok: true; result: string } | { ok: false; error: string; code?: WorkerFailureCode };
+export type WorkerFailureCode = "background-tasks-left";
+/** work は手代の作業、review-fix は PR のレビューの段で指摘を直す run（ADR-0026） */
+export type WorkerStage = "work" | "review-fix";
 
 type PermissionDecision = { behavior: "allow"; updatedInput?: Record<string, unknown> } | { behavior: "deny"; message: string };
 
@@ -30,6 +46,7 @@ export type AgentQueryOptions = {
   settings: SessionSettings;
   mcpServers: Record<string, McpServerConfig>;
   allowedTools: string[];
+  disallowedTools: string[];
   sessionId?: string;
   resume?: string;
   pathToClaudeCodeExecutable?: string;
@@ -56,13 +73,74 @@ export type AgentRunnerOptions = {
    */
   sandbox?: (run: WorkerRun) => Promise<BashSandboxSettings>;
   claudeExecutable?: string;
+  /** 安全網が働いたときの記録。プロンプトや報告の本文は渡さない */
+  log?: (fields: Record<string, unknown>) => void;
 };
 
 // claude.ai のログインで動いているときの apiKeySource の値
 const SUBSCRIPTION_KEY_SOURCE = "none";
 
+/**
+ * 手代に背景の仕事を作らせない（ADR-0027）。banto は最初の result で run を終えるので、残った背景の仕事の結果は誰にも届かないため。
+ * 変数で止まらない Monitor と、あとからセッションを起こす cron・ScheduleWakeup・Workflow は道具ごと外す
+ */
+const NO_BACKGROUND_ENV = { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1" };
+export const BACKGROUND_TOOLS = ["Monitor", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "Workflow"];
+
+// SDK の型から取る理由: SDK を上げてメッセージの名前が変わったら、安全網が黙って効かなくなる前に typecheck で落とすため
+const INIT_SUBTYPE: SDKSystemMessage["subtype"] = "init";
+const BACKGROUND_TASKS_CHANGED: SDKBackgroundTasksChangedMessage["subtype"] = "background_tasks_changed";
+const TASK_STARTED: SDKTaskStartedMessage["subtype"] = "task_started";
+const TASK_UPDATED: SDKTaskUpdatedMessage["subtype"] = "task_updated";
+const TASK_NOTIFICATION: SDKTaskNotificationMessage["subtype"] = "task_notification";
+
+/**
+ * 同梱の CLI（2.1.347）が、背景の実行を止めた手代に出す道具（mcp__ を除く）。
+ * 知らない道具が増えたら warn を出す。CLI が背景の仕事を作る新しい道具を足したとき、BACKGROUND_TOOLS に足すべきかを確かめられるようにするため。
+ * 止めない理由: 増えた道具の多くは背景と関係なく、知らないだけで手代を止めると、SDK を上げるたびに手代が動かなくなるため
+ */
+export const KNOWN_WORKER_TOOLS = [
+  "Task",
+  "Agent",
+  "Bash",
+  "Edit",
+  "Write",
+  "Read",
+  "Glob",
+  "Grep",
+  "NotebookEdit",
+  "WebFetch",
+  "WebSearch",
+  "Skill",
+  "ToolSearch",
+  "TaskCreate",
+  "TaskGet",
+  "TaskList",
+  "TaskStop",
+  "TaskUpdate",
+  "TodoWrite",
+  "AskUserQuestion",
+  "EnterPlanMode",
+  "ExitPlanMode",
+  "EnterWorktree",
+  "ExitWorktree",
+  "ListAgents",
+  "SendMessage",
+  "ReportFindings",
+  "LSP",
+];
+
+function leftBackgroundTasks(tasks: number): string {
+  return (
+    `手代が背景の仕事（${tasks} 件）を残したままターンを終えたため、done にせずに止めました。背景の仕事の結果は手代に届きません。` +
+    "続けるときは、背景の実行は使えないので、結果の要る仕事はターンの中で終わらせるよう手代に伝えてください"
+  );
+}
+
 export function createAgentRunner(options: AgentRunnerOptions) {
-  const env = workerEnv(options.env);
+  // 後ろに置く理由: banto の環境や主人のシェルの値で打ち消されないようにするため
+  const env = { ...workerEnv(options.env), ...NO_BACKGROUND_ENV };
+  const log = options.log ?? ((fields: Record<string, unknown>) => console.warn("worker run", fields));
   const settings = workerPermissionSettings({ ...options.fileAccess, bashSandboxed: options.sandbox !== undefined });
 
   return async (run: WorkerRun, prompt: string, hooks: RunHooks): Promise<WorkerOutcome> => {
@@ -86,6 +164,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
         settingSources: ["user", "project"],
         settings: sandbox === undefined ? settings : { ...settings, sandbox },
         ...options.tools(run),
+        disallowedTools: BACKGROUND_TOOLS,
         ...(run.kind === "start" ? { sessionId: run.sessionId } : { resume: run.sessionId }),
         ...(options.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: options.claudeExecutable }),
         // 記録を使い回さない理由: 記録すると、この注意を足す前に始まったスレッドを続けたとき、注意が届かないため
@@ -104,13 +183,34 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       },
     });
 
+    const where = { threadId: hooks.threadId, stage: hooks.stage, sessionId: run.sessionId };
+    // 安全網（ADR-0027）。SDK の、生きている背景の仕事の一覧。届くたびに置き換える
+    let liveBackgroundTasks: string[] = [];
+    // 2 つ目の信号。背景で始まり、終わりがまだ届いていない仕事。食い違いを warn に出すだけで、run の成否には使わない
+    const openBackgroundTasks = new Set<string>();
     try {
       for await (const message of messages) {
-        const { type, subtype, apiKeySource, is_error, result } = message as Record<string, unknown>;
-        if (type === "system" && subtype === "init" && apiKeySource !== SUBSCRIPTION_KEY_SOURCE) {
+        const { type, subtype, apiKeySource, is_error, result, tasks, tools } = message as Record<string, unknown>;
+        if (type === "system" && subtype === INIT_SUBTYPE && apiKeySource !== SUBSCRIPTION_KEY_SOURCE) {
           abortController.abort();
           return { ok: false, error: `サブスクリプションのログイン以外で動き始めたため止めました（apiKeySource: ${String(apiKeySource)}）` };
         }
+        if (type === "system" && subtype === INIT_SUBTYPE) {
+          hooks.onStarted?.();
+          const unknown = unknownTools(tools);
+          if (unknown.length > 0) log({ event: "unknown-tools", ...where, tools: unknown });
+        }
+        if (type === "system") trackBackgroundTask(openBackgroundTasks, message as Record<string, unknown>);
+        if (type === "system" && subtype === BACKGROUND_TASKS_CHANGED) liveBackgroundTasks = activeTasks(tasks);
+        // 結果を待たずに失敗にする理由: CLI がいつまで背景の仕事を待つかは版と条件しだいで、run の長さと並列数の枠をそれに預けないため
+        if (type === "result" && liveBackgroundTasks.length > 0) {
+          abortController.abort();
+          log({ event: "background-tasks-left", ...where, count: liveBackgroundTasks.length, taskTypes: liveBackgroundTasks });
+          return { ok: false, error: leftBackgroundTasks(liveBackgroundTasks.length), code: "background-tasks-left" };
+        }
+        // 失敗にしない理由: 2 つ目の信号は CLI の版で出し方が変わりうるので、正常な run を誤って failed にしないため。
+        // 一覧（background_tasks_changed）が届かなくなったことに気づけるよう、warn だけを出す
+        if (type === "result" && openBackgroundTasks.size > 0) log({ event: "background-signal-mismatch", ...where, openTasks: openBackgroundTasks.size });
         if (type === "result") {
           return is_error === true ? { ok: false, error: typeof result === "string" ? result : String(subtype) } : { ok: true, result: typeof result === "string" ? result : "" };
         }
@@ -121,5 +221,26 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
   };
+}
+
+function unknownTools(tools: unknown): string[] {
+  if (!Array.isArray(tools)) return [];
+  return tools.filter((tool): tool is string => typeof tool === "string" && !tool.startsWith("mcp__") && !KNOWN_WORKER_TOOLS.includes(tool));
+}
+
+function trackBackgroundTask(open: Set<string>, message: Record<string, unknown>): void {
+  const { subtype, task_id: taskId, is_backgrounded: backgrounded, patch } = message;
+  if (typeof taskId !== "string") return;
+  if (subtype === TASK_STARTED && backgrounded === true) open.add(taskId);
+  if (subtype === TASK_UPDATED && (patch as { is_backgrounded?: unknown } | undefined)?.is_backgrounded === true) open.add(taskId);
+  if (subtype === TASK_NOTIFICATION) open.delete(taskId);
+}
+
+// ambient を数えない理由: SDK が「活動ではない」と印を付ける見張りで、手代が結果を待つものではないため
+function activeTasks(tasks: unknown): string[] {
+  if (!Array.isArray(tasks)) return [];
+  return tasks
+    .filter((task) => (task as { ambient?: unknown } | null)?.ambient !== true)
+    .map((task) => String((task as { task_type?: unknown } | null)?.task_type ?? "unknown"));
 }
 

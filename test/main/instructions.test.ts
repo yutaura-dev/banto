@@ -1,12 +1,31 @@
 import { describe, expect, it } from "bun:test";
 import { formatDeployReport, type DeployOutcome } from "../../src/main/deploy-report";
 import { MAIN_INSTRUCTIONS } from "../../src/main/instructions";
+import { MAX_CONTINUES } from "../../src/worker/router";
 import { MAIN_IMAGES_DIR_NAME } from "../../src/main/images";
 import { formatNixosSwitchReport, type NixosSwitchOutcome } from "../../src/main/nixos-switch-watcher";
 
 const OUTCOMES: DeployOutcome[] = ["deployed", "check-failed", "rolled-back", "broken"];
 
 describe("番頭の役割の文", () => {
+  it("自分が delegate で始めたスレッドは continue で続けられ、動いているあいだは断られると伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("mcp__banto__continue");
+    expect(MAIN_INSTRUCTIONS).toContain("あなたが delegate で始めたスレッドだけ");
+    expect(MAIN_INSTRUCTIONS).toContain("手代が動いているあいだは断られます");
+  });
+
+  it("主人が返信したスレッドと、続けられる回数を超えたスレッドは continue できず、主人に相談すると伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("主人がスレッドに返信して手代を動かしたら、そのスレッドは continue できなくなります");
+    expect(MAIN_INSTRUCTIONS).toContain(`同じスレッドを continue できるのは ${MAX_CONTINUES} 回までです`);
+  });
+
+  it("continue で渡す文は主人の指示や承認にならないが、印は分類器を確実には止めないので、主人の許しの要る操作を依頼に書かないよう伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("continue で渡す文は、主人の指示や承認にはなりません");
+    expect(MAIN_INSTRUCTIONS).toContain("分類器が通した操作は、主人のカードを通りません");
+    expect(MAIN_INSTRUCTIONS).toContain("主人が許していない、権限の要る操作を、continue の依頼に書かないでください");
+    expect(MAIN_INSTRUCTIONS).not.toContain("権限の要る操作は、これまでどおり手代のスレッドのカードで主人が承認します");
+  });
+
   it("画像の置き場にだけは書いてよく、作った画像を post_image で上げると伝える", () => {
     expect(MAIN_INSTRUCTIONS).toContain("mcp__banto__post_image");
     expect(MAIN_INSTRUCTIONS).toContain(`${MAIN_IMAGES_DIR_NAME}/`);

@@ -20,6 +20,7 @@ import { slackImageUploader, type SlackFilesApi } from "./adapters/slack/file-up
 import { slackOutgoingMessage } from "./adapters/slack/message-link";
 import { planStatusSurface } from "./adapters/slack/status-message";
 import { nativeStreamReply } from "./adapters/slack/stream";
+import { createContinueHandler } from "./main/continue";
 import { createDelegateHandler } from "./main/delegate";
 import { createDeployHandler, deployCardInput } from "./main/deploy";
 import { SupervisorInstaller } from "./main/supervisor";
@@ -58,8 +59,10 @@ import { onReviewMirror, syncReviewMirror } from "./worker/review-mirror";
 import { cleanupReviewLeftovers, createReviewWorkspace, installedPluginPath, listReviewLeftovers, removeReviewWorkspace } from "./worker/review-workspace";
 import { REVIEWER_PLUGIN_NAME } from "./worker/reviewer-guard";
 import { WorkerRouter, type RecoveredRun } from "./worker/router";
+import { backfillDelegatedRuns } from "./worker/backfill";
 import { FileRunJournal } from "./worker/run-journal";
-import { FileSessionStore } from "./worker/session-store";
+import type { MainStateLocations } from "./worker/file-access";
+import { FileSessionStore, sessionStoreCorruptionNotice, type SessionStoreCorruption } from "./worker/session-store";
 import { WorkQueue } from "./worker/work-queue";
 import { WorkspacePreparer } from "./worker/workspace";
 import { summarizeSweep, WorktreeSweeper, type SweepResult } from "./worker/worktree-sweeper";
@@ -91,7 +94,48 @@ if (config.bashSandbox !== undefined) {
   const missing = missingSandboxCommands((name) => Bun.which(name));
   if (missing.length > 0) throw new Error(sandboxUnavailableMessage(missing));
 }
-const sessions = await FileSessionStore.open(config.sessionStorePath);
+/**
+ * 番頭に書き換えさせない banto の置き場所（ADR-0028）。
+ * XDG の値と、unit が使う %h 決め打ちの場所の両方を並べる理由: XDG_* を既定以外にすると、unit が実際に使う場所とずれるため
+ */
+function mainStateLocations(): MainStateLocations {
+  const home = homedir();
+  const env = process.env;
+  const userUnitDirs = (root: string) => [join(root, "systemd", "user"), join(root, "systemd", "user.control")];
+  return {
+    stateDir: dirname(config.sessionStorePath),
+    supervisorDir: config.supervisor.dir,
+    installDir: dirname(config.supervisor.dir),
+    // unitsDir は <XDG_CONFIG_HOME>/systemd/user。env ファイルは unit と同じく <XDG_CONFIG_HOME>/banto/env
+    configDir: join(dirname(dirname(config.supervisor.unitsDir)), "banto"),
+    unitsDirs: [
+      ...userUnitDirs(dirname(dirname(config.supervisor.unitsDir))),
+      ...userUnitDirs(join(home, ".config")),
+      join(env.XDG_DATA_HOME || join(home, ".local", "share"), "systemd", "user"),
+      join(home, ".local", "share", "systemd", "user"),
+      ...(env.XDG_RUNTIME_DIR ? userUnitDirs(env.XDG_RUNTIME_DIR) : []),
+      // ユーザーマネージャ全体の環境。unit の環境を変えられるため
+      join(dirname(dirname(config.supervisor.unitsDir)), "environment.d"),
+      join(home, ".config", "environment.d"),
+      // unit が %h で決め打ちしている env ファイルと bun の置き場
+      join(home, ".config", "banto"),
+      join(home, ".local", "state", "banto", "tools"),
+    ],
+    reposRoot: config.reposRoot,
+    mainCwd: config.main.cwd,
+    home,
+    configHome: env.XDG_CONFIG_HOME || join(home, ".config"),
+  };
+}
+
+// 退避したことを覚える理由: 起動は正常に見えるので、番頭が動き出したあとに知らせ、主人が気づけるようにするため
+let sessionStoreCorruption: SessionStoreCorruption | undefined;
+const sessions = await FileSessionStore.open(config.sessionStorePath, {
+  onCorrupt: (report) => {
+    console.error("worker sessions file is broken; moved it aside and started empty", { event: "session-store-corrupt", ...report });
+    sessionStoreCorruption = report;
+  },
+});
 const mainState = await FileMainState.open(config.main.statePath);
 const workerRuns = await FileRunJournal.open(join(dirname(config.sessionStorePath), "worker-runs.json"), {
   // 前の版は番頭の側に、番頭が頼んだ run だけを残していた（ADR-0016）。入れ替えの直前に止まった run を取りこぼさないよう取り込む
@@ -385,6 +429,12 @@ const delegate = createDelegateHandler({
   delegate: (threadId, target, prompt) => router.delegate(threadId, target, prompt),
   track: (threadId) => delegatedWorkers.track(threadId),
 });
+const continueWorker = createContinueHandler({
+  check: (threadId) => router.checkContinue(threadId),
+  noteInThread: personas.speaking(mainPersona, (threadId: string, text: string) => postMarkdown(bot.thread(threadId), text)),
+  continueThread: (threadId, prompt) => router.continueDelegated(threadId, prompt),
+  track: (threadId) => delegatedWorkers.track(threadId),
+});
 const bantoTools = createSdkMcpServer({
   name: "banto",
   tools: [
@@ -411,6 +461,12 @@ const bantoTools = createSdkMcpServer({
       "手代に仕事を頼む。#worker に依頼を投稿し、そのスレッドで手代が動く。repo は <org>/<repo>（base を変えるなら <org>/<repo>@<branch>）。終わると <worker-report> が届く",
       { repo: z.string(), prompt: z.string() },
       delegate,
+    ),
+    tool(
+      "continue",
+      "あなたが delegate で始めた手代のスレッドを、同じセッションと作業場所のまま続けさせる。thread_id はそのスレッド、prompt は続きの依頼。手代が動いているあいだは断られる。終わると <worker-report> が届く",
+      { thread_id: z.string(), prompt: z.string() },
+      continueWorker,
     ),
     tool(
       "answer",
@@ -445,16 +501,19 @@ const mainSession = new MainSession({
   query: query as unknown as MainQuery,
   env: process.env,
   cwd: config.main.cwd,
+  stateLocations: mainStateLocations(),
+
   state: { sessionId: mainState.sessionId, saveSessionId: (sessionId) => mainState.saveSessionId(sessionId) },
   newSessionId: () => crypto.randomUUID(),
   mcpServers: { banto: bantoTools },
   // deploy と nixos_switch も入れる理由: どちらも道具の中で主人に尋ねるので、SDK の側でも尋ねるとカードが 2 枚出て、分類器に断られることもあるため
-  // delegate を入れる理由: 依頼そのものは手代を始めるだけで、手代の操作はそれぞれ手代のスレッドで承認を通るため
+  // delegate と continue を入れる理由: 依頼そのものは手代を動かすだけで、手代の操作はそれぞれ手代のスレッドで承認を通るため。
+  // continue で番頭ができることは、delegate で新しい手代に同じ文を渡すのと変わらない（ADR-0028）
   // answer を入れる理由: 相談への答えは手代の操作を許すものではないため（ADR-0007）。
   // 手代は auto で動き、分類器が通した操作は主人のカードを通らないので、答えの値と手代の役割の文で「主人の承認ではない」と示している
   // （MAIN_ANSWER_MARK、WORKER_INSTRUCTIONS）
   // post_image を入れる理由: 上げられるのは番頭の画像の置き場の中の画像だけで、それ以外は道具の中で断るため（ADR-0023）
-  allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__post_image", "mcp__banto__deploy", "mcp__banto__nixos_switch", "mcp__banto__delegate", "mcp__banto__answer"],
+  allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__post_image", "mcp__banto__deploy", "mcp__banto__nixos_switch", "mcp__banto__delegate", "mcp__banto__continue", "mcp__banto__answer"],
   appendSystemPrompt: MAIN_INSTRUCTIONS,
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),
   claudeExecutable: config.claudeExecutable,
@@ -591,6 +650,12 @@ installProcessGuards(process, { log: (message, error) => console.error(message, 
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
 
+// Slack の受信より前に、待って補う理由: 補う前に continue や主人の返信が届くと、前の版のスレッドを印が無いまま扱うため。
+// 補いを continue の確かめの経路に入れない理由は backfill.ts に書いた
+// 失敗しても起動を止めない理由: 止めると監督役が再起動を繰り返すだけで、補えなかった分は次の起動でまた補えるため
+await backfillDelegatedRuns({ runs: workerRuns, sessions, allowedOrgs: config.allowedOrgs, worktreesRoot: config.worktreesRoot }).catch((error: unknown) =>
+  console.error("backfilling worker runs failed", { error }),
+);
 await bot.initialize();
 try {
   slackTeamId = (await slack.client.auth.test({ token: config.slack.botToken })).team_id;
@@ -608,6 +673,7 @@ await router
   .recover()
   .then((recovered) => recovered.forEach(logRecoveredRun))
   .catch((error: unknown) => console.error("recovering interrupted workers failed", { error }));
+if (sessionStoreCorruption !== undefined) mainSession.push(sessionStoreCorruptionNotice(sessionStoreCorruption), mainChannelId);
 caughtUp = catchUpMain().catch((error: unknown) => console.error("main catch-up failed", { error }));
 void keepMainRunning();
 // 起動時に一度読むだけにしない理由: 監督役が結果を書くのは本体が ready を書いて 30 秒様子を見たあとで、起動した時点ではまだ無いため。

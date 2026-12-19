@@ -57,13 +57,84 @@ export function workerPermissionSettings({
 }
 
 /**
- * 番頭のファイルの道具の範囲。.env*.local を読ませないことだけを足す。
+ * 番頭に書き換えさせない banto の置き場所。
+ * stateDir は banto が状態ファイルを置く根（BANTO_STATE_DIR に従う）、supervisorDir は監督役の置き場所（ADR-0017）、
+ * installDir は unit が bun とリリースを起こす根（unit と install.sh と同じく XDG_STATE_HOME から決まり、BANTO_STATE_DIR に従わない）、
+ * configDir は unit が読む env ファイルの置き場所、unitsDirs は systemd のユーザー unit・drop-in・ユーザーマネージャの環境を探す場所。
+ * reposRoot は主人の checkout の根（<reposRoot>/<org>/<repo>）、mainCwd は番頭の作業ディレクトリ、home と configHome（XDG_CONFIG_HOME）は
+ * Claude Code と git が設定を読む場所
+ */
+export type MainStateLocations = {
+  stateDir: string;
+  supervisorDir: string;
+  installDir: string;
+  configDir: string;
+  unitsDirs: string[];
+  reposRoot: string;
+  mainCwd: string;
+  home: string;
+  configHome: string;
+};
+
+/**
+ * 番頭のファイルの道具の範囲。.env*.local を読ませないことと、banto の状態ファイルを書き換えさせないことを足す（ADR-0028）。
  * 読む範囲を絞らない理由: 番頭は手代のブランチや PR を読んで確かめ、レビューするため。
- * 書き込みを絞らない理由: 番頭は役割の文で、画像の置き場のほかは何も書き換えない役と決めてあるため（ADR-0019、ADR-0023）。
+ * 書き込みをそれ以上絞らない理由: 番頭は役割の文で、画像の置き場のほかは何も書き換えない役と決めてあるため（ADR-0019、ADR-0023）。
  * 画像の置き場に Edit の allow を付けない理由: allow のルールはパスの名前で当たるので、置き場の中に symlink を置かれると、
  * その先（置き場の外）への書き込みまで主人に尋ねずに通しうるため。置き場は番頭の作業ディレクトリの下にあり、
  * auto の分類器が通すかどうかを決める。決めきれないときだけ主人のカードが出る
  */
-export function mainPermissionSettings(): PermissionSettings {
-  return { permissions: { deny: SECRET_ENV_FILE_DENY_RULES } };
+export function mainPermissionSettings(locations: MainStateLocations): PermissionSettings {
+  // env ファイルの置き場を読ませない理由: Slack のトークンがあり、.env*.local の名前でないので既存のルールに当たらないため。
+  // Bash の sandbox の denyRead は Bash にしか効かず、Read の道具は権限のルールで決まる
+  // %h の場所も並べる理由: unit は env ファイルを %h/.config/banto から読むので、XDG_CONFIG_HOME を既定以外にすると configDir とずれるため
+  const secretConfigs = [...new Set([resolve(locations.configDir), resolve(locations.home, ".config", "banto")])].map((dir) => `Read(/${dir}/**)`);
+  // /proc を読ませない理由: banto 本体の /proc/<pid>/environ に、unit が env ファイルから入れたトークンがあるため
+  return { permissions: { deny: [...SECRET_ENV_FILE_DENY_RULES, ...secretConfigs, "Read(//proc/**)", ...stateWriteDenyRules(locations)] } };
+}
+
+/**
+ * state の直下の JSON（手代の対応表、run の記録、番頭の状態など）と、監督役・リリース・unit・レビューの材料・手代の worktree の置き場への書き込みを拒む。
+ * 番頭は外から届く文（手代の報告など）を読むので、誘導されて continue の印や再開の記録を書き換えないようにするため。
+ * state を丸ごと（stateDir/**）止めない理由: 番頭の作業ディレクトリ（stateDir/main、画像の置き場を含む）も止まるため。
+ * 直下の JSON を `*.json` で当てる理由: `*` は `/` をまたがないので、main/ の下の JSON には当たらない（ADR-0028 で確かめた）。
+ * 同梱の CLI（0.3.347）では Write の道具を止めるのは Edit のルールで、Write(...) のルールは効かなかった
+ * （test/worker/main-state-deny.sdk.test.ts）。それでも Write を並べる理由: 版が上がって Write の名前で当たるようになっても止まるようにするため。
+ * Bash からの書き込みは止められない。Bash の sandbox が書き込みを作業ディレクトリに限るときだけ、全体で守られる
+ */
+function stateWriteDenyRules({ stateDir, supervisorDir, installDir, configDir, unitsDirs, reposRoot, mainCwd, home, configHome }: MainStateLocations): string[] {
+  const state = resolve(stateDir);
+  const install = resolve(installDir);
+  const targets = [
+    `${state}/*.json`,
+    `${state}/*.json.tmp`,
+    `${resolve(supervisorDir)}/**`,
+    `${state}/source.git/**`,
+    // state と unit の根の両方を挙げる理由: BANTO_STATE_DIR を変えると、監督役が書くリリースと unit が起こすものの場所がずれうるため
+    ...[state, install].flatMap((root) => [`${root}/releases/**`, `${root}/current/**`, `${root}/tools/**`]),
+    // レビュー役の材料の元と使い捨ての checkout。書き換えられると、レビュー役が見る差分を偽れるため
+    `${state}/review-mirrors/**`,
+    `${state}/reviews/**`,
+    // 手代の worktree。番頭は手代の作業を読んで確かめる役で、書き換えると手代の PR に番頭の手が入るため
+    `${state}/worktrees/**`,
+    // unit・drop-in・env ファイル・bun を書き換えられると、次の再起動で banto や監督役の代わりに別のものを、別の設定で動かせるため
+    ...unitsDirs.map((dir) => `${resolve(dir)}/**`),
+    `${resolve(configDir)}/**`,
+    // banto や Claude Code が sandbox の外で読んで実行に使う設定。書き換えられると、次に git や番頭・手代のセッションが動くとき、
+    // sandbox の外で別のものを動かせるため。checkout の .git は Bash の sandbox でも書かせないが、ファイルの道具はそれとは別に止める
+    `${resolve(reposRoot)}/*/*/.git/**`,
+    // 主人がその checkout で Claude Code を開いたり、direnv の入ったシェルで cd したりすると、sandbox の外で動くため
+    `${resolve(reposRoot)}/*/*/.claude/**`,
+    `${resolve(reposRoot)}/*/*/.mcp.json`,
+    `${resolve(reposRoot)}/*/*/.envrc`,
+    `${resolve(mainCwd)}/.claude/**`,
+    `${resolve(mainCwd)}/.mcp.json`,
+    `${resolve(home)}/.claude/**`,
+    `${resolve(home)}/.claude.json`,
+    `${resolve(home)}/.gitconfig`,
+    `${resolve(home)}/.config/git/**`,
+    `${resolve(configHome)}/git/**`,
+  ];
+  // `//` で始める理由は SECRET_ENV_FILE_DENY_RULES と同じ（根からの絶対パスにするため）
+  return [...new Set(targets)].flatMap((path) => [`Edit(/${path})`, `Write(/${path})`]);
 }

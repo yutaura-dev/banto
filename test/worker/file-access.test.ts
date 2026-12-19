@@ -64,10 +64,124 @@ describe("workerPermissionSettings（Bash が sandbox の外で動くとき）",
 });
 
 describe("mainPermissionSettings", () => {
-  const settings = mainPermissionSettings();
+  const settings = mainPermissionSettings({
+    stateDir: "/home/someone/.local/state/banto",
+    supervisorDir: "/home/someone/.local/state/banto/supervisor",
+    installDir: "/home/someone/.local/state/banto",
+    configDir: "/home/someone/.config/banto",
+    unitsDirs: ["/home/someone/.config/systemd/user", "/home/someone/.config/systemd/user.control", "/home/someone/.local/share/systemd/user"],
+    reposRoot: "/home/someone/work",
+    mainCwd: "/home/someone/.local/state/banto/main",
+    home: "/home/someone",
+    configHome: "/home/someone/.xdg-config",
+  });
 
   it("番頭にも .env*.local を読ませず、書き換えさせない", () => {
-    expect(settings.permissions.deny).toEqual(["Read(//**/.env*.local)", "Edit(//**/.env*.local)"]);
+    expect(settings.permissions.deny).toEqual(expect.arrayContaining(["Read(//**/.env*.local)", "Edit(//**/.env*.local)"]));
+  });
+
+  it("banto の状態ファイル（state の直下の JSON と書きかけの一時ファイル）を Edit でも Write でも書き換えさせない", () => {
+    expect(settings.permissions.deny).toEqual(
+      expect.arrayContaining([
+        "Edit(//home/someone/.local/state/banto/*.json)",
+        "Write(//home/someone/.local/state/banto/*.json)",
+        "Edit(//home/someone/.local/state/banto/*.json.tmp)",
+        "Write(//home/someone/.local/state/banto/*.json.tmp)",
+      ]),
+    );
+  });
+
+  it("監督役・監督役の bare repo・リリース・レビューの材料・手代の worktree の置き場を書き換えさせない", () => {
+    for (const dir of ["supervisor", "source.git", "releases", "current", "review-mirrors", "reviews", "worktrees"]) {
+      expect(settings.permissions.deny).toContain(`Edit(//home/someone/.local/state/banto/${dir}/**)`);
+      expect(settings.permissions.deny).toContain(`Write(//home/someone/.local/state/banto/${dir}/**)`);
+    }
+  });
+
+  it("state を丸ごとは止めず、番頭の作業ディレクトリ（画像の置き場を含む）に当たるルールを置かない", () => {
+    const rules = settings.permissions.deny.join("\n");
+    expect(rules).not.toContain("/.local/state/banto/**");
+    expect(rules).not.toContain("/main/**");
+    expect(rules).not.toContain("/main/images");
+  });
+
+  it("banto や Claude Code が sandbox の外で実行に使う設定（checkout の .git、Claude Code と git の設定）を書き換えさせない", () => {
+    for (const path of [
+      "/home/someone/work/*/*/.git/**",
+      "/home/someone/.local/state/banto/main/.claude/**",
+      "/home/someone/.local/state/banto/main/.mcp.json",
+      "/home/someone/.claude/**",
+      "/home/someone/.claude.json",
+      "/home/someone/.gitconfig",
+      "/home/someone/.config/git/**",
+      "/home/someone/.xdg-config/git/**",
+    ]) {
+      expect(settings.permissions.deny).toContain(`Edit(/${path})`);
+      expect(settings.permissions.deny).toContain(`Write(/${path})`);
+    }
+  });
+
+  it("systemd のユーザー unit の置き場を、どの検索パスでも書き換えさせない", () => {
+    for (const dir of ["/home/someone/.config/systemd/user", "/home/someone/.config/systemd/user.control", "/home/someone/.local/share/systemd/user"]) {
+      expect(settings.permissions.deny).toContain(`Edit(/${dir}/**)`);
+      expect(settings.permissions.deny).toContain(`Write(/${dir}/**)`);
+    }
+  });
+
+  it("unit が起こす bun とリリースの置き場を、state とは別に、unit と同じ場所で止める", () => {
+    const moved = mainPermissionSettings({
+      stateDir: "/srv/banto",
+      supervisorDir: "/home/someone/.local/state/banto/supervisor",
+      installDir: "/home/someone/.local/state/banto",
+      configDir: "/home/someone/.config/banto",
+      unitsDirs: [],
+      reposRoot: "/w",
+      mainCwd: "/srv/banto/main",
+      home: "/home/someone",
+      configHome: "/home/someone/.config",
+    });
+    for (const dir of ["tools", "current", "releases"]) {
+      expect(moved.permissions.deny).toContain(`Edit(//home/someone/.local/state/banto/${dir}/**)`);
+    }
+  });
+
+  it("プロセスの環境（/proc）を Read で読ませない", () => {
+    expect(settings.permissions.deny).toContain("Read(//proc/**)");
+  });
+
+  it("banto の env ファイルの置き場を、読ませも書き換えさせもしない", () => {
+    expect(settings.permissions.deny).toContain("Read(//home/someone/.config/banto/**)");
+    expect(settings.permissions.deny).toContain("Edit(//home/someone/.config/banto/**)");
+    expect(settings.permissions.deny).toContain("Write(//home/someone/.config/banto/**)");
+  });
+
+  it("XDG_CONFIG_HOME を変えても、unit が %h で決め打ちしている env ファイルの置き場を読ませない", () => {
+    const moved = mainPermissionSettings({
+      stateDir: "/srv/banto",
+      supervisorDir: "/srv/banto/supervisor",
+      installDir: "/srv/banto",
+      configDir: "/home/someone/.xdg-config/banto",
+      unitsDirs: [],
+      reposRoot: "/w",
+      mainCwd: "/srv/banto/main",
+      home: "/home/someone",
+      configHome: "/home/someone/.xdg-config",
+    });
+    expect(moved.permissions.deny).toContain("Read(//home/someone/.xdg-config/banto/**)");
+    expect(moved.permissions.deny).toContain("Read(//home/someone/.config/banto/**)");
+  });
+
+  it("主人の checkout で Claude Code や direnv が sandbox の外で実行に使う設定を書き換えさせない", () => {
+    for (const path of ["/home/someone/work/*/*/.claude/**", "/home/someone/work/*/*/.mcp.json", "/home/someone/work/*/*/.envrc"]) {
+      expect(settings.permissions.deny).toContain(`Edit(/${path})`);
+      expect(settings.permissions.deny).toContain(`Write(/${path})`);
+    }
+  });
+
+  it("監督役が state の外にあるときは、その場所を止める", () => {
+    const outside = mainPermissionSettings({ stateDir: "/srv/banto", supervisorDir: "/home/someone/.local/state/banto/supervisor", installDir: "/srv/banto", configDir: "/home/someone/.config/banto", unitsDirs: [], reposRoot: "/w", mainCwd: "/srv/banto/main", home: "/home/someone", configHome: "/home/someone/.config" });
+    expect(outside.permissions.deny).toContain("Write(//home/someone/.local/state/banto/supervisor/**)");
+    expect(outside.permissions.deny).not.toContain("Write(//srv/banto/supervisor/**)");
   });
 
   it("画像の置き場を含め、どこへの書き込みも allow で先に許さない", () => {

@@ -4,6 +4,8 @@ import { mainSandboxSettings } from "../../src/worker/bash-sandbox";
 import { mainPermissionSettings } from "../../src/worker/file-access";
 import { MainSession, type MainQueryOptions, type MainSessionDeps } from "../../src/main/session";
 
+const STATE_LOCATIONS = { stateDir: "/state", supervisorDir: "/state/supervisor", installDir: "/state", configDir: "/home/someone/.config/banto", unitsDirs: ["/home/someone/.config/systemd/user"], reposRoot: "/home/someone/work", mainCwd: "/state/main", home: "/home/someone", configHome: "/home/someone/.config" };
+
 const INIT = (sessionId: string, apiKeySource = "none") => ({ type: "system", subtype: "init", apiKeySource, session_id: sessionId });
 
 type Turn = { text: string; options: MainQueryOptions };
@@ -34,6 +36,7 @@ function setup(query: MainSessionDeps["query"], sessionId?: string, status?: Mai
     query,
     env: { HOME: "/home/someone", ANTHROPIC_API_KEY: "secret" },
     cwd: "/state/main",
+    stateLocations: STATE_LOCATIONS,
     state: { sessionId, saveSessionId: async (id) => void saved.push(id) },
     newSessionId: () => "session-new",
     mcpServers: { banto: { type: "sdk" } },
@@ -110,7 +113,7 @@ describe("MainSession", () => {
     expect(calls[0]?.cwd).toBe("/state/main");
     expect(calls[0]?.permissionMode).toBe("auto");
     expect(calls[0]?.settingSources).toEqual(["user", "project"]);
-    expect(calls[0]?.settings).toEqual(mainPermissionSettings());
+    expect(calls[0]?.settings).toEqual(mainPermissionSettings(STATE_LOCATIONS));
     expect(calls[0]?.mcpServers).toEqual({ banto: { type: "sdk" } });
     expect(calls[0]?.allowedTools).toEqual(["mcp__banto__reply"]);
     expect(calls[0]?.systemPrompt).toEqual({ type: "preset", preset: "claude_code", append: "あなたは番頭です", snapshot: false });
@@ -289,6 +292,7 @@ describe("MainSession", () => {
         query,
         env: {},
         cwd: "/state/main",
+        stateLocations: STATE_LOCATIONS,
         state: { sessionId: undefined, saveSessionId: async () => {} },
         newSessionId: () => "session-new",
         mcpServers: {},
@@ -308,7 +312,7 @@ describe("MainSession", () => {
       session.stop();
       await running;
 
-      expect(calls[0]?.settings).toEqual({ ...mainPermissionSettings(), sandbox: sandboxFor("/a/.env.local") });
+      expect(calls[0]?.settings).toEqual({ ...mainPermissionSettings(STATE_LOCATIONS), sandbox: sandboxFor("/a/.env.local") });
     });
 
     it("投稿を渡す前に sandbox の設定を組み立て直して差し替え、あとからできた .env*.local も隠す", async () => {

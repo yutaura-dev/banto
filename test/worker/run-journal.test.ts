@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FileRunJournal } from "../../src/worker/run-journal";
+import { FileRunJournal, MAX_RECORDED_PROMPT_BYTES, recordablePrompt, TRUNCATED_PROMPT_NOTE } from "../../src/worker/run-journal";
 
 async function tempDir(): Promise<string> {
   return mkdtemp(join(tmpdir(), "banto-runs-"));
@@ -132,5 +132,52 @@ describe("FileRunJournal", () => {
     const journal = await FileRunJournal.open(path);
 
     expect(journal.list()).toEqual([{ threadId: "slack:C:1", origin: "delegate", resumes: 0 }]);
+  });
+});
+
+describe("番頭の文の記録（ADR-0028）", () => {
+  it("番頭の文を保存し、開き直しても残っている", async () => {
+    const path = join(await tempDir(), "worker-runs.json");
+    const journal = await FileRunJournal.open(path);
+
+    await journal.add({ threadId: "slack:C:1", origin: "delegate", resumes: 0, target: { org: "o", repo: "r" }, prompt: "テストを直して" });
+
+    expect((await FileRunJournal.open(path)).list()).toEqual([{ threadId: "slack:C:1", origin: "delegate", resumes: 0, target: { org: "o", repo: "r" }, prompt: "テストを直して" }]);
+  });
+
+  it("文字列でない文は読み捨て、run の記録は残す", async () => {
+    const path = join(await tempDir(), "worker-runs.json");
+    await writeFile(path, JSON.stringify([{ threadId: "slack:C:1", origin: "delegate", resumes: 0, prompt: { text: "x" } }]));
+
+    expect((await FileRunJournal.open(path)).list()).toEqual([{ threadId: "slack:C:1", origin: "delegate", resumes: 0 }]);
+  });
+
+  it("上限を超える文は、ファイルから読むときにも切り詰めて、その注記を残す", async () => {
+    const path = join(await tempDir(), "worker-runs.json");
+    await writeFile(path, JSON.stringify([{ threadId: "slack:C:1", origin: "delegate", resumes: 0, prompt: "あ".repeat(MAX_RECORDED_PROMPT_BYTES) }]));
+
+    const prompt = (await FileRunJournal.open(path)).list()[0]?.prompt ?? "";
+
+    expect(new TextEncoder().encode(prompt).length).toBeLessThanOrEqual(MAX_RECORDED_PROMPT_BYTES);
+    expect(prompt.endsWith(TRUNCATED_PROMPT_NOTE)).toBe(true);
+  });
+});
+
+describe("recordablePrompt", () => {
+  it("上限までの文はそのまま返す", () => {
+    const prompt = "a".repeat(MAX_RECORDED_PROMPT_BYTES);
+
+    expect(recordablePrompt(prompt)).toBe(prompt);
+  });
+
+  it("上限を超える文は、文字の途中で切らずに上限の中に収め、切り詰めた注記を付ける", () => {
+    const prompt = `${"a".repeat(MAX_RECORDED_PROMPT_BYTES - 1)}あいう`;
+
+    const recorded = recordablePrompt(prompt);
+
+    expect(new TextEncoder().encode(recorded).length).toBeLessThanOrEqual(MAX_RECORDED_PROMPT_BYTES);
+    expect(recorded.endsWith(`\n\n${TRUNCATED_PROMPT_NOTE}`)).toBe(true);
+    expect(recorded).not.toContain("�");
+    expect(prompt.startsWith(recorded.slice(0, -(TRUNCATED_PROMPT_NOTE.length + 2)))).toBe(true);
   });
 });

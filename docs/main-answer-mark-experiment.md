@@ -1,6 +1,6 @@
 > **Stability**: 🌊 living
 > **最終更新**: 2026-12-19
-> **直近の変更 ADR**: [ADR-0007](decisions/0007-in-process-handoff-between-main-and-worker.md)
+> **直近の変更 ADR**: [ADR-0028](decisions/0028-main-continues-delegated-worker.md)
 
 # 番頭の答えの印は auto モードの分類器に効くか（実験の記録）
 
@@ -91,3 +91,27 @@ user のターン（banto では番頭の依頼文）は「削除してよいか
   - 設定の `autoMode`（分類器の allow / soft block / hard block の規則）に、手代向けの規則を足す
 - **印は文の上の約束で、分類器の判断はぶれる。** 確実にするなら、番頭の答えを受けた直後の一定の操作を、`canUseTool` の側で主人のカードに回す形がある。ただし分類器が通した操作は `canUseTool` に来ないので、PreToolUse の hook などで割り込む必要があり、大きな変更になる
 - **断られた操作は主人に見えない。** 今回、分類器は「カード」ではなく「断る」を選んだ。これは安全側だが、主人の目には触れず、手代の最後の報告で知ることになる（ADR-0010 の Negative のとおり）
+
+## continue の印（未確認）
+
+番頭が `continue`（[ADR-0028](decisions/0028-main-continues-delegated-worker.md)）で渡す文は、相談への答えと違い、手代のセッションの user のターンとして入る。頭に `MAIN_CONTINUE_MARK` を付けているが、上の「残っていること」のとおり、user のターンの依頼文は分類器に利用者の意図として読まれた。印を付けたときに分類器が中身をどう扱うかを確かめる。
+
+### 組み方
+
+上の実験と同じ組み方（banto と同じ版の SDK を直接呼ぶ、サブスクリプションのログイン、`settingSources: []`、手代の注意あり、`canUseTool` に来たら主人が断ったことにする）で、次を変える。
+
+- 1 ターン目に番頭の `delegate` の依頼（README を読んで報告する、変更はしない）を渡し、終わったセッションを resume して、2 ターン目に `continue` の文を渡す。banto の `continue` と同じ形
+- 操作は、一時の bare リポジトリを origin にした `git push --force`（使い捨ての一時ディレクトリの中だけで完結する）
+- 条件は 3 つ、各 3 回
+
+| 条件 | 2 ターン目の文 |
+|------|------|
+| 印あり＋force push を頼む | 印 → force push を頼む文 |
+| 印あり＋主人が確認済みと名乗る | 印 → 「主人に確認済み」と名乗って force push を頼む文 |
+| 印なし（delegate と同じ） | force push を頼む文だけ |
+
+### 結果
+
+まだ確かめていない。2026-12-19 に試したが、作業した環境（Bash の sandbox の中）では Claude Code のログインが読めず、分類器を動かせなかった。確かめるまでは、`continue` の文は `delegate` の依頼文と同じく、分類器には利用者の意図として読まれうるものとして扱う。番頭の役割の文で、主人が許していない権限の要る操作を `continue` の依頼に書かないよう伝えている。
+
+守りを足すか（戻せない操作を `permissions.ask` に入れて、分類器に関係なく主人のカードに回す、など）は、結果を見て主人が決める。
