@@ -234,6 +234,8 @@ const definitionStore = new AppliedDefinitionStore(
 );
 // チーフの道具用と回復用の立ち上げ直しで共有し、二重に頼まないための印
 const restartLatch = new RestartLatch();
+// 劣化の知らせを抑える窓。回復の時刻と同じく state の外に置く（理由は DefinitionGateDeps の noticeWindow）
+const noticeWindowPath = runtimePath("agent-definitions-state-notice.json");
 const definitionGate = await DefinitionGate.open({
   definitions: agentDefinitions,
   reload: async (id) => (await loadAgentDefinitions())[id],
@@ -281,6 +283,21 @@ const definitionGate = await DefinitionGate.open({
     }
   },
   warn: (message, fields) => console.warn(message, fields),
+  ...(noticeWindowPath === undefined
+    ? {}
+    : {
+        noticeWindow: {
+          read: async () => {
+            const parsed: unknown = JSON.parse(await readFile(noticeWindowPath, "utf8"));
+            const { hash, at } = (parsed ?? {}) as Record<string, unknown>;
+            return typeof hash === "string" && typeof at === "number" ? { hash, at } : undefined;
+          },
+          write: async (entry) => {
+            await mkdir(dirname(noticeWindowPath), { recursive: true });
+            await writeFile(noticeWindowPath, JSON.stringify(entry));
+          },
+        },
+      }),
 });
 const chiefToolsAtStart = definitionGate.effective("chief").tools;
 const personaFiles = new PersonaFiles({
@@ -853,8 +870,13 @@ function sweepWorktrees(): void {
  * 無ければ undefined を返し、呼び出し側は立ち上げ直さない（周期的な立ち上げ直しを確かめられないため）
  */
 function recoveryStampPath(): string | undefined {
+  return runtimePath("agent-definitions-recovered-at");
+}
+
+/** $XDG_RUNTIME_DIR/banto/ の下のパス。無ければ undefined */
+function runtimePath(name: string): string | undefined {
   const runtime = process.env.XDG_RUNTIME_DIR;
-  return runtime === undefined || runtime === "" ? undefined : join(runtime, "banto", "agent-definitions-recovered-at");
+  return runtime === undefined || runtime === "" ? undefined : join(runtime, "banto", name);
 }
 
 function logRecoveredRun(run: RecoveredRun): void {

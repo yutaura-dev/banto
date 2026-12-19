@@ -82,12 +82,13 @@ type StoreData = {
    */
   afterCorruption?: true;
   /**
-   * 最低限の値に倒れているあいだに、拒んだ中身を尋ねた（拒まれた・出し直した）時刻。出し直しを 24 時間に一度までにするため
+   * 最低限の値に倒れているあいだに、主人が答えた（拒んだ・期限が切れた）時刻。拒んだ中身の出し直しを 24 時間に一度までにするため
    */
   askedAt?: Partial<Record<AgentId, number>>;
-  /** 最低限の値に倒れていることを #main に知らせた中身と時刻。同じ中身の知らせを 24 時間に一度までにするため */
-  stateNotice?: { hash: string; at: number };
 };
+
+/** 最後に知らせた状態の中身と時刻 */
+export type NoticeWindowEntry = { hash: string; at: number };
 
 function emptyData(): StoreData {
   return { agents: {}, denied: {}, noticed: {} };
@@ -287,7 +288,7 @@ async function writeDurably(path: string, text: string): Promise<void> {
  */
 function parseStore(value: unknown): Parsed {
   if (!isObject(value)) throw new Error("記録が key: value の形ではありません");
-  const { version, agents, denied, noticed, afterCorruption, askedAt, stateNotice } = value;
+  const { version, agents, denied, noticed, afterCorruption, askedAt } = value;
   if (typeof version !== "number" || !Number.isInteger(version) || version < 1) throw new Error("記録の版がありません");
   const lenient = version > STORE_VERSION;
   const dropped: Record<string, FieldKey[]> = {};
@@ -299,9 +300,11 @@ function parseStore(value: unknown): Parsed {
   if (!isObject(denied) || !isObject(noticed)) fail("記録の denied・noticed の形が誤っています", undefined, []);
   const data = emptyData();
   if (afterCorruption === true) data.afterCorruption = true;
-  else if (afterCorruption !== undefined) fail("afterCorruption の形が誤っています", undefined, []);
-  if (isObject(stateNotice) && typeof stateNotice.hash === "string" && typeof stateNotice.at === "number") data.stateNotice = { hash: stateNotice.hash, at: stateNotice.at };
-  else if (stateNotice !== undefined) fail("stateNotice の形が誤っています", undefined, []);
+  else if (afterCorruption !== undefined) {
+    // 新しい版で読めない形のときは、劣化している側（壊れたあとの記録）に倒す。読めないことを理由に段 1 の値へ戻さないため
+    if (lenient) data.afterCorruption = true;
+    else fail("afterCorruption の形が誤っています", undefined, []);
+  }
   if (askedAt !== undefined && !isObject(askedAt)) fail("askedAt の形が誤っています", undefined, []);
   for (const id of PERSONA_ROLES) {
     const agent = isObject(agents) ? agents[id] : undefined;
@@ -376,6 +379,12 @@ export type DefinitionGateDeps = {
   warn: (message: string, fields?: Record<string, unknown>) => void;
   /** チャンネルの引き当ての締め切り（ミリ秒） */
   resolveTimeoutMs?: number;
+  /**
+   * 劣化の知らせを抑える窓（最後に知らせた状態と時刻）の置き場所。記録の外（$XDG_RUNTIME_DIR の下）に置く。
+   * 記録の外に置く理由: 知らせた時刻を残すためだけに記録を書き直さず（壊れた記録を書き直すと、壊れたあとの印が恒久になる）、読み取り専用のあいだも窓を効かせるため。
+   * 無いときは、立ち上がるたびに知らせる
+   */
+  noticeWindow?: { read: () => Promise<NoticeWindowEntry | undefined>; write: (entry: NoticeWindowEntry) => Promise<void> };
   now?: () => number;
 };
 
@@ -505,7 +514,7 @@ export class DefinitionGate {
 
   /**
    * 最低限の値で動いている欄があれば、agent と欄を挙げて #main に知らせる。同じ状態と欄のあいだは 24 時間に一度まで。
-   * 書けないとき（読めない・新しい版）は知らせた時刻を残せないので、立ち上がるたびに知らせる
+   * 窓を読めない・書けないときは、知らせる側に倒す
    */
   private async noticeState(): Promise<void> {
     const degraded = PERSONA_ROLES.map((id) => [id, this.degradedFields(id)] as const).filter(([, keys]) => keys.length > 0);
@@ -518,7 +527,7 @@ export class DefinitionGate {
     // 壊れた直後と、壊れたあとに書き直した記録を同じ状態として数える理由: 書き直しただけで、同じ知らせを 24 時間を待たずに出し直さないため
     const kind = this.state.kind === "ok" || this.state.kind === "fresh" ? "corrupt" : this.state.kind;
     const hash = createHash("sha256").update(JSON.stringify([kind, degraded])).digest("hex");
-    const last = this.data.stateNotice;
+    const last = await this.deps.noticeWindow?.read().catch(() => undefined);
     if (last?.hash === hash && this.now() - last.at < DEGRADED_REMIND_MS) return;
     const fields = degraded.map(([id, keys]) => `- ${this.deps.labels[id]}: ${keys.join(", ")}`).join("\n");
     const minimum = "最低限の値（チーフは話す・答えるだけ、担当は道具もリポジトリも無し）";
@@ -533,11 +542,11 @@ export class DefinitionGate {
       }
     })();
     await this.tell("chief", text);
-    await this.serial(() =>
-      this.commit((data) => {
-        data.stateNotice = { hash, at: this.now() };
-      }),
-    );
+    try {
+      await this.deps.noticeWindow?.write({ hash, at: this.now() });
+    } catch (error) {
+      this.deps.warn("recording when the degraded state was noticed failed; will notice again on next start", { error: errorText(error) });
+    }
   }
 
   private async lookupChannels(): Promise<ChannelLookup | { error: string }> {
@@ -658,12 +667,6 @@ export class DefinitionGate {
       const asked = this.data.askedAt?.[id];
       if (!degraded || record !== undefined || (asked !== undefined && this.now() - asked < DEGRADED_REMIND_MS)) return;
       reask = true;
-      const saved = await this.serial(() =>
-        this.commit((data) => {
-          (data.askedAt ??= {})[id] = this.now();
-        }),
-      );
-      if (!saved) return;
     }
     let outcome: ApprovalOutcome;
     try {
@@ -690,8 +693,12 @@ export class DefinitionGate {
         return;
       }
       case "expired":
+        // 出し直したカードに主人が答えなかったことも答えとして数え、出し直しを 24 時間に一度までにする。
+        // 出し直しでないカードでは記録しない: askedAt は拒んだ中身の出し直しにしか効かず、壊れた記録を書き直す理由にしないため
+        if (reask) await this.serial(() => this.commit((data) => void ((data.askedAt ??= {})[id] = this.now())));
+        return;
       case "cancelled":
-        // 覚えない。次に立ち上がったときに、もう一度尋ねる
+        // 覚えない。banto 自身が止まってカードが切れただけなので、次に立ち上がったときに、もう一度尋ねる
         return;
     }
   }
@@ -771,7 +778,7 @@ export class DefinitionGate {
     });
     const notYet = keys.filter((key) => NOT_YET_EFFECTIVE.includes(key));
     const note = reask
-      ? "以前拒んだ中身ですが、記録が壊れたあと最低限の値で動いているので、24 時間ごとにもう一度尋ねます。拒むと、最低限の値のまま動きます"
+      ? "以前拒んだ中身ですが、記録が壊れたあと最低限の値で動いているので、24 時間ごとにもう一度尋ねます。拒むと、最低限の値のまま動きます。狭い値で許したいときは、先に agent.md を狭めてください。狭める変更はカードなしで効きます"
       : record !== undefined
         ? undefined
         : this.degradedFields(definition.id).length > 0

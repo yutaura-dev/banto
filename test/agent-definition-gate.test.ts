@@ -59,11 +59,13 @@ type Asked = { id: AgentId; input: Record<string, unknown> };
 let dir: string;
 let storePath: string;
 let markerPath: string;
+let noticeWindow: { hash: string; at: number } | undefined;
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "definition-gate-"));
   storePath = join(dir, "agent-definitions-applied.json");
   markerPath = join(dir, "agent-definitions-written.json");
+  noticeWindow = undefined;
 });
 
 afterEach(async () => {
@@ -103,6 +105,10 @@ function setup(
     notify: async (id, text) => void notices.push({ id, text }),
     onApplied: (id) => void applied.push(id),
     warn: (message) => warnings.push(message),
+    noticeWindow: {
+      read: async () => noticeWindow,
+      write: async (value) => void (noticeWindow = value),
+    },
   };
   return { deps, asked, notices, warnings, applied };
 }
@@ -659,6 +665,73 @@ describe("劣化したまま黙らない（記録が壊れたあと）", () => {
     expect(later.notices.some((notice) => notice.text.includes("最低限の値"))).toBe(true);
   });
 
+  async function denyAfterCorruption(): Promise<void> {
+    await corruptAfterDeny();
+    const again = setup({ definitions: { developer: WIDENED }, outcome: { kind: "deny", by: "OWNER" } });
+    again.deps.now = () => 0;
+    await (await DefinitionGate.open(again.deps)).review();
+  }
+
+  it("出し直したカードが banto の停止で取り消されたら、24 時間を待たずに次の起動でまた出す", async () => {
+    await denyAfterCorruption();
+    const cancelled = setup({ definitions: { developer: WIDENED }, outcome: { kind: "cancelled" } });
+    cancelled.deps.now = () => 25 * HOUR;
+    await (await DefinitionGate.open(cancelled.deps)).review();
+
+    const next = setup({ definitions: { developer: WIDENED }, outcome: { kind: "expired" } });
+    next.deps.now = () => 26 * HOUR;
+    await (await DefinitionGate.open(next.deps)).review();
+
+    expect(cancelled.asked.filter((card) => card.id === "developer")).toHaveLength(1);
+    expect(next.asked.filter((card) => card.id === "developer")).toHaveLength(1);
+  });
+
+  it("出し直したカードが期限切れになったら、24 時間は出し直さない", async () => {
+    await denyAfterCorruption();
+    const expired = setup({ definitions: { developer: WIDENED }, outcome: { kind: "expired" } });
+    expired.deps.now = () => 25 * HOUR;
+    await (await DefinitionGate.open(expired.deps)).review();
+
+    const soon = setup({ definitions: { developer: WIDENED }, outcome: { kind: "expired" } });
+    soon.deps.now = () => 48 * HOUR;
+    await (await DefinitionGate.open(soon.deps)).review();
+
+    expect(expired.asked.filter((card) => card.id === "developer")).toHaveLength(1);
+    expect(soon.asked.filter((card) => card.id === "developer")).toEqual([]);
+  });
+
+  it("出し直すカードには、狭い値で許したいときは先に agent.md を狭めればよいと書き添える", async () => {
+    await denyAfterCorruption();
+    const { deps, asked } = setup({ definitions: { developer: WIDENED }, outcome: { kind: "expired" } });
+    deps.now = () => 25 * HOUR;
+
+    await (await DefinitionGate.open(deps)).review();
+
+    expect(asked.find((card) => card.id === "developer")?.input.note).toContain("先に agent.md を狭め");
+  });
+
+  it("壊れた記録で立ち上がっても、知らせた時刻を残すためだけに記録を書き直さない", async () => {
+    await writeFile(storePath, "{ broken");
+    const { deps, notices } = setup({ outcome: { kind: "expired" } });
+
+    await (await DefinitionGate.open(deps)).review();
+
+    expect(notices.some((notice) => notice.text.includes("壊れていた"))).toBe(true);
+    expect(await readFile(storePath, "utf8")).toBe("{ broken");
+  });
+
+  it("知らせを抑える窓を置けないときは、立ち上がるたびに知らせる", async () => {
+    await writeFile(storePath, "{ broken");
+    const first = setup({ outcome: { kind: "expired" } });
+    first.deps.noticeWindow = undefined;
+    await (await DefinitionGate.open(first.deps)).review();
+    const second = setup({ outcome: { kind: "expired" } });
+    second.deps.noticeWindow = undefined;
+    await (await DefinitionGate.open(second.deps)).review();
+
+    expect(second.notices.some((notice) => notice.text.includes("壊れていた"))).toBe(true);
+  });
+
   it("劣化していないときに拒んだ中身は、これまでどおり出し直さない", async () => {
     const widened = { ...DEVELOPER, delegatesTo: ["chief"] };
     await approveAll();
@@ -694,6 +767,29 @@ describe("新しい版の記録の読めない欄", () => {
     expect((await readdir(dir)).some((name) => name.includes(".corrupt-"))).toBe(true);
     expect(notices.some((notice) => notice.text.includes("新しい版"))).toBe(true);
     expect(notices.some((notice) => notice.text.includes("記録し直し"))).toBe(false);
+  });
+
+  it("読み取り専用のあいだも、同じ劣化の知らせは 24 時間に一度までにする", async () => {
+    await writeNewer({ developer: { fields: { repos: 42 }, sources: {} } });
+    const first = setup();
+    first.deps.now = () => 0;
+    await (await DefinitionGate.open(first.deps)).review();
+    const soon = setup();
+    soon.deps.now = () => 60 * 60 * 1000;
+    await (await DefinitionGate.open(soon.deps)).review();
+
+    expect(first.notices.some((notice) => notice.text.includes("新しい版"))).toBe(true);
+    expect(soon.notices.filter((notice) => notice.text.includes("新しい版"))).toEqual([]);
+  });
+
+  it("afterCorruption が読めない形なら、壊れたあとの記録として最低限の値に倒す", async () => {
+    await writeFile(markerPath, JSON.stringify({ written: true }));
+    await writeFile(storePath, JSON.stringify({ version: 99, agents: {}, denied: {}, noticed: {}, afterCorruption: "maybe" }));
+    const { deps } = setup({ outcome: { kind: "expired" } });
+
+    const gate = await DefinitionGate.open(deps);
+
+    expect(gate.effective("developer").repos).toEqual([]);
   });
 
   it("agents の形が誤っていれば、すべての agent のすべての欄を落とした扱いにする", async () => {
