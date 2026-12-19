@@ -9,7 +9,10 @@ export type SessionEntry = { threadId: string; session: WorkerSession; lastActiv
 /** delegated は番頭が delegate で始めた印と依頼のリポジトリ、continues は番頭が continue で続けた回数（ADR-0028） */
 type StoredSession = WorkerSession & { lastActiveAt: string; delegated?: RunTarget; continues?: number };
 
-export type FileSessionStoreOptions = { now?: () => number };
+/** 壊れていた対応表を退避したことの知らせ。backupPath は退避した先 */
+export type SessionStoreCorruption = { path: string; backupPath: string; error: unknown };
+
+export type FileSessionStoreOptions = { now?: () => number; onCorrupt?: (report: SessionStoreCorruption) => void };
 
 export class FileSessionStore implements SessionLookup {
   // 書き込みを 1 本に並べる理由: 同じ一時ファイルを同時に書くと、あとの rename が失敗したり、書きかけの中身が本体になったりするため
@@ -21,8 +24,8 @@ export class FileSessionStore implements SessionLookup {
     private readonly now: () => number,
   ) {}
 
-  static async open(path: string, { now = Date.now }: FileSessionStoreOptions = {}): Promise<FileSessionStore> {
-    const { sessions, filled } = await readSessions(path, new Date(now()).toISOString());
+  static async open(path: string, { now = Date.now, onCorrupt = reportCorruption }: FileSessionStoreOptions = {}): Promise<FileSessionStore> {
+    const { sessions, filled } = await readSessions(path, now(), onCorrupt);
     const store = new FileSessionStore(path, sessions, now);
     // 時刻の無い対応にすぐ書き戻す理由: 書き戻さないと再起動のたびに「開いた時刻」が進み、いつまでも片付けられないため
     if (filled) await store.save();
@@ -104,7 +107,12 @@ export class FileSessionStore implements SessionLookup {
   }
 }
 
-async function readSessions(path: string, openedAt: string): Promise<{ sessions: Map<string, StoredSession>; filled: boolean }> {
+async function readSessions(
+  path: string,
+  openedAtMs: number,
+  onCorrupt: (report: SessionStoreCorruption) => void,
+): Promise<{ sessions: Map<string, StoredSession>; filled: boolean }> {
+  const openedAt = new Date(openedAtMs).toISOString();
   let content: string;
   try {
     content = await readFile(path, "utf8");
@@ -112,10 +120,17 @@ async function readSessions(path: string, openedAt: string): Promise<{ sessions:
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { sessions: new Map(), filled: false };
     throw error;
   }
-  // 壊れていても空として続けない理由: 空で上書き保存すると、既存スレッドの続きが二度と再開できなくなる。
-  const parsed: unknown = JSON.parse(content);
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new Error(`session store is not an object: ${path}`);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error(`session store is not an object: ${path}`);
+  } catch (error) {
+    // 壊れていたら退避して空で続ける理由: 起動を止めると、監督役が再起動を繰り返すだけで番頭も手代も動かず、主人が手で直すまで戻らないため。
+    // 空で上書きして既存スレッドの続きを失わないよう、元の中身は退避した先に残し、主人が読んで戻せるようにする
+    const backupPath = `${path}.corrupt-${openedAt.replace(/[:.]/g, "-")}`;
+    await rename(path, backupPath);
+    onCorrupt({ path, backupPath, error });
+    return { sessions: new Map(), filled: false };
   }
   const sessions = new Map<string, StoredSession>();
   let filled = false;
@@ -149,4 +164,8 @@ function isWorkerSession(value: unknown): value is WorkerSession {
 function readDelegated(value: unknown): RunTarget | undefined {
   const { org, repo } = (value ?? {}) as Record<string, unknown>;
   return typeof org === "string" && typeof repo === "string" ? { org, repo } : undefined;
+}
+
+function reportCorruption({ path, backupPath, error }: SessionStoreCorruption): void {
+  console.error("worker sessions file is broken; moved it aside and started empty", { path, backupPath, error });
 }

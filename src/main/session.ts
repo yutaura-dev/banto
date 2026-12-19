@@ -2,7 +2,7 @@ import type { ApprovalRequest } from "../worker/agent";
 import { denialMessage, type ApprovalOutcome } from "../worker/approval";
 import { workerEnv } from "../worker/env";
 import type { BashSandboxSettings } from "../worker/bash-sandbox";
-import { mainPermissionSettings, type SessionSettings } from "../worker/file-access";
+import { mainPermissionSettings, type MainStateLocations, type SessionSettings } from "../worker/file-access";
 
 type PermissionDecision = { behavior: "allow" } | { behavior: "deny"; message: string };
 
@@ -38,6 +38,8 @@ export type MainSessionDeps = {
   query: MainQuery;
   env: Record<string, string | undefined>;
   cwd: string;
+  /** 番頭に書き換えさせない banto の状態の置き場所（ADR-0028） */
+  stateLocations: MainStateLocations;
   state: { sessionId: string | undefined; saveSessionId(sessionId: string): Promise<void> };
   newSessionId: () => string;
   mcpServers: Record<string, unknown>;
@@ -148,7 +150,7 @@ export class MainSession {
       permissionMode: "auto",
       settingSources: ["user", "project"],
       // 番頭も .env*.local を読まない理由: 番頭は手代の報告など外から届く文も読むので、値を読めると誘導されて漏らす経路になるため（ADR-0019）
-      settings: sandbox === undefined ? mainPermissionSettings() : { ...mainPermissionSettings(), sandbox },
+      settings: sandbox === undefined ? mainPermissionSettings(this.deps.stateLocations) : { ...mainPermissionSettings(this.deps.stateLocations), sandbox },
       ...(resuming === undefined ? { sessionId: this.deps.newSessionId() } : { resume: resuming }),
       ...(this.deps.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: this.deps.claudeExecutable }),
       mcpServers: this.deps.mcpServers,

@@ -458,6 +458,7 @@ const mainSession = new MainSession({
   query: query as unknown as MainQuery,
   env: process.env,
   cwd: config.main.cwd,
+  stateLocations: { stateDir: dirname(config.sessionStorePath), supervisorDir: config.supervisor.dir },
   state: { sessionId: mainState.sessionId, saveSessionId: (sessionId) => mainState.saveSessionId(sessionId) },
   newSessionId: () => crypto.randomUUID(),
   mcpServers: { banto: bantoTools },

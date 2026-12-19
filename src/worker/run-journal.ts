@@ -137,7 +137,8 @@ async function readRecords(path: string, onCorrupt: (error: unknown) => void): P
   return records;
 }
 
-// 手代の対応表と違い、壊れていたら空で続ける理由: 失うのは止まった run の再開と知らせだけで、起動を止めると番頭も手代も動かなくなるため
+// 壊れていたら空で続ける理由: 起動を止めると番頭も手代も動かなくなるため。
+// 手代の対応表（session-store）と違って退避しない理由: 失うのは止まった run の再開と知らせだけで、対応表のように既存スレッドの続きを失わないため
 function parseArray(content: string, path: string, onCorrupt: (error: unknown) => void): unknown[] {
   try {
     const parsed: unknown = JSON.parse(content);

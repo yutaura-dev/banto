@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FileSessionStore } from "../../src/worker/session-store";
@@ -33,11 +33,36 @@ describe("FileSessionStore", () => {
     expect(reopened.get("thread-1")).toEqual(SESSION);
   });
 
-  it("壊れたファイルは空として扱わず、開くときにエラーにする", async () => {
-    const path = join(dir, "sessions.json");
-    await writeFile(path, "{not json");
+  describe("壊れたファイル", () => {
+    const OPENED_AT = Date.parse("2026-12-19T01:02:03.456Z");
 
-    await expect(FileSessionStore.open(path)).rejects.toThrow();
+    it.each([
+      ["JSON として読めない", "{not json"],
+      ["対応表の形でない", "[1, 2]"],
+    ])("%s ときは、中身を .corrupt-<時刻> に退避し、空の対応表で開いて知らせる", async (_label, content) => {
+      const path = join(dir, "sessions.json");
+      await writeFile(path, content);
+      const reported: { backupPath: string }[] = [];
+
+      const store = await FileSessionStore.open(path, { now: () => OPENED_AT, onCorrupt: (report) => reported.push(report) });
+
+      const backupPath = `${path}.corrupt-2026-12-19T01-02-03-456Z`;
+      expect(store.entries()).toEqual([]);
+      expect(await readFile(backupPath, "utf8")).toBe(content);
+      expect(await Bun.file(path).exists()).toBe(false);
+      expect(reported).toEqual([expect.objectContaining({ backupPath })]);
+    });
+
+    it("退避したあとに保存しても、退避した中身は上書きしない", async () => {
+      const path = join(dir, "sessions.json");
+      await writeFile(path, "{not json");
+      const store = await FileSessionStore.open(path, { now: () => OPENED_AT, onCorrupt: () => {} });
+
+      await store.set("thread-1", SESSION);
+
+      expect(await readFile(`${path}.corrupt-2026-12-19T01-02-03-456Z`, "utf8")).toBe("{not json");
+      expect((await FileSessionStore.open(path)).get("thread-1")).toEqual(SESSION);
+    });
   });
 
   it("保存先のディレクトリが無ければ作る", async () => {

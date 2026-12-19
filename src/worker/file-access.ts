@@ -56,14 +56,41 @@ export function workerPermissionSettings({
   };
 }
 
+/** 番頭に書き換えさせない banto の状態の置き場所。stateDir は state の根、supervisorDir は監督役の置き場所（ADR-0017） */
+export type MainStateLocations = { stateDir: string; supervisorDir: string };
+
 /**
- * 番頭のファイルの道具の範囲。.env*.local を読ませないことだけを足す。
+ * 番頭のファイルの道具の範囲。.env*.local を読ませないことと、banto の状態ファイルを書き換えさせないことを足す（ADR-0028）。
  * 読む範囲を絞らない理由: 番頭は手代のブランチや PR を読んで確かめ、レビューするため。
- * 書き込みを絞らない理由: 番頭は役割の文で、画像の置き場のほかは何も書き換えない役と決めてあるため（ADR-0019、ADR-0023）。
+ * 書き込みをそれ以上絞らない理由: 番頭は役割の文で、画像の置き場のほかは何も書き換えない役と決めてあるため（ADR-0019、ADR-0023）。
  * 画像の置き場に Edit の allow を付けない理由: allow のルールはパスの名前で当たるので、置き場の中に symlink を置かれると、
  * その先（置き場の外）への書き込みまで主人に尋ねずに通しうるため。置き場は番頭の作業ディレクトリの下にあり、
  * auto の分類器が通すかどうかを決める。決めきれないときだけ主人のカードが出る
  */
-export function mainPermissionSettings(): PermissionSettings {
-  return { permissions: { deny: SECRET_ENV_FILE_DENY_RULES } };
+export function mainPermissionSettings(locations: MainStateLocations): PermissionSettings {
+  return { permissions: { deny: [...SECRET_ENV_FILE_DENY_RULES, ...stateWriteDenyRules(locations)] } };
+}
+
+/**
+ * state の直下の JSON（手代の対応表、run の記録、番頭の状態など）と、監督役・リリースの置き場への書き込みを拒む。
+ * 番頭は外から届く文（手代の報告など）を読むので、誘導されて continue の印や再開の記録を書き換えないようにするため。
+ * state を丸ごと（stateDir/**）止めない理由: 番頭の作業ディレクトリ（stateDir/main、画像の置き場を含む）も止まるため。
+ * 直下の JSON を `*.json` で当てる理由: `*` は `/` をまたがないので、main/ の下の JSON には当たらない（ADR-0028 で確かめた）。
+ * 同梱の CLI（0.3.347）では Write の道具を止めるのは Edit のルールで、Write(...) のルールは効かなかった
+ * （test/worker/main-state-deny.sdk.test.ts）。それでも Write を並べる理由: 版が上がって Write の名前で当たるようになっても止まるようにするため。
+ * Bash からの書き込みは止められない。Bash の sandbox が書き込みを作業ディレクトリに限るときだけ、全体で守られる
+ */
+function stateWriteDenyRules({ stateDir, supervisorDir }: MainStateLocations): string[] {
+  const state = resolve(stateDir);
+  const targets = [
+    `${state}/*.json`,
+    `${state}/*.json.tmp`,
+    `${resolve(supervisorDir)}/**`,
+    `${state}/source.git/**`,
+    `${state}/releases/**`,
+    // current はリリースを指す symlink。名前で当たるルールなので、current 経由の書き込みも止める
+    `${state}/current/**`,
+  ];
+  // `//` で始める理由は SECRET_ENV_FILE_DENY_RULES と同じ（根からの絶対パスにするため）
+  return [...new Set(targets)].flatMap((path) => [`Edit(/${path})`, `Write(/${path})`]);
 }
