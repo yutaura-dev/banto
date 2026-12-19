@@ -12,6 +12,11 @@ describe("番頭の役割の文", () => {
     expect(MAIN_INSTRUCTIONS).toContain("マージ");
   });
 
+  it("表や比較など文より見やすいときだけ blocks を使い、普段は text だけでよいと伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("blocks");
+    expect(MAIN_INSTRUCTIONS).toContain("普段は text だけで足ります");
+  });
+
   it("ほかのリポジトリの PR のマージは、主人に聞くと伝える", () => {
     expect(MAIN_INSTRUCTIONS).toContain("ほかのリポジトリの PR は、マージしてよいか主人に聞いてください");
   });

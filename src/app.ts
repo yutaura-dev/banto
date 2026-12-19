@@ -13,6 +13,7 @@ import { fetchMessagesSince } from "./adapters/chat/history";
 import { APPROVE_ACTION_ID, DENY_ACTION_ID } from "./adapters/chat/render";
 import { postInPieces, splitForMessage } from "./adapters/chat/split-text";
 import { isThreadInChannel, toMainMessage, toWorkerMessage, type IncomingChatMessage } from "./adapters/chat/translate";
+import { MAX_BLOCKS_PER_MESSAGE, postBlocks, slackBlocksSchema } from "./adapters/slack/blocks-message";
 import { asPersonaChatApi, chatSdkWebClient, SlackPersonas, type Persona } from "./adapters/slack/persona";
 import { slackOutgoingMessage } from "./adapters/slack/message-link";
 import { planStatusSurface } from "./adapters/slack/status-message";
@@ -70,6 +71,7 @@ const SHUTDOWN_GRACE_MS = 10 * 60 * 1000;
 // 1 時間おきにする理由: 片付けまでの期間は日の単位なので、これより細かく見ても片付く時刻はほとんど変わらないため
 const WORKTREE_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 const run = promisify(execFile);
+const BLOCKS_TOOL_NOTE = `blocks（任意）は Slack の Block Kit のブロックの配列（${MAX_BLOCKS_PER_MESSAGE} 個まで）で、渡すと text は通知と代わりの文になる。Slack に断られたら text だけで送り直す`;
 
 const config = loadWorkerConfig(process.env);
 // 起動の前に確かめる理由: 無いまま動き出すと、番頭も手代も Claude Code が sandbox を作れずに断り、原因が分かりにくいため
@@ -228,8 +230,16 @@ const mainTools = createMainToolHandlers({
   conversation: {
     post: personas.speaking(mainPersona, (text: string) => postMainText(bot.channel(mainChannelId), text)),
     reply: personas.speaking(mainPersona, (threadId: string, text: string) => postMainText(bot.thread(threadId), text)),
+    // slack.client から送る理由: personas を入れてあるので、Chat SDK を通らなくても番頭の名前とアイコンが付くため
+    postLayout: personas.speaking(mainPersona, (text: string, layout: unknown[]) =>
+      postBlocks(slack.client, config.slack.botToken, { channel: config.slack.mainChannelId }, text, layout),
+    ),
+    replyLayout: personas.speaking(mainPersona, (threadId: string, text: string, layout: unknown[]) =>
+      postBlocks(slack.client, config.slack.botToken, slack.decodeThreadId(threadId), text, layout),
+    ),
   },
   isMainThread: (threadId) => isThreadInChannel(threadId, mainChannelId),
+  onLayoutRejected: (reason) => console.warn("Slack rejected the main's blocks; posted the text instead", { reason }),
 });
 const deployRepo = config.deployRepo;
 const deploy =
@@ -313,8 +323,18 @@ const delegate = createDelegateHandler({
 const bantoTools = createSdkMcpServer({
   name: "banto",
   tools: [
-    tool("reply", "#main のスレッドに返信する。主人がスレッドの中で話しているときだけ使う", { thread_id: z.string(), text: z.string() }, mainTools.reply),
-    tool("post", "#main のトップレベルに投稿する。主人のトップレベルの投稿への返事と、自分から話を切り出すときに使う", { text: z.string() }, mainTools.post),
+    tool(
+      "reply",
+      `#main のスレッドに返信する。主人がスレッドの中で話しているときだけ使う。${BLOCKS_TOOL_NOTE}`,
+      { thread_id: z.string(), text: z.string(), blocks: slackBlocksSchema.optional() },
+      mainTools.reply,
+    ),
+    tool(
+      "post",
+      `#main のトップレベルに投稿する。主人のトップレベルの投稿への返事と、自分から話を切り出すときに使う。${BLOCKS_TOOL_NOTE}`,
+      { text: z.string(), blocks: slackBlocksSchema.optional() },
+      mainTools.post,
+    ),
     tool(
       "delegate",
       "手代に仕事を頼む。#worker に依頼を投稿し、そのスレッドで手代が動く。repo は <org>/<repo>（base を変えるなら <org>/<repo>@<branch>）。終わると <worker-report> が届く",

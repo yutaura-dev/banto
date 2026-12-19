@@ -77,12 +77,13 @@
 - [ADR-0019: 手代のファイルの届く範囲を Claude Code の権限設定で絞り、.env*.local の値を見せない](decisions/0019-limit-file-access-with-claude-code-permissions.md)
 - [ADR-0020: 主人のカードの承認を受けて、番頭が NixOS の switch を始める](decisions/0020-nixos-switch-on-owner-approval.md)
 - [ADR-0021: Bash を Claude Code の sandbox（bubblewrap）で動かし、番頭と手代に別々の設定を渡す](decisions/0021-bash-sandbox-per-session.md)
+- [ADR-0022: 番頭の post / reply に Block Kit のブロックを添えられるようにし、断られたら文で送り直す](decisions/0022-main-posts-with-block-kit-layout.md)
 
 ## 外部依存
 
 | 依存先 | 用途 | リスク |
 |--------|------|--------|
-| Slack（Socket Mode、Web API） | 会話の場。番頭の様子（plan ブロック）だけは Chat SDK を通さず Web API を直接呼ぶ（ADR-0013） | 仕様変更。Slack 依存は Chat SDK の adapter と起動時の設定に閉じ込める |
+| Slack（Socket Mode、Web API） | 会話の場。番頭の様子（plan ブロック）と、番頭が blocks を添えた post / reply は Chat SDK を通さず Web API を直接呼ぶ（ADR-0013、ADR-0022） | 仕様変更。Slack 依存は Chat SDK の adapter と起動時の設定に閉じ込める |
 | Chat SDK | 会話の場との接続、途中経過の表示、承認のカード | 変化が速い。banto 側は `Conversation` の型の裏に隠す |
 | Claude Agent SDK | 番頭と手代の実行と承認 | 変化が速い。サブスクリプションの扱いが変わると見直しが要る（起動時に `apiKeySource` を確かめ、ログイン以外なら止める） |
 
