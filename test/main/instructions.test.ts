@@ -72,6 +72,34 @@ describe("番頭の役割の文", () => {
     );
   });
 
+  it("Critical や High の指摘を直さずに残すときは、誤検知と判断した場合も含めて主人に相談すると伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain(
+      "Critical や High の指摘を直さずに残すときは、誤検知と判断した場合も含めて「判断に迷うとき」として扱い、主人に相談してください",
+    );
+  });
+
+  it("直さずに残した指摘とその理由は PR のコメントに書き残すと伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("直さずに残した指摘とその理由は、PR のコメントに書き残してください");
+  });
+
+  it("worker-report で PR があれば、レビューを通してから主人に伝えると伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain(
+      "PR ができていれば、「PR のレビュー」の節のとおり webapp-review を通してから、その URL を添えて伝えてください",
+    );
+    expect(MAIN_INSTRUCTIONS).not.toContain("PR ができていれば、その URL も添えてください");
+  });
+
+  it("レビューする SHA は番頭が gh pr view で確かめて webapp-review に渡し、手代の報告の SHA を使わないと伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain(
+      "レビューする SHA は、レビューの前にあなたが gh pr view <N> --json headRefOid で確かめ、その SHA を webapp-review に渡してください",
+    );
+    expect(MAIN_INSTRUCTIONS).toContain("手代の報告にある SHA を、そのまま使わないでください");
+  });
+
+  it("マージには確かめた SHA を使い、思い出せなければレビューからやり直すと伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("マージにはその SHA を使ってください。思い出せなければ、レビューからやり直してください");
+  });
+
   it("banto 以外の PR は webapp-review を通してもマージしてよいかを主人に聞くと伝える", () => {
     expect(MAIN_INSTRUCTIONS).toContain(
       "banto 以外のリポジトリの PR は、webapp-review を通しても、マージしてよいかを主人に聞いてください",
