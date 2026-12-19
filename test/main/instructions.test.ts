@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { formatDeployReport, type DeployOutcome } from "../../src/main/deploy-report";
 import { MAIN_INSTRUCTIONS } from "../../src/main/instructions";
+import { formatNixosSwitchReport, type NixosSwitchOutcome } from "../../src/main/nixos-switch-watcher";
 
 const OUTCOMES: DeployOutcome[] = ["deployed", "check-failed", "rolled-back", "broken"];
 
@@ -40,5 +41,20 @@ describe("番頭の役割の文", () => {
   it("止まった手代を自動で再開した知らせ（worker-resumed）を受けたら、待ち続けてよいことを書いている", () => {
     expect(MAIN_INSTRUCTIONS).toContain('<worker-resumed thread_id="…" />');
     expect(MAIN_INSTRUCTIONS).toContain("worker-resumed は");
+  });
+
+  it("nixos_switch の道具は、主人に頼まれたときか許されたときだけ使うと伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("mcp__banto__nixos_switch: ");
+    expect(MAIN_INSTRUCTIONS).toMatch(/mcp__banto__nixos_switch: [^\n]*主人に頼まれたとき、または主人が許したときだけ使う/);
+  });
+
+  it("NixOS の switch の知らせの形と、どの結果を受け取っても意味を書いている", () => {
+    const outcomes: NixosSwitchOutcome[] = ["succeeded", "failed", "timed-out"];
+    const report = formatNixosSwitchReport("a".repeat(40), "succeeded");
+    const attributes = [...report.matchAll(/(\w+)="/g)].map((match) => match[1]);
+
+    expect(MAIN_INSTRUCTIONS).toContain("<nixos-switch-report");
+    for (const attribute of attributes) expect(MAIN_INSTRUCTIONS).toContain(`${attribute}="`);
+    for (const outcome of outcomes) expect(MAIN_INSTRUCTIONS).toContain(`${outcome}:`);
   });
 });

@@ -27,6 +27,7 @@ const TOOL_LABELS: Record<string, string> = {
   mcp__banto__delegate: "手代に依頼",
   mcp__banto__answer: "手代の相談に答える",
   mcp__banto__deploy: "デプロイ",
+  mcp__banto__nixos_switch: "NixOS の switch",
 };
 
 /**

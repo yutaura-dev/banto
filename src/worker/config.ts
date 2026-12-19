@@ -22,9 +22,13 @@ export type WorkerConfig = {
   readyPath: string;
   /** 監督役がデプロイの結果を残すファイル。deploy/banto-deploy の result_file と同じ場所（ADR-0012） */
   deployResultPath: string;
+  /** 見張っている途中の NixOS の switch。再起動しても見張りを続けるために残す（ADR-0020） */
+  nixosSwitchPendingPath: string;
   /** 監督役の置き場所（ADR-0017）。入れる先は deploy/install.sh と同じ */
   supervisor: { dir: string; unitsDir: string; sourceGitDir: string };
   deployRepo?: string;
+  /** 主人の NixOS 設定のリポジトリ（ADR-0020）。無ければ番頭に nixos_switch の道具を出さない */
+  nixosRepo?: string;
   claudeExecutable?: string;
 };
 
@@ -74,6 +78,7 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
     main: { cwd: join(stateDir(env), "main"), statePath: join(stateDir(env), "main-state.json") },
     readyPath: join(stateDir(env), "ready.json"),
     deployResultPath: join(stateDir(env), "deploy-result.json"),
+    nixosSwitchPendingPath: join(stateDir(env), "nixos-switch-pending.json"),
     supervisor: {
       // BANTO_STATE_DIR に従わない理由: unit が監督役を %h/.local/state/banto/supervisor から起こし、install.sh も XDG_STATE_HOME だけを見るため
       dir: join(env.XDG_STATE_HOME || join(env.HOME ?? "", ".local", "state"), "banto", "supervisor"),
@@ -82,6 +87,7 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
       sourceGitDir: join(stateDir(env), "source.git"),
     },
     ...(env.BANTO_DEPLOY_REPO ? { deployRepo: env.BANTO_DEPLOY_REPO } : {}),
+    ...(env.BANTO_NIXOS_REPO ? { nixosRepo: env.BANTO_NIXOS_REPO } : {}),
     ...(env.BANTO_CLAUDE_EXECUTABLE ? { claudeExecutable: env.BANTO_CLAUDE_EXECUTABLE } : {}),
   };
 }

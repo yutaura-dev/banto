@@ -1,6 +1,6 @@
 > **Stability**: 🌊 living
 > **最終更新**: 2026-12-19
-> **直近の変更 ADR**: [ADR-0019](decisions/0019-limit-file-access-with-claude-code-permissions.md)
+> **直近の変更 ADR**: [ADR-0020](decisions/0020-nixos-switch-on-owner-approval.md)
 
 # Architecture — banto
 
@@ -75,6 +75,7 @@
 - [ADR-0017: 監督役の入れ替えも、deploy の道具が主人のカードの承認を受けて行う](decisions/0017-replace-supervisor-on-owner-approval.md)
 - [ADR-0018: banto が止まって途中で切れた手代を、立ち上がり直したあとに 1 回だけ自動で再開する](decisions/0018-resume-interrupted-workers-after-restart.md)
 - [ADR-0019: 手代のファイルの届く範囲を Claude Code の権限設定で絞り、.env*.local の値を見せない](decisions/0019-limit-file-access-with-claude-code-permissions.md)
+- [ADR-0020: 主人のカードの承認を受けて、番頭が NixOS の switch を始める](decisions/0020-nixos-switch-on-owner-approval.md)
 
 ## 外部依存
 
@@ -109,6 +110,8 @@ TBD（次回更新時に決定。常駐先の既存の監視基盤で、プロ�
 ## デプロイ
 
 変更はブランチから PR にし、マージは主人が決める。ただし banto 自身の PR は、番頭がレビューし、テストと typecheck が通るのを確かめたら番頭がマージしてよい。デプロイは番頭の `deploy` の道具を主人がカードで承認したときだけ行う（次の節）。監督役（`deploy/banto-deploy` と `deploy/systemd/` の unit）が変わるコミットでは、`deploy` の道具が同じカードで監督役の入れ替えも尋ね、主人が許したときだけ入れ替えてからデプロイする（[ADR-0017](decisions/0017-replace-supervisor-on-owner-approval.md)）。
+
+ホストの NixOS の switch も、番頭の `nixos_switch` の道具を主人がカードで承認したときだけ行う。道具は主人の NixOS 設定（`BANTO_NIXOS_REPO`）の GitHub の main の先頭の sha に限り、root の `nixos-switch@<sha>.service`（ホストの側で用意し、polkit で主人に start だけを許す）を始め、終わりを見張って番頭に `<nixos-switch-report>` を渡す（[ADR-0020](decisions/0020-nixos-switch-on-owner-approval.md)）。
 
 今は systemd のユーザー unit で動かしている。M4 で flake の `nixosModules.default` を作者の NixOS 設定から取り込む形に移す（[ADR-0009](decisions/0009-self-deploy-with-rollback.md)）。
 

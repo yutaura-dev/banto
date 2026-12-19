@@ -20,6 +20,9 @@ import { createDelegateHandler } from "./main/delegate";
 import { createDeployHandler, deployCardInput } from "./main/deploy";
 import { SupervisorInstaller } from "./main/supervisor";
 import { DeployResultWatcher } from "./main/deploy-report";
+import { createNixosSwitchHandler } from "./main/nixos-switch";
+import { FilePendingSwitchStore, NixosSwitchWatcher, parseUnitState } from "./main/nixos-switch-watcher";
+import { redactSecrets } from "./main/redact";
 import { MainInbox } from "./main/inbox";
 import { MAIN_INSTRUCTIONS } from "./main/instructions";
 import type { MainMessage } from "./main/message";
@@ -45,6 +48,11 @@ import { installProcessGuards } from "./process-guard";
 const APPROVAL_TIMEOUT_MS = 60 * 60 * 1000;
 const MAIN_RESTART_DELAY_MS = 5_000;
 const DEPLOY_RESULT_POLL_MS = 5_000;
+const NIXOS_SWITCH_POLL_MS = 5_000;
+// 3 時間: 大きな更新でビルドが長くかかっても待てるが、止まった switch を番頭が延々と待たない長さ
+const NIXOS_SWITCH_TIMEOUT_MS = 3 * 60 * 60 * 1000;
+// 失敗の原因が分かるだけの行数。多すぎると #main が読みにくくなる
+const NIXOS_SWITCH_JOURNAL_LINES = 40;
 // 番頭の様子を書き換える間隔。chat.update は Tier 3（毎分 50 回ほど）なので、それより十分に少なくする
 const MAIN_STATUS_INTERVAL_MS = 3_000;
 // systemd の TimeoutStopSec より短くし、待ちきれなかった手代があっても自分で後始末して終われるようにする
@@ -196,6 +204,48 @@ const deploy =
             new AbortController().signal,
           ),
       });
+const nixosRepo = config.nixosRepo;
+const nixosSwitchUnit = (sha: string) => `nixos-switch@${sha}.service`;
+const nixosSwitchWatcher =
+  nixosRepo === undefined
+    ? undefined
+    : new NixosSwitchWatcher({
+        unit: {
+          state: async (sha) =>
+            parseUnitState((await run("systemctl", ["show", "-p", "ActiveState", "-p", "Result", "-p", "InvocationID", nixosSwitchUnit(sha)])).stdout),
+          // --no-block で頼むだけにする理由: switch は数分かかり、そのあいだ道具を塞ぐと番頭が止まるため。終わりは見張りが確かめる
+          start: async (sha) => void (await run("systemctl", ["start", "--no-block", nixosSwitchUnit(sha)])),
+          journalTail: async (sha, invocationId) => {
+            const filter = invocationId === "" ? ["-u", nixosSwitchUnit(sha)] : [`_SYSTEMD_INVOCATION_ID=${invocationId}`];
+            return (await run("journalctl", ["--no-pager", "-q", "-o", "cat", "-n", String(NIXOS_SWITCH_JOURNAL_LINES), ...filter])).stdout;
+          },
+        },
+        store: new FilePendingSwitchStore(config.nixosSwitchPendingPath),
+        push: (text) => mainSession.push(text, mainChannelId),
+        reportFailure: personas.speaking(mainPersona, async (sha: string, log: string) => {
+          const sent = await bot.channel(mainChannelId).post({ markdown: `❌ NixOS の switch（${sha.slice(0, 7)}）に失敗しました。journal の末尾をスレッドに出します` });
+          // ログの中の ``` でコードブロックが閉じないよう、間を空けておく
+          await postMarkdown(bot.thread(sent.threadId), ["```", log.replaceAll("```", "` ` `"), "```"].join("\n"));
+        }),
+        redact: (text) => redactSecrets(text, process.env),
+        clock: { now: () => Date.now(), sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) },
+        intervalMs: NIXOS_SWITCH_POLL_MS,
+        timeoutMs: NIXOS_SWITCH_TIMEOUT_MS,
+      });
+const nixosSwitch =
+  nixosRepo === undefined || nixosSwitchWatcher === undefined
+    ? undefined
+    : createNixosSwitchHandler({
+        mainHead: async () => (await run("git", ["ls-remote", nixosRepo, "refs/heads/main"])).stdout.split("\t")[0] ?? "",
+        askOwner: (sha) =>
+          askOwner(
+            mainChannelConversation,
+            mainChannelId,
+            { id: crypto.randomUUID(), toolName: "mcp__banto__nixos_switch", input: { sha } },
+            new AbortController().signal,
+          ),
+        switcher: nixosSwitchWatcher,
+      });
 const delegate = createDelegateHandler({
   postRequest: personas.speaking(mainPersona, async (text: string) => {
     // 長い依頼は頭だけをトップレベルに出し、続きをそのスレッドに書く。依頼 1 つにつきスレッドを 1 つにするため
@@ -230,6 +280,16 @@ const bantoTools = createSdkMcpServer({
     ...(deploy === undefined
       ? []
       : [tool("deploy", "origin/main の先頭のコミットを banto にデプロイする。sha は 40 桁で、git ls-remote で確かめた main の先頭を渡す。主人の承認が要る", { sha: z.string() }, deploy)]),
+    ...(nixosSwitch === undefined
+      ? []
+      : [
+          tool(
+            "nixos_switch",
+            "主人の NixOS 設定の GitHub の main の先頭のコミットに、ホストを switch する。sha は 40 桁で、git ls-remote で確かめた main の先頭を渡す。主人の承認が要る。終わると <nixos-switch-report> が届く",
+            { sha: z.string() },
+            nixosSwitch,
+          ),
+        ]),
   ],
 });
 const mainStatus = new MainStatus({
@@ -247,12 +307,12 @@ const mainSession = new MainSession({
   state: { sessionId: mainState.sessionId, saveSessionId: (sessionId) => mainState.saveSessionId(sessionId) },
   newSessionId: () => crypto.randomUUID(),
   mcpServers: { banto: bantoTools },
-  // deploy も入れる理由: deploy は道具の中で主人に尋ねるので、SDK の側でも尋ねるとカードが 2 枚出て、分類器に断られることもあるため
+  // deploy と nixos_switch も入れる理由: どちらも道具の中で主人に尋ねるので、SDK の側でも尋ねるとカードが 2 枚出て、分類器に断られることもあるため
   // delegate を入れる理由: 依頼そのものは手代を始めるだけで、手代の操作はそれぞれ手代のスレッドで承認を通るため
   // answer を入れる理由: 相談への答えは手代の操作を許すものではないため（ADR-0007）。
   // 手代は auto で動き、分類器が通した操作は主人のカードを通らないので、答えの値と手代の役割の文で「主人の承認ではない」と示している
   // （MAIN_ANSWER_MARK、WORKER_INSTRUCTIONS）
-  allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__deploy", "mcp__banto__delegate", "mcp__banto__answer"],
+  allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__deploy", "mcp__banto__nixos_switch", "mcp__banto__delegate", "mcp__banto__answer"],
   appendSystemPrompt: MAIN_INSTRUCTIONS,
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),
   claudeExecutable: config.claudeExecutable,
@@ -357,6 +417,8 @@ async function shutdown(signal: string): Promise<void> {
   stopping = true;
   console.log("banto stopping", { signal });
   clearInterval(deployResultTimer);
+  // 見張りの記録は残すので、立ち上がり直したあとに続きを見張る
+  nixosSwitchWatcher?.stop();
   clearInterval(worktreeSweepTimer);
   worktreeSweeper.stop();
   await rm(config.readyPath, { force: true });
@@ -390,6 +452,11 @@ void keepMainRunning();
 // fs.watch を使わない理由: まだ無いファイルは見張れず、state のディレクトリを見張ると番頭の状態ファイルの書き換えでも起きるため。5 秒おきに 1 回読むだけなら軽い
 checkDeployResult();
 deployResultTimer = setInterval(checkDeployResult, DEPLOY_RESULT_POLL_MS);
+// switch の途中で banto が再起動しても（switch が banto を入れ替えることもある）、終わりを番頭に知らせるため
+void nixosSwitchWatcher
+  ?.resume()
+  .then((watches) => watches.forEach((done) => done.catch((error: unknown) => console.error("nixos switch watch failed", { error }))))
+  .catch((error: unknown) => console.error("resuming nixos switch watches failed", { error }));
 // 起動時にも走らせる理由: デプロイで頻繁に再起動しても、止まっていた間に期限を過ぎた分をすぐ片付けられるようにするため
 sweepWorktrees();
 worktreeSweepTimer = setInterval(sweepWorktrees, WORKTREE_SWEEP_INTERVAL_MS);
