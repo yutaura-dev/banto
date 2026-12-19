@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
@@ -35,7 +35,7 @@ import { workerInstructions } from "./worker/instructions";
 import { loadAgentDefinitions } from "./agent-definition";
 import { BANTO_TOOL_LIMITS, bantoAllowedTools, chiefBantoTools, developerBantoTools, keepTools } from "./banto-tools";
 import { AppliedDefinitionStore, DEFINITION_BASELINE, DEFINITION_MINIMUM, DefinitionGate, definitionSource } from "./agent-definition-gate";
-import { restartForChiefTools } from "./definition-restart";
+import { RestartLatch, restartForChiefTools, restartForRecovery, watchUnreadableRecord } from "./definition-restart";
 import { WebClient } from "@slack/web-api";
 import { slackChannelLookup, type ChannelsClient } from "./adapters/slack/channels";
 import type { MainMessage } from "./main/message";
@@ -227,6 +227,13 @@ const agentDefinitions = await loadAgentDefinitions();
 // 名前とアイコンは、このカードではなく人格ファイルと同じ persona-seen.json のカードで尋ねる（PersonaFiles の identity）
 // 1 回の呼び出しの締め切り。リトライ 2 回と合わせても、ゲートの全体の締め切り（60 秒）に収まる長さにする
 const CHANNEL_LOOKUP_TIMEOUT_MS = 15_000;
+const definitionStore = new AppliedDefinitionStore(
+  join(dirname(config.sessionStorePath), "agent-definitions-applied.json"),
+  join(dirname(config.sessionStorePath), "agent-definitions-written.json"),
+  (message, fields) => console.warn(message, fields),
+);
+// チーフの道具用と回復用の立ち上げ直しで共有し、二重に頼まないための印
+const restartLatch = new RestartLatch();
 const definitionGate = await DefinitionGate.open({
   definitions: agentDefinitions,
   reload: async (id) => (await loadAgentDefinitions())[id],
@@ -244,11 +251,7 @@ const definitionGate = await DefinitionGate.open({
     // 型の代入でなく包む理由: WebClient の返り値の型は banto が使う形より広く、そのままでは代入できないため
     return slackChannelLookup({ conversations: { list: (args) => client.conversations.list(args) as ReturnType<ChannelsClient["conversations"]["list"]> } });
   },
-  store: new AppliedDefinitionStore(
-    join(dirname(config.sessionStorePath), "agent-definitions-applied.json"),
-    join(dirname(config.sessionStorePath), "agent-definitions-written.json"),
-    (message, fields) => console.warn(message, fields),
-  ),
+  store: definitionStore,
   // リリースから動くときはディレクトリの名前で決まり、git は呼ばない。git を呼ぶのは手元の checkout から動かすときだけ
   source: await definitionSource(join(import.meta.dir, ".."), () => createGit()(["rev-parse", "HEAD"], { cwd: join(import.meta.dir, "..") })),
   labels: { chief: "チーフ", developer: "担当" },
@@ -269,13 +272,14 @@ const definitionGate = await DefinitionGate.open({
       void restartForChiefTools({
         idle: () => definitionGate.idle(),
         deployRunning,
-        restart: async () => void (await run("systemctl", ["--user", "restart", "--no-block", BANTO_UNIT])),
-        notify: (text) =>
-          personas
-            .speakAs(mainPersona, () => postMarkdown(bot.channel(mainChannelId), text))
-            .then(() => {})
-            .catch((error: unknown) => console.error("notifying about restarting for the chief's tools failed", { error })),
+        restart: restartBanto,
+        notify: notifyMain,
+        latch: restartLatch,
       }).then((result) => console.log("restarting banto to apply the chief's tools", { result }));
+    }
+    // 保留した担当の run は、同じプロセスの中では再開せず、立ち上げ直したあとの recover に任せる（確かめ直しを含むため）。待たない理由: 許しを効かせる鎖の中で呼ばれるため
+    if (!stopping && !definitionGate.reposUncertain("developer") && router.hasHeldRuns()) {
+      void restartToRecover().then((result) => console.log("restarting banto to resume held workers", { result }));
     }
   },
   warn: (message, fields) => console.warn(message, fields),
@@ -645,6 +649,27 @@ const nixosSwitch =
         switcher: nixosSwitchWatcher,
       });
 const BANTO_UNIT = "banto.service";
+async function restartBanto(): Promise<void> {
+  await run("systemctl", ["--user", "restart", "--no-block", BANTO_UNIT]);
+}
+function notifyMain(text: string): Promise<void> {
+  return personas
+    .speakAs(mainPersona, () => postMarkdown(bot.channel(mainChannelId), text))
+    .then(() => {})
+    .catch((error: unknown) => console.error("notifying #main about the agent definitions failed", { error }));
+}
+function restartToRecover(): Promise<"restarted" | "already" | "stopped"> {
+  return restartForRecovery({
+    idle: () => definitionGate.idle(),
+    deployRunning,
+    restart: restartBanto,
+    notify: notifyMain,
+    stopping: () => stopping,
+    sleep: (ms) => Bun.sleep(ms),
+    latch: restartLatch,
+    log: (message, fields) => console.warn(message, fields),
+  });
+}
 async function deployRunning(): Promise<boolean> {
   const { stdout } = await run("systemctl", ["--user", "list-units", "--no-legend", "--plain", "--state=active,activating,deactivating", "banto-deploy@*.service"]);
   return stdout.trim() !== "";
@@ -821,6 +846,15 @@ function sweepWorktrees(): void {
     .catch((error: unknown) => console.error("worktree sweep failed", { error }));
 }
 
+/**
+ * 最後に回復のために立ち上げ直した時刻を置く場所。state の外（$XDG_RUNTIME_DIR の下）に置く理由: state が読めないときにも読み書きでき、再起動のたびに消える場所で十分なため。
+ * 無ければ undefined を返し、呼び出し側は「直前に立ち上げ直した」とみなして立ち上げ直さない（周期的な立ち上げ直しを確かめられないため）
+ */
+function recoveryStampPath(): string | undefined {
+  const runtime = process.env.XDG_RUNTIME_DIR;
+  return runtime === undefined || runtime === "" ? undefined : join(runtime, "banto", "agent-definitions-recovered-at");
+}
+
 function logRecoveredRun(run: RecoveredRun): void {
   if (run.kind === "reported") {
     console.warn("worker stopped in review; reported without resuming", { threadId: run.threadId });
@@ -897,6 +931,31 @@ await bot.initialize();
 slackReady();
 // 待たない理由: カードの答えは主人がいるときにしか出ず、起動を止めないため。許されるまでは前の値のまま動く
 void definitionGate.review().catch((error: unknown) => console.error("reviewing the agent definitions failed", { error }));
+// 記録が読めないあいだは、書かずに読み直し、読めるようになったら立ち上げ直す。ここで始める理由: stopping を宣言したあとに呼ぶため
+if ((await definitionStore.load()).kind === "unreadable") {
+  void watchUnreadableRecord({
+    probe: () => definitionStore.probe(),
+    sleep: (ms) => Bun.sleep(ms),
+    stopping: () => stopping,
+    now: () => Date.now(),
+    readLastRecovery: async () => {
+      const path = recoveryStampPath();
+      if (path === undefined) return Date.now();
+      const text = await readFile(path, "utf8").catch(() => undefined);
+      const at = text === undefined ? Number.NaN : Number(text);
+      return Number.isFinite(at) ? at : undefined;
+    },
+    writeLastRecovery: async (at) => {
+      const path = recoveryStampPath();
+      if (path === undefined) return;
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, String(at));
+    },
+    restartForRecovery: restartToRecover,
+    notify: notifyMain,
+    log: (message, fields) => console.warn(message, fields),
+  }).then((result) => console.warn("probing the unreadable agent definitions record ended", { result }));
+}
 try {
   slackTeamId = (await slack.client.auth.test({ token: config.slack.botToken })).team_id;
 } catch (error) {

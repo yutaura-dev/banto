@@ -92,13 +92,37 @@ journalctl --user -u banto -n 20     # 起動をやめていないか、上書�
 | `agent-definitions-written.json` | 一度でも記録を書いた印。記録より先に書く |
 
 - 印があるのに記録が無いとき、記録の形が誤っているときは、壊れた扱いにする。記録の無い欄は最低限の値（チーフは話す・答えるだけ、担当は道具もリポジトリも無し）と定義の狭いほうで動き、再開を待つ担当の run は保留する。壊れた記録は `agent-definitions-applied.json.corrupt-<時刻>` に写し（新しいものから 3 つ残す）、カードで許されたら記録し直す。直すまで、立ち上がるたびに #main に知らせる。記録し直したあとも、まだ許していない欄は最低限の値のまま動く（段 1 の値には戻らない）
-- 読めないとき（権限など、ファイルが無い以外の失敗）は、記録を上書きせず、最低限の値で動き、カードも出さない
-- **state を手で初期化して、最初からやり直すときは、2 つとも消す**。記録だけを消すと、印が残って壊れた扱いになり、最低限の値で動く
+- 読めないとき（権限など、ファイルが無い以外の失敗）は、記録を上書きせず、最低限の値で動き、カードも出さない。banto は書かずに読み直し続け（間隔は倍々、上限 5 分）、読めるようになったら自分で立ち上げ直す。印も記録も無くなったときと、30 分以内にまた立ち上げ直しが要るとき（読めたり読めなかったりしている）は、立ち上げ直さずに #main に知らせる
+  - 確かめること: `journalctl --user -u banto.service` の `agent definitions record` の行と、2 つのファイルの権限（`ls -l`。banto を動かすユーザーが読めるか）
+- 新しい版の記録（ロールバックしたあと）は、読み取り専用で読む。形の読めない欄は最低限の値と定義の狭いほうで動き、写しを `.corrupt-<時刻>` に残す
+  - 確かめること: ロールバックの途中か、前の版に戻したままか（新しい版に戻せば、そのまま読める）
+- **state を手で初期化して、最初からやり直すときは、印と記録を 2 つとも消す**。記録だけを消すと、印が残って壊れた扱いになり、最低限の値で動く。次の順で行う（`BANTO_STATE_DIR` を変えていたら、パスをその下に読み替える）
 
-```sh
-rm ~/.local/state/banto/agent-definitions-applied.json ~/.local/state/banto/agent-definitions-written.json
-systemctl --user restart banto.service
-```
+1. デプロイが動いていないことを確かめる。次が何も出さなければよい
+
+   ```sh
+   systemctl --user list-units 'banto-deploy@*'
+   ```
+
+2. 保留している担当の run を確かめる（`~/.local/state/banto/worker-runs.json` の `"held": true` の行）。初期化すると、段 1 の値（担当の repos は `*`）で再開される
+3. banto を止める
+
+   ```sh
+   systemctl --user stop banto.service
+   ```
+
+4. 印と記録を消す。壊れた記録の写し（`.corrupt-*`）は消さずに、別の場所へ移す
+
+   ```sh
+   rm ~/.local/state/banto/agent-definitions-applied.json ~/.local/state/banto/agent-definitions-written.json
+   mkdir -p ~/banto-corrupt-records && mv ~/.local/state/banto/agent-definitions-applied.json.corrupt-* ~/banto-corrupt-records/ 2>/dev/null
+   ```
+
+5. banto を始める
+
+   ```sh
+   systemctl --user start banto.service
+   ```
 
 立ち上がると、本当の初回として、段 1 の値と定義の狭いほうで動き、すべての欄を尋ねるカードが #main に出る。
 

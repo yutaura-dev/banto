@@ -179,7 +179,11 @@ const FIX_CUT_BY_RESTART = "再起動で、担当が指摘を直している途�
 const RESTARTING = "banto を再起動しています。少し待ってから、もう一度送ってください。";
 
 const HELD_NOTE =
-  "担当の定義の記録が壊れているか読めないので、この担当を任せてよいリポジトリかを確かめられません。再開を見合わせ、記録を直して banto を立ち上げ直したら再開します。";
+  "担当の定義の記録が壊れているか読めないので、この担当を任せてよいリポジトリかを確かめられず、再開を見合わせています。" +
+  "#main に出る担当の定義のカードを許すと、banto が立ち上げ直して再開します（記録が読めないだけのときは、読めるようになったら立ち上げ直します）。";
+
+const HELD_CONTINUE =
+  "このスレッドの担当は、担当の定義の記録が壊れているか読めないため、再開を保留しています。#main に出る担当の定義のカードが許されるか、記録が読めるようになると、banto が立ち上げ直して再開します";
 
 const UNKNOWN_REPO = "担当の作業場所がどのリポジトリのものか分からないので、担当の定義の repos（主人が許した値）に入るかを確かめられません。";
 
@@ -313,6 +317,11 @@ export class WorkerRouter {
     return { ok: true, done };
   }
 
+  /** 担当の定義の記録の壊れで、再開を保留している run があるか */
+  hasHeldRuns(): boolean {
+    return this.deps.runs?.list().some((run) => run.held === true) ?? false;
+  }
+
   /** 番頭の continue で、そのスレッドを続けられるか。手代は動かさない。断ったときは理由のコードをログに出す（ADR-0028） */
   checkContinue(threadId: string): ContinueCheck {
     const check = this.judgeContinue(threadId);
@@ -333,7 +342,9 @@ export class WorkerRouter {
     const refusal = session === undefined ? undefined : this.repoRefusal(session);
     if (refusal !== undefined) return { ok: false, reason: "repo-refused", error: refusal.text };
     // 記録も見る理由: 再起動のあと、再開の処理より前に呼ばれても、再開する run と同じセッションを 2 つ動かさないため
-    if (this.deps.queue.isBusy(threadId) || this.deps.runs?.list().some((run) => run.threadId === threadId)) {
+    const recorded = this.deps.runs?.list().find((run) => run.threadId === threadId);
+    if (recorded?.held === true) return { ok: false, reason: "still-running", error: HELD_CONTINUE };
+    if (this.deps.queue.isBusy(threadId) || recorded !== undefined) {
       return { ok: false, reason: "still-running", error: STILL_RUNNING };
     }
     if (this.deps.sessions.continues(threadId) >= MAX_CONTINUES) return { ok: false, reason: "limit", error: CONTINUE_LIMIT };
@@ -373,7 +384,8 @@ export class WorkerRouter {
    */
   async recover(): Promise<RecoveredRun[]> {
     const recovered: RecoveredRun[] = [];
-    for (const { threadId, origin, resumes, review, target, prompt } of this.deps.runs?.list() ?? []) {
+    for (const run of this.deps.runs?.list() ?? []) {
+      const { threadId, origin, resumes, review, target, prompt } = run;
       const session = this.deps.sessions.get(threadId);
       const reply = new LazyReply(this.deps.conversation, threadId);
       // 手代の作業は終わっているので、止まったとだけ知らせず、手代の報告を番頭に渡す（ADR-0026）
@@ -397,8 +409,12 @@ export class WorkerRouter {
       // 再開でも確かめる理由: 止まっているあいだに、狭めた定義が効いたかもしれないため（主人の返信・delegate・continue と同じ確かめ）
       const refusal = this.repoRefusal(session);
       if (refusal !== undefined && this.deps.reposUncertain?.() === true) {
-        // 記録を残す理由: 記録が一時的に壊れただけで、走っていた仕事を失わないため。記録を直して立ち上げ直せば再開する
-        await this.note(reply, HELD_NOTE);
+        // 記録を残す理由: 記録が一時的に壊れただけで、走っていた仕事を失わないため。
+        // 保留を解く再開は、立ち上げ直したあとの起動の recover だけが行う（同じプロセスの中で再開すると、確かめた時点と動かす時点がずれ、主人の返信とも重なりうるため）
+        if (run.held !== true) {
+          await this.note(reply, HELD_NOTE);
+          this.record(this.deps.runs?.add({ ...run, held: true }));
+        }
         recovered.push({ threadId, kind: "held" });
         continue;
       }

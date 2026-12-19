@@ -80,6 +80,12 @@ type StoreData = {
    * （壊れたあとに一部の agent だけ許して書き直しても、まだ許していない agent が初回の値に戻らないように）
    */
   afterCorruption?: true;
+  /**
+   * 最低限の値に倒れているあいだに、拒んだ中身を尋ねた（拒まれた・出し直した）時刻。出し直しを 24 時間に一度までにするため
+   */
+  askedAt?: Partial<Record<AgentId, number>>;
+  /** 最低限の値に倒れていることを #main に知らせた中身と時刻。同じ中身の知らせを 24 時間に一度までにするため */
+  stateNotice?: { hash: string; at: number };
 };
 
 function emptyData(): StoreData {
@@ -107,11 +113,22 @@ const KEEP_CORRUPT_COPIES = 3;
 export type StoreState =
   | { kind: "fresh"; data: StoreData }
   | { kind: "ok"; data: StoreData }
-  | { kind: "newer"; data: StoreData; version: number }
+  | { kind: "newer"; data: StoreData; version: number; dropped: Dropped }
   | { kind: "corrupt"; data: StoreData; reason: string }
   | { kind: "unreadable"; data: StoreData; reason: string };
 
 export type StoreOptions = { retryDelayMs?: number; now?: () => Date };
+
+/** 新しい版の記録で、形が読めずに落とした欄 */
+export type Dropped = Partial<Record<AgentId, readonly FieldKey[]>>;
+
+type Classified =
+  | { kind: "fresh"; markerWritten: false }
+  | { kind: "ok" | "newer"; markerWritten: boolean; parsed: Parsed; text: string }
+  | { kind: "corrupt"; markerWritten: boolean; reason: string; text?: string }
+  | { kind: "unreadable"; reason: string };
+
+type Parsed = { version: number; data: StoreData; dropped: Dropped };
 
 type ReadResult = { kind: "text"; text: string } | { kind: "missing" } | { kind: "error"; error: string };
 
@@ -150,20 +167,52 @@ export class AppliedDefinitionStore {
     return next;
   }
 
+  /**
+   * 記録を読み直して、分類だけを返す。書かず、写しも作らず、load で読んだ状態も変えない。
+   * 読めない記録が読めるようになったかを確かめ、立ち上げ直しのきっかけにだけ使うため（読み直した結果をプロセスの中で効かせない）
+   */
+  async probe(): Promise<StoreState["kind"]> {
+    return (await this.classify()).kind;
+  }
+
   private async read(): Promise<StoreState> {
-    const marker = await this.readText(this.markerPath);
-    if (marker.kind === "error") return this.unreadable(`書いた印を読めません（${marker.error}）`);
-    this.markerWritten = marker.kind === "text";
-    const record = await this.readText(this.path);
-    if (record.kind === "error") return this.unreadable(record.error);
-    if (record.kind === "missing") return this.markerWritten ? this.corrupt("一度書いた印があるのに、記録がありません") : { kind: "fresh", data: emptyData() };
-    let parsed: { version: number; data: StoreData };
-    try {
-      parsed = parseStore(JSON.parse(record.text));
-    } catch (error) {
-      return this.corrupt(errorText(error), record.text);
+    const found = await this.classify();
+    switch (found.kind) {
+      case "unreadable":
+        return this.unreadable(found.reason);
+      case "fresh":
+        return { kind: "fresh", data: emptyData() };
+      case "corrupt":
+        this.markerWritten = found.markerWritten;
+        return this.corrupt(found.reason, found.text);
+      case "ok":
+        this.markerWritten = found.markerWritten;
+        return { kind: "ok", data: found.parsed.data };
+      case "newer": {
+        this.markerWritten = found.markerWritten;
+        if (Object.keys(found.parsed.dropped).length > 0) {
+          this.warn("agent definitions record is newer and has fields this version cannot read; they run with the minimum values", { path: this.path });
+          // 写しに失敗しても進める理由: 新しい版の記録は読み取り専用で上書きしないので、元のファイルが残るため
+          await this.keepCopy(found.text).catch((error: unknown) => this.warn("copying the newer agent definitions record failed", { error: errorText(error) }));
+        }
+        return { kind: "newer", data: found.parsed.data, version: found.parsed.version, dropped: found.parsed.dropped };
+      }
     }
-    return parsed.version > STORE_VERSION ? { kind: "newer", data: parsed.data, version: parsed.version } : { kind: "ok", data: parsed.data };
+  }
+
+  private async classify(): Promise<Classified> {
+    const marker = await this.readText(this.markerPath);
+    if (marker.kind === "error") return { kind: "unreadable", reason: `書いた印を読めません（${marker.error}）` };
+    const markerWritten = marker.kind === "text";
+    const record = await this.readText(this.path);
+    if (record.kind === "error") return { kind: "unreadable", reason: record.error };
+    if (record.kind === "missing") return markerWritten ? { kind: "corrupt", markerWritten, reason: "一度書いた印があるのに、記録がありません" } : { kind: "fresh", markerWritten };
+    try {
+      const parsed = parseStore(JSON.parse(record.text));
+      return { kind: parsed.version > STORE_VERSION ? "newer" : "ok", markerWritten, parsed, text: record.text };
+    } catch (error) {
+      return { kind: "corrupt", markerWritten, reason: errorText(error), text: record.text };
+    }
   }
 
   private async readText(path: string): Promise<ReadResult> {
@@ -233,25 +282,31 @@ async function writeDurably(path: string, text: string): Promise<void> {
 
 /**
  * 記録を読む。同じ版までは、形の誤りを一つでも見つけたら投げる（壊れた扱い）。
- * 新しい版は、知らない形の欄だけを落として読む（落とした欄は、初回と同じく段 1 の値と定義の狭いほうで動く）
+ * 新しい版は、形の読めない欄を落として dropped に挙げる（落とした欄は、壊れたときと同じく最低限の値と定義の狭いほうで動く）
  */
-function parseStore(value: unknown): { version: number; data: StoreData } {
+function parseStore(value: unknown): Parsed {
   if (!isObject(value)) throw new Error("記録が key: value の形ではありません");
-  const { version, agents, denied, noticed, afterCorruption } = value;
+  const { version, agents, denied, noticed, afterCorruption, askedAt, stateNotice } = value;
   if (typeof version !== "number" || !Number.isInteger(version) || version < 1) throw new Error("記録の版がありません");
   const lenient = version > STORE_VERSION;
-  const fail = (message: string): void => {
+  const dropped: Record<string, FieldKey[]> = {};
+  const fail = (message: string, id?: AgentId, keys: readonly FieldKey[] = FIELD_KEYS): void => {
     if (!lenient) throw new Error(message);
+    for (const target of id === undefined ? PERSONA_ROLES : [id]) dropped[target] = [...new Set([...(dropped[target] ?? []), ...keys])];
   };
-  if (!isObject(agents) || !isObject(denied) || !isObject(noticed)) fail("記録の agents・denied・noticed の形が誤っています");
+  if (!isObject(agents)) fail("記録の agents の形が誤っています");
+  if (!isObject(denied) || !isObject(noticed)) fail("記録の denied・noticed の形が誤っています", undefined, []);
   const data = emptyData();
   if (afterCorruption === true) data.afterCorruption = true;
-  else if (afterCorruption !== undefined) fail("afterCorruption の形が誤っています");
+  else if (afterCorruption !== undefined) fail("afterCorruption の形が誤っています", undefined, []);
+  if (isObject(stateNotice) && typeof stateNotice.hash === "string" && typeof stateNotice.at === "number") data.stateNotice = { hash: stateNotice.hash, at: stateNotice.at };
+  else if (stateNotice !== undefined) fail("stateNotice の形が誤っています", undefined, []);
+  if (askedAt !== undefined && !isObject(askedAt)) fail("askedAt の形が誤っています", undefined, []);
   for (const id of PERSONA_ROLES) {
     const agent = isObject(agents) ? agents[id] : undefined;
     if (agent !== undefined) {
       if (!isObject(agent) || !isObject(agent.fields)) {
-        fail(`${id} の記録の形が誤っています`);
+        fail(`${id} の記録の形が誤っています`, id);
       } else {
         const fields: Record<string, unknown> = {};
         const sources: Record<string, string> = {};
@@ -259,7 +314,7 @@ function parseStore(value: unknown): { version: number; data: StoreData } {
           const field = agent.fields[key];
           if (field !== undefined) {
             if (validField(key, field)) fields[key] = field;
-            else fail(`${id} の ${key} の形が誤っています`);
+            else fail(`${id} の ${key} の形が誤っています`, id, [key]);
           }
           const source = isObject(agent.sources) ? agent.sources[key] : undefined;
           if (typeof source === "string") sources[key] = source;
@@ -269,12 +324,16 @@ function parseStore(value: unknown): { version: number; data: StoreData } {
     }
     const deniedHash = isObject(denied) ? denied[id] : undefined;
     if (typeof deniedHash === "string") data.denied[id] = deniedHash;
-    else if (deniedHash !== undefined) fail(`${id} の denied の形が誤っています`);
+    else if (deniedHash !== undefined) fail(`${id} の denied の形が誤っています`, id, []);
     const noticedHash = isObject(noticed) ? noticed[id] : undefined;
     if (typeof noticedHash === "string") data.noticed[id] = noticedHash;
-    else if (noticedHash !== undefined) fail(`${id} の noticed の形が誤っています`);
+    else if (noticedHash !== undefined) fail(`${id} の noticed の形が誤っています`, id, []);
+    const asked = isObject(askedAt) ? askedAt[id] : undefined;
+    if (typeof asked === "number") (data.askedAt ??= {})[id] = asked;
+    else if (asked !== undefined) fail(`${id} の askedAt の形が誤っています`, id, []);
   }
-  return { version, data };
+  const nonEmpty = Object.fromEntries(Object.entries(dropped).filter(([, keys]) => keys.length > 0));
+  return { version, data, dropped: nonEmpty as Dropped };
 }
 
 function validField(key: FieldKey, value: unknown): boolean {
@@ -316,7 +375,18 @@ export type DefinitionGateDeps = {
   warn: (message: string, fields?: Record<string, unknown>) => void;
   /** チャンネルの引き当ての締め切り（ミリ秒） */
   resolveTimeoutMs?: number;
+  now?: () => number;
 };
+
+/** 振る舞いに効かせる欄。最低限の値に倒れたかを、この欄で見る */
+const EFFECTIVE_KEYS = ["tools.banto", "tools.disallow", "repos"] as const;
+// 最低限の値に倒れているあいだの、知らせと拒んだ中身の出し直しの間隔
+const DEGRADED_REMIND_MS = 24 * 60 * 60 * 1000;
+// unreadable の知らせに載せる、確かめる手順。定義から来た値を含まない固定の文なので、無害化しない
+const UNREADABLE_STEPS =
+  "確かめる手順: `journalctl --user -u banto.service` で `agent definitions record is unreadable` の行を見る。" +
+  "`ls -l ~/.local/state/banto/agent-definitions-applied.json ~/.local/state/banto/agent-definitions-written.json` で、banto を動かすユーザーが読めるかを確かめる。" +
+  "読めるようになれば、banto が自分で立ち上げ直します。";
 
 type Inspected = { definition: AgentDefinition; fields: PermissionFields; rejected: Rejections };
 
@@ -364,10 +434,10 @@ export class DefinitionGate {
   effective(id: AgentId): EffectiveFields {
     const fields = this.data.agents[id]?.fields;
     const latest = this.latest[id];
-    const fallback = this.degraded() ? this.deps.minimum[id] : this.deps.baseline[id];
-    const banto = fields?.["tools.banto"] ?? fallback.tools.banto;
-    const disallow = fields?.["tools.disallow"] ?? fallback.tools.disallow;
-    const repos = fields?.repos ?? fallback.repos;
+    const fallback = (key: (typeof EFFECTIVE_KEYS)[number]): EffectiveFields => (this.fallsToMinimum(id, key) ? this.deps.minimum[id] : this.deps.baseline[id]);
+    const banto = fields?.["tools.banto"] ?? fallback("tools.banto").tools.banto;
+    const disallow = fields?.["tools.disallow"] ?? fallback("tools.disallow").tools.disallow;
+    const repos = fields?.repos ?? fallback("repos").repos;
     return {
       tools: {
         banto: latest?.["tools.banto"] === undefined ? banto : banto.filter((name) => latest["tools.banto"]?.includes(name)),
@@ -383,11 +453,11 @@ export class DefinitionGate {
   }
 
   /**
-   * repos が記録の壊れ・読めなさで最低限の値に落ちているか。落ちているあいだは、断った run を消さずに保留するため
+   * repos が最低限の値に落ちているか（記録が壊れた・読めない、新しい版で読めなかった）。落ちているあいだは、断った run を消さずに保留するため
    * （一時的に壊れただけで、走っていた仕事を失わないように）
    */
   reposUncertain(id: AgentId): boolean {
-    return this.degraded() && this.data.agents[id]?.fields.repos === undefined;
+    return this.data.agents[id]?.fields.repos === undefined && this.fallsToMinimum(id, "repos");
   }
 
   /** 許した変更を効かせる処理がすべて終わるまで待つ */
@@ -414,31 +484,56 @@ export class DefinitionGate {
     await Promise.all(inspected.map((item) => this.askToWiden(item, graph)));
   }
 
-  private degraded(): boolean {
-    return this.state.kind === "corrupt" || this.state.kind === "unreadable" || this.data.afterCorruption === true;
+  private now(): number {
+    return this.deps.now?.() ?? Date.now();
   }
 
-  /** 記録が壊れた・読めない・新しい版のときに #main に知らせる。立ち上がるたびに知らせる（直すまで、毎回見えるようにするため） */
+  /** 記録の無い欄を、段 1 の値でなく最低限の値で動かすか。印があるあいだに、記録が壊れた・読めない・新しい版で読めなかった欄 */
+  private fallsToMinimum(id: AgentId, key: FieldKey): boolean {
+    if (this.state.kind === "corrupt" || this.state.kind === "unreadable" || this.data.afterCorruption === true) return true;
+    return this.state.kind === "newer" && (this.state.dropped[id]?.includes(key) ?? false);
+  }
+
+  /** 記録に無く、最低限の値で動いている欄 */
+  private degradedFields(id: AgentId): FieldKey[] {
+    return EFFECTIVE_KEYS.filter((key) => this.data.agents[id]?.fields[key] === undefined && this.fallsToMinimum(id, key));
+  }
+
+  /**
+   * 最低限の値で動いている欄があれば、agent と欄を挙げて #main に知らせる。同じ状態と欄のあいだは 24 時間に一度まで。
+   * 書けないとき（読めない・新しい版）は知らせた時刻を残せないので、立ち上がるたびに知らせる
+   */
   private async noticeState(): Promise<void> {
-    switch (this.state.kind) {
-      case "corrupt":
-        return this.tell(
-          "chief",
-          `agent の定義の記録が壊れていました（${plainText(this.state.reason)}）。記録の無い欄は最低限の値（チーフは話す・答えるだけ、担当は道具もリポジトリも無し）と定義の狭いほうで動き、再開を待つ担当の run は保留します。カードで許すと記録し直します。写しは state の agent-definitions-applied.json.corrupt-* にあります。直すまで、立ち上がるたびに知らせます。`,
-        );
-      case "unreadable":
-        return this.tell(
-          "chief",
-          `agent の定義の記録が読めないので（${plainText(this.state.reason)}）、記録を上書きせず、最低限の値（チーフは話す・答えるだけ、担当は道具もリポジトリも無し）で動きます。カードも出さず、再開を待つ担当の run は保留します。記録を直して banto を立ち上げ直してください。直すまで、立ち上がるたびに知らせます。`,
-        );
-      case "newer":
-        return this.tell(
-          "chief",
-          `agent の定義の記録が、この banto より新しい版（${this.state.version}）のものなので、読み取り専用で読みます。読めない欄は段 1 の値と定義の狭いほうで動き、定義の変更のカードは出しません。`,
-        );
-      default:
-        return;
+    const degraded = PERSONA_ROLES.map((id) => [id, this.degradedFields(id)] as const).filter(([, keys]) => keys.length > 0);
+    if (degraded.length === 0) {
+      if (this.state.kind === "newer") {
+        await this.tell("chief", `agent の定義の記録が、この banto より新しい版（${this.state.version}）のものなので、読み取り専用で読みます。定義の変更のカードは出しません。`);
+      }
+      return;
     }
+    // 壊れた直後と、壊れたあとに書き直した記録を同じ状態として数える理由: 書き直しただけで、同じ知らせを 24 時間を待たずに出し直さないため
+    const kind = this.state.kind === "ok" || this.state.kind === "fresh" ? "corrupt" : this.state.kind;
+    const hash = createHash("sha256").update(JSON.stringify([kind, degraded])).digest("hex");
+    const last = this.data.stateNotice;
+    if (last?.hash === hash && this.now() - last.at < DEGRADED_REMIND_MS) return;
+    const fields = degraded.map(([id, keys]) => `- ${this.deps.labels[id]}: ${keys.join(", ")}`).join("\n");
+    const minimum = "最低限の値（チーフは話す・答えるだけ、担当は道具もリポジトリも無し）";
+    const text = (() => {
+      switch (this.state.kind) {
+        case "unreadable":
+          return `agent の定義の記録が読めないので（${plainText(this.state.reason)}）、記録を上書きせず、カードも出しません。次の欄は${minimum}で動き、再開を待つ担当の run は保留します。\n${fields}\n${UNREADABLE_STEPS}`;
+        case "newer":
+          return `agent の定義の記録が、この banto より新しい版（${this.state.version}）のもので、次の欄を読めませんでした。読み取り専用で読み、読めない欄は${minimum}と定義の狭いほうで動きます。新しい版に戻すか、ロールバックが終わっているかを確かめてください。\n${fields}`;
+        default:
+          return `agent の定義の記録が壊れていたので、次の欄は${minimum}と定義の狭いほうで動き、再開を待つ担当の run は保留します。#main に出る定義のカードを許すと、記録し直して元の値で動きます。写しは state の agent-definitions-applied.json.corrupt-* にあります。直るまで、24 時間ごとに知らせます。\n${fields}`;
+      }
+    })();
+    await this.tell("chief", text);
+    await this.serial(() =>
+      this.commit((data) => {
+        data.stateNotice = { hash, at: this.now() };
+      }),
+    );
   }
 
   private async lookupChannels(): Promise<ChannelLookup | { error: string }> {
@@ -551,10 +646,24 @@ export class DefinitionGate {
     const { ask } = planChanges(record?.fields, fields);
     if (Object.keys(ask).length === 0) return;
     const hash = fieldsHash(fields);
-    if (this.data.denied[id] === hash) return;
+    const degraded = this.degradedFields(id).length > 0;
+    let reask = false;
+    if (this.data.denied[id] === hash) {
+      // 最低限の値に倒れていて、その agent の記録が無いときだけ出し直す理由: 拒んだままだと、抜ける手段がなく最低限の値で動き続けるため。
+      // 劣化していないときに拒んだ中身は、主人の答えどおり出し直さない
+      const asked = this.data.askedAt?.[id];
+      if (!degraded || record !== undefined || (asked !== undefined && this.now() - asked < DEGRADED_REMIND_MS)) return;
+      reask = true;
+      const saved = await this.serial(() =>
+        this.commit((data) => {
+          (data.askedAt ??= {})[id] = this.now();
+        }),
+      );
+      if (!saved) return;
+    }
     let outcome: ApprovalOutcome;
     try {
-      outcome = await this.deps.ask(id, this.cardInput(definition, record, ask, hash, graph));
+      outcome = await this.deps.ask(id, this.cardInput(definition, record, ask, hash, graph, reask));
     } catch (error) {
       this.deps.warn("asking the owner about the agent definition failed; keeping the last applied values", { id, error: errorText(error) });
       return;
@@ -570,6 +679,7 @@ export class DefinitionGate {
         const saved = await this.serial(() =>
           this.commit((data) => {
             data.denied[id] = hash;
+            if (degraded) (data.askedAt ??= {})[id] = this.now();
           }),
         );
         if (!saved) await this.tell(id, `${this.label(definition)}の定義の変更を拒んだことを記録できませんでした。前の値のまま動き、次に立ち上がったときにもう一度尋ねます。`);
@@ -631,16 +741,33 @@ export class DefinitionGate {
     }
   }
 
-  private cardInput(definition: AgentDefinition, record: AgentRecord | undefined, ask: PermissionFields, hash: string, graph: Record<string, readonly string[]>): Record<string, unknown> {
+  private cardInput(
+    definition: AgentDefinition,
+    record: AgentRecord | undefined,
+    ask: PermissionFields,
+    hash: string,
+    graph: Record<string, readonly string[]>,
+    reask = false,
+  ): Record<string, unknown> {
     const keys = FIELD_KEYS.filter((key) => ask[key] !== undefined);
-    const changes = Object.fromEntries(keys.map((key) => [key, { before: showValue(record?.fields[key]), after: showValue(ask[key]) }]));
+    // 覚えた値の無い効く欄は、今実際に動いている値を出す理由: 「覚えた値なし」では、段 1 の値から変えるように見えるため
+    const running = this.effective(definition.id);
+    const runningValue = (key: FieldKey): FieldValues[FieldKey] | undefined =>
+      key === "tools.banto" ? running.tools.banto : key === "tools.disallow" ? running.tools.disallow : key === "repos" ? running.repos : undefined;
+    const changes = Object.fromEntries(keys.map((key) => [key, { before: showValue(record?.fields[key] ?? runningValue(key)), after: showValue(ask[key]) }]));
     const delegators = reachableDelegators(definition.id, graph).map((other) => {
       const lacks = keys.flatMap((key) => lacking(key, ask[key], this.data.agents[other as AgentId]?.fields[key]));
       const label = this.deps.labels[other as AgentId] ?? other;
       return lacks.length === 0 ? label : `${label}（持っていない: ${lacks.join("、")}）`;
     });
     const notYet = keys.filter((key) => NOT_YET_EFFECTIVE.includes(key));
-    const note = record !== undefined ? undefined : this.degraded() ? "記録が壊れていたので、すべての欄を尋ねます" : "最後に効いた定義を覚えていないので、すべての欄を尋ねます";
+    const note = reask
+      ? "以前拒んだ中身ですが、記録が壊れたあと最低限の値で動いているので、24 時間ごとにもう一度尋ねます。拒むと、最低限の値のまま動きます"
+      : record !== undefined
+        ? undefined
+        : this.degradedFields(definition.id).length > 0
+          ? "記録が壊れていたので、すべての欄を尋ねます。before は今実際に動いている値です"
+          : "最後に効いた定義を覚えていないので、すべての欄を尋ねます。before は今実際に動いている値です";
     return {
       agent: this.label(definition),
       source: this.deps.source,

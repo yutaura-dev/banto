@@ -1650,8 +1650,36 @@ describe("WorkerRouter の run の記録と、banto が止まったあとの再�
 
     expect(recovered).toEqual([{ threadId: THREAD, kind: "held" }]);
     expect(runs).toEqual([]);
-    expect(journal.get(THREAD)).toEqual({ threadId: THREAD, origin: "delegate", resumes: 0 });
-    expect(replies[0]?.events).toEqual([{ kind: "text", text: expect.stringContaining("見合わせ") }]);
+    expect(journal.get(THREAD)).toEqual({ threadId: THREAD, origin: "delegate", resumes: 0, held: true });
+    expect(replies[0]?.events).toEqual([{ kind: "text", text: expect.stringContaining("カードを許すと") }]);
+    expect(router.hasHeldRuns()).toBe(true);
+  });
+
+  it("保留の知らせは、スレッドごとに一度だけ出す", async () => {
+    const { router, sessions, journal, replies } = setup(undefined, undefined, undefined, undefined, {
+      allowsRepo: () => false,
+      sessionTarget: () => ({ org: "some-org", repo: "some-repo" }),
+      reposUncertain: () => true,
+    });
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 0, held: true });
+
+    const recovered = await router.recover();
+
+    expect(recovered).toEqual([{ threadId: THREAD, kind: "held" }]);
+    expect(replies.flatMap((reply) => reply.events)).toEqual([]);
+  });
+
+  it("保留した run のスレッドにチーフが continue しても断り、保留していると伝える", async () => {
+    const { router, sessions, journal, delegatedTargets } = setup(undefined, undefined, undefined, undefined, {
+      allowsRepo: () => true,
+      sessionTarget: () => ({ org: "some-org", repo: "some-repo" }),
+    });
+    sessions.set(THREAD, SESSION);
+    delegatedTargets.set(THREAD, { org: "some-org", repo: "some-repo" });
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 0, held: true });
+
+    expect(router.checkContinue(THREAD)).toEqual({ ok: false, reason: "still-running", error: expect.stringContaining("保留") });
   });
 
   it("作業場所のリポジトリが repos に入っていれば、これまでどおり再開する", async () => {

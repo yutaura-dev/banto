@@ -32,9 +32,10 @@ export type ReviewProgress = {
  * 終わっていない手代の run の記録。resumes は banto が止まったあとに自動で再開した回数（ADR-0018）。
  * target は番頭が頼んだ run のリポジトリ。review があるのは、手代の作業を終えてレビューの段にいる run（ADR-0026）。
  * prompt は、番頭が continue で渡した文のうち、まだ手代のセッションが受け取っていないもの（印を付けない元の文）。
+ * held は、担当の定義の記録が壊れて再開を保留し、そのことをスレッドに知らせ済みの印。知らせを立ち上がるたびに繰り返さないため。
  * 手代のセッションが動き始めたら消す。印は渡すときにコードが付けるので、記録には残さない（ADR-0028）
  */
-export type RunRecord = { threadId: string; origin: RunOrigin; resumes: number; target?: RunTarget; review?: ReviewProgress; prompt?: string };
+export type RunRecord = { threadId: string; origin: RunOrigin; resumes: number; target?: RunTarget; review?: ReviewProgress; prompt?: string; held?: true };
 
 /**
  * 記録に残す番頭の文の上限（UTF-8 のバイト数）。
@@ -151,7 +152,7 @@ async function readRecords(path: string, onCorrupt: (error: unknown) => void): P
     if (!isRunRecord(value)) continue;
     const review = readReviewProgress((value as { review?: unknown }).review);
     const target = readTarget((value as { target?: unknown }).target);
-    const { prompt } = value as { prompt?: unknown };
+    const { prompt, held } = value as { prompt?: unknown; held?: unknown };
     // 読めない進み具合を捨てて残す理由: 手代の run として続ければ、終わったあとにもう一度レビューの段に進めるため
     records.set(value.threadId, {
       threadId: value.threadId,
@@ -161,6 +162,7 @@ async function readRecords(path: string, onCorrupt: (error: unknown) => void): P
       ...(review === undefined ? {} : { review }),
       // 読むときも切り詰める理由: 書いたときの上限を、ファイルの中身で外させないため
       ...(typeof prompt === "string" ? { prompt: recordablePrompt(prompt) } : {}),
+      ...(held === true ? { held: true as const } : {}),
     });
   }
   return records;

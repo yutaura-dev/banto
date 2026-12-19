@@ -497,7 +497,7 @@ describe("記録の読み書きが失敗したとき", () => {
     expect(gate.effective("developer").repos).toEqual(["example-org/base"]);
   });
 
-  it("新しい版の記録は読み取り専用で読み、読めない欄だけを初回の値と定義の狭いほうで動かす", async () => {
+  it("新しい版の記録は読み取り専用で読み、読めない欄だけを最低限の値と定義の狭いほうで動かす", async () => {
     const newer = {
       version: 99,
       agents: { developer: { fields: { repos: ["example-org/base"], "tools.banto": { future: true } }, sources: {} } },
@@ -511,7 +511,7 @@ describe("記録の読み書きが失敗したとき", () => {
     const gate = await DefinitionGate.open(deps);
     await gate.review();
 
-    expect(gate.effective("developer")).toEqual({ tools: { banto: ["env_keys"], disallow: [] }, repos: ["example-org/base"] });
+    expect(gate.effective("developer")).toEqual({ tools: { banto: [], disallow: [] }, repos: ["example-org/base"] });
     expect(asked).toEqual([]);
     expect(JSON.parse(await readFile(storePath, "utf8"))).toEqual(newer);
   });
@@ -587,5 +587,136 @@ describe("allowsRepo", () => {
     const gate = await DefinitionGate.open(deps);
 
     expect(gate.allowsRepo("developer", "example-org", "base")).toBe(false);
+  });
+});
+
+describe("劣化したまま黙らない（記録が壊れたあと）", () => {
+  const NARROW = { ...DEVELOPER, repos: ["example-org/base"] };
+  const WIDENED = { ...DEVELOPER, repos: ["*"] };
+  const HOUR = 60 * 60 * 1000;
+
+  async function corruptAfterDeny(): Promise<void> {
+    const first = setup({ definitions: { developer: NARROW } });
+    await (await DefinitionGate.open(first.deps)).review();
+    const denied = setup({ definitions: { developer: WIDENED }, outcome: { kind: "deny", by: "OWNER" } });
+    await (await DefinitionGate.open(denied.deps)).review();
+    await writeFile(storePath, "{ broken");
+  }
+
+  it("記録の無い欄で最低限の値に倒れていれば、以前拒んだ中身でもカードを出し直し、変更前には今動いている値を出す", async () => {
+    await corruptAfterDeny();
+    const again = setup({ definitions: { developer: WIDENED }, outcome: { kind: "deny", by: "OWNER" } });
+    again.deps.now = () => 0;
+    await (await DefinitionGate.open(again.deps)).review();
+    const { deps, asked } = setup({ definitions: { developer: WIDENED }, outcome: { kind: "expired" } });
+    deps.now = () => 25 * HOUR;
+
+    await (await DefinitionGate.open(deps)).review();
+
+    const card = asked.find((item) => item.id === "developer");
+    expect(card?.input.note).toContain("以前拒んだ");
+    expect((card?.input.changes as Record<string, { before: string }>).repos?.before).toBe("（なし）");
+    expect((card?.input.changes as Record<string, { before: string }>)["tools.banto"]?.before).toBe("（なし）");
+  });
+
+  it("拒んだ中身の出し直しと劣化の知らせは、24 時間に一度までにする", async () => {
+    await corruptAfterDeny();
+    const first = setup({ definitions: { developer: WIDENED }, outcome: { kind: "deny", by: "OWNER" } });
+    first.deps.now = () => 0;
+    await (await DefinitionGate.open(first.deps)).review();
+    expect(first.notices.some((notice) => notice.text.includes("担当") && notice.text.includes("repos"))).toBe(true);
+
+    const soon = setup({ definitions: { developer: WIDENED }, outcome: { kind: "deny", by: "OWNER" } });
+    soon.deps.now = () => 23 * HOUR;
+    await (await DefinitionGate.open(soon.deps)).review();
+    expect(soon.asked.filter((card) => card.id === "developer")).toEqual([]);
+    expect(soon.notices.filter((notice) => notice.text.includes("最低限の値"))).toEqual([]);
+
+    const later = setup({ definitions: { developer: WIDENED }, outcome: { kind: "expired" } });
+    later.deps.now = () => 25 * HOUR;
+    await (await DefinitionGate.open(later.deps)).review();
+    expect(later.asked.filter((card) => card.id === "developer")).toHaveLength(1);
+    expect(later.notices.some((notice) => notice.text.includes("最低限の値"))).toBe(true);
+  });
+
+  it("劣化していないときに拒んだ中身は、これまでどおり出し直さない", async () => {
+    const widened = { ...DEVELOPER, delegatesTo: ["chief"] };
+    await approveAll();
+    const denied = setup({ definitions: { developer: widened }, outcome: { kind: "deny", by: "OWNER" } });
+    await (await DefinitionGate.open(denied.deps)).review();
+
+    const later = setup({ definitions: { developer: widened } });
+    later.deps.now = () => 100 * HOUR;
+    await (await DefinitionGate.open(later.deps)).review();
+
+    expect(later.asked).toEqual([]);
+  });
+});
+
+describe("新しい版の記録の読めない欄", () => {
+  async function writeNewer(agents: unknown): Promise<string> {
+    const text = JSON.stringify({ version: 99, agents, denied: {}, noticed: {} });
+    await writeFile(markerPath, JSON.stringify({ written: true }));
+    await writeFile(storePath, text);
+    return text;
+  }
+
+  it("既知の欄の形が誤っていれば、その欄は最低限の値と定義の狭いほうで動き、repos なら担当の run を保留する", async () => {
+    const text = await writeNewer({ developer: { fields: { repos: 42, "tools.banto": ["env_keys"] }, sources: {} } });
+    const { deps, notices } = setup();
+
+    const gate = await DefinitionGate.open(deps);
+    await gate.review();
+
+    expect(gate.effective("developer")).toEqual({ tools: { banto: ["env_keys"], disallow: [] }, repos: [] });
+    expect(gate.reposUncertain("developer")).toBe(true);
+    expect(await readFile(storePath, "utf8")).toBe(text);
+    expect((await readdir(dir)).some((name) => name.includes(".corrupt-"))).toBe(true);
+    expect(notices.some((notice) => notice.text.includes("新しい版"))).toBe(true);
+    expect(notices.some((notice) => notice.text.includes("記録し直し"))).toBe(false);
+  });
+
+  it("agents の形が誤っていれば、すべての agent のすべての欄を落とした扱いにする", async () => {
+    await writeNewer("not-an-object");
+    const { deps } = setup();
+
+    const gate = await DefinitionGate.open(deps);
+
+    expect(gate.effective("developer")).toEqual(MINIMUM.developer);
+    expect(gate.effective("chief").tools.banto).toEqual(["reply"]);
+  });
+
+  it("新しい版で欄を落としていなければ、記録の無い欄はこれまでどおり段 1 の値と定義の狭いほうで動く", async () => {
+    await writeNewer({ developer: { fields: { repos: ["example-org/base"] }, sources: {} } });
+    const { deps } = setup();
+
+    const gate = await DefinitionGate.open(deps);
+
+    expect(gate.effective("developer").tools.banto).toEqual(["env_keys"]);
+    expect(gate.reposUncertain("developer")).toBe(false);
+  });
+});
+
+describe("AppliedDefinitionStore.probe", () => {
+  it("書かずに分類だけを返し、写しも作らず、読み込んだ状態も変えない", async () => {
+    await approveAll();
+    await rm(storePath);
+    await mkdir(storePath);
+    const store = new AppliedDefinitionStore(storePath, markerPath, () => {}, { retryDelayMs: 0 });
+    expect((await store.load()).kind).toBe("unreadable");
+
+    expect(await store.probe()).toBe("unreadable");
+    await rm(storePath, { recursive: true });
+    expect(await store.probe()).toBe("corrupt");
+    await writeFile(storePath, "{ broken");
+    expect(await store.probe()).toBe("corrupt");
+    await writeFile(storePath, JSON.stringify({ version: 1, agents: {}, denied: {}, noticed: {} }));
+    expect(await store.probe()).toBe("ok");
+    await rm(markerPath);
+    await rm(storePath);
+    expect(await store.probe()).toBe("fresh");
+
+    expect((await store.load()).kind).toBe("unreadable");
+    expect((await readdir(dir)).some((name) => name.includes(".corrupt-"))).toBe(false);
   });
 });
