@@ -255,8 +255,14 @@ export class WorkerRouter {
     return { ok: true, done };
   }
 
-  /** 番頭の continue で、そのスレッドを続けられるか。手代は動かさない（ADR-0028） */
+  /** 番頭の continue で、そのスレッドを続けられるか。手代は動かさない。断ったときは理由のコードをログに出す（ADR-0028） */
   checkContinue(threadId: string): ContinueCheck {
+    const check = this.judgeContinue(threadId);
+    if (!check.ok) this.logContinue({ threadId, result: "refused", reason: check.reason });
+    return check;
+  }
+
+  private judgeContinue(threadId: string): ContinueCheck {
     if (this.stopping) return { ok: false, reason: "restarting", error: RESTARTING };
     const target = this.deps.sessions.delegatedTarget(threadId);
     if (target === undefined || this.deps.sessions.get(threadId) === undefined) return { ok: false, reason: "not-delegated", error: NOT_DELEGATED };
@@ -278,11 +284,8 @@ export class WorkerRouter {
     const check = this.checkContinue(threadId);
     const target = this.deps.sessions.delegatedTarget(threadId);
     const session = this.deps.sessions.get(threadId);
-    if (!check.ok || target === undefined || session === undefined) {
-      const refusal = check.ok ? { reason: "not-delegated" as const, error: NOT_DELEGATED } : check;
-      this.logContinue({ threadId, result: "refused", reason: refusal.reason });
-      return { ok: false, error: refusal.error };
-    }
+    if (!check.ok) return { ok: false, error: check.error };
+    if (target === undefined || session === undefined) return { ok: false, error: NOT_DELEGATED };
     // 待たずに数える理由: メモリの数は同期で増えるので、書き終わる前の次の確かめにも効くため。書けなくても手代の仕事は進める
     this.record(this.deps.sessions.countContinue(threadId));
     this.logContinue({ threadId, result: "accepted", continues: this.deps.sessions.continues(threadId) });

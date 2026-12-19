@@ -759,6 +759,14 @@ describe("WorkerRouter", () => {
       expect(context.router.continueDelegated("thread-9", "直して")).toEqual({ ok: false, error: expect.stringContaining("再起動") });
     });
 
+    it("動かせるかの確かめで断ったときも、決まったコードでログに 1 行だけ出す", () => {
+      const context = setup();
+
+      context.router.checkContinue("thread-1");
+
+      expect(context.continueLogs).toEqual([{ threadId: "thread-1", result: "refused", reason: "not-delegated" }]);
+    });
+
     it("動かせるかの確かめは、手代を動かさずに同じ判定を返す", () => {
       const context = setup();
       delegatedThread(context);
