@@ -170,10 +170,14 @@ const readDirectoryEntries: ReadDirectory = (dir) => readdir(dir, { withFileType
 /**
  * roots の下の .env*.local と、根と .env* のあるディレクトリに、まだ無いがよく作られる .env*.local の名前を並べる。
  * glob で済ませない理由: Linux の sandbox は denyRead の glob を末尾の /** しか読まず、`**\/.env*.local` は何も隠さないため。
- * 走査のあいだに消えたディレクトリ（ENOENT）のほかは、読めないディレクトリがあれば投げる。投げると、番頭も手代も sandbox を
- * 組み立てられず run が失敗として主人に見える。読めなかったディレクトリを denyRead に入れて続けない理由: そのディレクトリが
- * 手代の worktree や読ませる場所そのもの（allowRead と同じパス）だと、どちらが勝つかが sandbox の実装次第になり、隠れる保証が無いうえ、
- * 隠れたとしても手代が自分の worktree を読めないまま動き出すため。EMFILE のような一時のものは、次の run で読み直せる
+ * 読めないディレクトリの扱い:
+ * - 走査のあいだに消えたもの（ENOENT）は飛ばす
+ * - 根の下で権限が無く読めないもの（EACCES・EPERM。別の uid が作ったディレクトリなど）は、そのディレクトリごと隠す。
+ *   投げない理由: 権限は待っても直らず、1 つあるだけで番頭も全部の手代も、主人が手で直すまで動けなくなるため。
+ *   ごと隠してよい理由: 中を一覧できないので手代の仕事には使えず、x だけ許されていて名前を当てれば開ける形でも隠れるため
+ * - それ以外（根が読めない、EMFILE など）は投げる。番頭も手代も sandbox を組み立てられず、run が失敗として主人に見える。
+ *   根を denyRead に入れて続けない理由: 根は手代の worktree や読ませる場所そのもの（allowRead と同じパス）で、どちらが勝つかが
+ *   sandbox の実装次第になり、隠れる保証が無いため。EMFILE のような一時のものは、次の run で読み直せる
  */
 export async function findSecretEnvFiles(roots: string[], readDirectory: ReadDirectory = readDirectoryEntries): Promise<string[]> {
   const found = new Set<string>();
@@ -187,6 +191,10 @@ export async function findSecretEnvFiles(roots: string[], readDirectory: ReadDir
       if (code === "ENOENT") return;
       // 根がファイルのときも飛ばす理由: 主人の足す読ませる場所はファイルのこともあり、その下に探すものが無いため
       if (isRoot && code === "ENOTDIR") return;
+      if (!isRoot && (code === "EACCES" || code === "EPERM")) {
+        found.add(dir);
+        return;
+      }
       throw new Error(`${dir} を読めず、その下の .env*.local を隠せません（${code ?? String(error)}）`, { cause: error });
     }
     const hasEnvFile = entries.some((entry) => !entry.isDirectory() && entry.name.startsWith(".env"));

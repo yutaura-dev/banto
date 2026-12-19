@@ -233,6 +233,18 @@ describe("findSecretEnvFiles", () => {
     expect(findSecretEnvFiles([root], readDirectory)).rejects.toThrow(join(root, "busy"));
   });
 
+  it.each(["EACCES", "EPERM"])("根の下に権限が無く（%s）読めないディレクトリがあれば、投げずにそのディレクトリごと隠す", async (code) => {
+    await mkdir(join(root, "other-owner"));
+    await mkdir(join(root, "kept"));
+    await writeFile(join(root, "kept", ".env.local"), "A=1");
+    const readDirectory = failingFor(join(root, "other-owner"), code);
+
+    const found = await findSecretEnvFiles([root], readDirectory);
+
+    expect(found).toContain(join(root, "other-owner"));
+    expect(found).toContain(join(root, "kept", ".env.local"));
+  });
+
   it("ENOENT 以外の理由で読めない根があれば投げる", async () => {
     const readDirectory = failingFor(root, "EACCES");
 
