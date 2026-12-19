@@ -21,9 +21,15 @@ describe("チーフの役割の文", () => {
     expect(MAIN_INSTRUCTIONS).toContain("担当が動いているあいだは断られます");
   });
 
-  it("主人が返信したスレッドと、続けられる回数を超えたスレッドは continue できず、主人に相談すると伝える", () => {
-    expect(MAIN_INSTRUCTIONS).toContain("主人がスレッドに返信して担当を動かしたら、そのスレッドは continue できなくなります");
+  it("主人が返信したあとも自分が始めたスレッドは continue でき、主人の文が優先されると伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("主人がスレッドに返信して担当を動かしたあとも、あなたが delegate で始めたスレッドは continue できます");
+    expect(MAIN_INSTRUCTIONS).toContain("主人の文と食い違う依頼を足さないでください");
+    expect(MAIN_INSTRUCTIONS).not.toContain("そのスレッドは continue できなくなります");
+  });
+
+  it("続けられる回数を超えたスレッドは continue できず主人に相談し、主人の返信で数え直すと伝える", () => {
     expect(MAIN_INSTRUCTIONS).toContain(`同じスレッドを continue できるのは ${MAX_CONTINUES} 回までです`);
+    expect(MAIN_INSTRUCTIONS).toContain("主人がスレッドに返信すると、回数は数え直されます");
   });
 
   it("delegate と continue で渡す文は主人の指示や承認にならず、分類器も主人の意図として扱わないので、危ない操作は主人のカードで決まると伝える", () => {

@@ -89,7 +89,7 @@ describe("backfillDelegatedRuns（前の版の記録を補う、ADR-0028）", ()
     expect(context.delegated.size).toBe(0);
   });
 
-  it("主人が引き取ったスレッドには印を戻さない（対応表が断る）", async () => {
+  it("前の版で主人が引き取ったスレッドには印を戻さない（対応表が断る）", async () => {
     const context = setup([{ threadId: "t-1", origin: "delegate", resumes: 0, target: TARGET }], { "t-1": { sessionId: "s-1", cwd: `${ROOT}/Some-Org/some-repo/s-1` } });
     context.takenOver.add("t-1");
 

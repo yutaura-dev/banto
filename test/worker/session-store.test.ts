@@ -185,7 +185,7 @@ describe("FileSessionStore", () => {
     expect((await FileSessionStore.open(path)).entries()).toHaveLength(10);
   });
 
-  describe("チーフが続けた回数と、主人が引き取ったとき（ADR-0028）", () => {
+  describe("チーフが続けた回数と、主人が返信したとき（ADR-0028、ADR-0036）", () => {
     const TARGET = { org: "some-org", repo: "some-repo" };
 
     it("続けた回数を数え、開き直しても覚えている", async () => {
@@ -199,32 +199,42 @@ describe("FileSessionStore", () => {
       expect((await FileSessionStore.open(path)).continues("thread-1")).toBe(2);
     });
 
-    it("印を外すと、チーフが始めたものとして扱わず、続けた回数も消える。対応そのものは残る", async () => {
+    it("主人が返信すると、続けた回数を数え直し、チーフが始めた印は残す（ADR-0036）", async () => {
       const path = join(dir, "sessions.json");
       const store = await FileSessionStore.open(path);
       await store.set("thread-1", SESSION, TARGET);
       await store.countContinue("thread-1");
 
-      await store.forgetDelegated("thread-1");
+      await store.ownerReplied("thread-1");
       const reopened = await FileSessionStore.open(path);
 
-      expect(reopened.delegatedTarget("thread-1")).toBeUndefined();
+      expect(reopened.delegatedTarget("thread-1")).toEqual(TARGET);
       expect(reopened.continues("thread-1")).toBe(0);
       expect(reopened.get("thread-1")).toEqual(SESSION);
     });
 
-    it("主人が引き取ったことを覚え、開き直しても覚えている。印の無かったスレッドでも覚える", async () => {
+    it("主人が返信しても、引き取った印は付けない（ADR-0036）", async () => {
       const path = join(dir, "sessions.json");
       const store = await FileSessionStore.open(path);
       await store.set("thread-1", SESSION, TARGET);
       await store.set("thread-2", SESSION);
 
-      await store.forgetDelegated("thread-1");
-      await store.forgetDelegated("thread-2");
+      await store.ownerReplied("thread-1");
+      await store.ownerReplied("thread-2");
       const reopened = await FileSessionStore.open(path);
 
-      expect(reopened.takenOver("thread-1")).toBe(true);
-      expect(reopened.takenOver("thread-2")).toBe(true);
+      expect(reopened.takenOver("thread-1")).toBe(false);
+      expect(reopened.takenOver("thread-2")).toBe(false);
+    });
+
+    it("前の版で主人が引き取った印のある行は、開き直しても引き取ったものとして覚えている", async () => {
+      const path = join(dir, "sessions.json");
+      await writeFile(path, JSON.stringify({ "thread-1": { ...SESSION, lastActiveAt: "2026-12-19T00:00:00.000Z", takenOver: true } }));
+
+      const store = await FileSessionStore.open(path);
+
+      expect(store.takenOver("thread-1")).toBe(true);
+      expect(store.delegatedTarget("thread-1")).toBeUndefined();
     });
   });
 
@@ -241,10 +251,10 @@ describe("FileSessionStore", () => {
       expect((await FileSessionStore.open(path)).delegatedTarget("thread-1")).toEqual(TARGET);
     });
 
-    it("主人が引き取った行には、印を戻さない", async () => {
-      const store = await FileSessionStore.open(join(dir, "sessions.json"));
-      await store.set("thread-1", SESSION, TARGET);
-      await store.forgetDelegated("thread-1");
+    it("前の版で主人が引き取った行には、印を戻さない", async () => {
+      const path = join(dir, "sessions.json");
+      await writeFile(path, JSON.stringify({ "thread-1": { ...SESSION, lastActiveAt: "2026-12-19T00:00:00.000Z", takenOver: true } }));
+      const store = await FileSessionStore.open(path);
 
       expect(await store.markDelegated("thread-1", TARGET)).toBe(false);
       expect(store.delegatedTarget("thread-1")).toBeUndefined();

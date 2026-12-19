@@ -7,8 +7,8 @@ import type { RunTarget } from "./run-journal";
 export type SessionEntry = { threadId: string; session: WorkerSession; lastActiveAt: number };
 
 /**
- * delegated は番頭が delegate で始めた印と依頼のリポジトリ、continues は番頭が continue で続けた回数、
- * takenOver は主人がスレッドに返信して引き取ったこと（ADR-0028）
+ * delegated は番頭が delegate で始めた印と依頼のリポジトリ、continues は番頭が continue で続けた回数。
+ * takenOver は、ADR-0036 より前の版で主人が返信して引き取ったこと（ADR-0028）。今の版は書かず、前の版の行から読むだけ
  */
 type StoredSession = WorkerSession & { lastActiveAt: string; delegated?: RunTarget; continues?: number; takenOver?: true };
 
@@ -65,14 +65,14 @@ export class FileSessionStore implements SessionLookup {
   }
 
   /**
-   * 番頭が始めた印と、続けた回数を外し、主人が引き取ったことを覚える。主人が引き取ったスレッドに、番頭が continue で手を入れないようにする。
-   * 引き取ったことを覚える理由: 前の版のスレッドに起動時に印を補うとき（markDelegated）、引き取ったスレッドに印を戻さないため
+   * 主人がスレッドに返信して担当を動かしたことを記録し、番頭が続けた回数を数え直す（ADR-0036）。番頭が始めた印は残す。
+   * 回数を 0 にせず消す理由: 印の無い前の版の番頭のスレッドに、起動時に印を補う道（markDelegated）を塞がないため
    */
-  async forgetDelegated(threadId: string): Promise<void> {
+  async ownerReplied(threadId: string): Promise<void> {
     const stored = this.sessions.get(threadId);
-    if (stored === undefined || (stored.delegated === undefined && stored.continues === undefined && stored.takenOver === true)) return;
-    const { delegated: _delegated, continues: _continues, ...rest } = stored;
-    this.sessions.set(threadId, { ...rest, takenOver: true });
+    if (stored?.continues === undefined) return;
+    const { continues: _continues, ...rest } = stored;
+    this.sessions.set(threadId, rest);
     await this.save();
   }
 
@@ -172,6 +172,7 @@ async function readSessions(
       ...(delegated === undefined ? {} : { delegated }),
       // 読めない回数を 0 にしない理由: 壊れた値で回数の上限を外さないよう、上限に達したものとして扱うため
       ...(continues === undefined ? {} : { continues: typeof continues === "number" && Number.isInteger(continues) && continues >= 0 ? continues : Number.MAX_SAFE_INTEGER }),
+      // 前の版の印を読み続ける理由: その版は印と一緒に番頭が始めた印を消しており、主人が始めたスレッドと見分けられないため（ADR-0036）。
       // true 以外の値も引き取った印として読む理由: 壊れた値で、引き取ったスレッドに番頭の印を戻させないため
       ...((value as { takenOver?: unknown }).takenOver === undefined ? {} : { takenOver: true as const }),
     });
