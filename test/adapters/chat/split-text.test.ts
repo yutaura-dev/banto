@@ -42,6 +42,15 @@ describe("splitForMessage", () => {
     expect(pieces.some((piece, i) => i > 0 && piece.startsWith("```ts\n"))).toBe(true);
   });
 
+  it("コードブロックの開きの行が上限より長くても、分け終わる", () => {
+    const text = "```" + "x".repeat(500) + "\n" + "y".repeat(500);
+
+    const pieces = splitForMessage(text, 80);
+
+    for (const piece of pieces) expect(piece.length).toBeLessThanOrEqual(80);
+    expect(pieces.length).toBeLessThan(40);
+  });
+
   it("サロゲートペアの途中では切らない", () => {
     const text = "😀".repeat(100);
 

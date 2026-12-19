@@ -2,6 +2,8 @@
 export const CONTINUED_MARK = "\n\n（次の投稿に続きます）";
 const FENCE = "```";
 const FENCE_CLOSE = `\n${FENCE}`;
+// 開き直すときは言語名だけを引き継ぐ。開きの行をそのまま写すと、行が長いときに残りが縮まず、分け終わらないため
+const REOPENED_FENCE = /^```[^\s`]{0,20}/;
 
 /**
  * 会話の場の 1 通に収まらない文を、どれも limit 文字以下の断片に分ける。
@@ -37,7 +39,7 @@ function breakPoint(text: string, budget: number): number {
   }
   const code = text.charCodeAt(budget - 1);
   // サロゲートペアの前半で切ると、両方の断片に壊れた文字が出るため
-  return code >= 0xd800 && code <= 0xdbff ? budget - 1 : budget;
+  return code >= 0xd800 && code <= 0xdbff && budget > 1 ? budget - 1 : budget;
 }
 
 /** text の終わりでコードブロックが開いたままなら、その開きの行を返す。 */
@@ -45,7 +47,7 @@ function openFence(text: string): string | undefined {
   let opener: string | undefined;
   for (const line of text.split("\n")) {
     if (!line.trimStart().startsWith(FENCE)) continue;
-    opener = opener === undefined ? line.trimStart() : undefined;
+    opener = opener === undefined ? (line.trimStart().match(REOPENED_FENCE)?.[0] ?? FENCE) : undefined;
   }
   return opener;
 }
