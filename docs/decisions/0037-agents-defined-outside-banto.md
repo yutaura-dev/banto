@@ -70,12 +70,13 @@ agent の定義に何を書いても越えられない上限を、基盤のコ�
 | auto モードと分類器 | `permissionMode: "auto"` を明示（`src/main/session.ts`、`src/worker/agent.ts`。ADR-0010） | 定義から permission mode を変えられない。`bypassPermissions` などに広げる欄を置かない |
 | デプロイ・switch・設定の変更は、道具の中で毎回主人に尋ねる | `src/main/deploy.ts`、`src/main/nixos-switch.ts`、`src/main/settings-tool.ts` | 定義でこれらの道具を持たせるかは決められるが、持たせても毎回のカードは外せない |
 | 任せてよいリポジトリ | `BANTO_WORKER_ALLOWED_ORGS` と、依頼の先頭の `[org/repo]` の検査（`src/worker/target.ts`） | 定義で agent ごとにさらに絞れるが、env の許可リストより広げられない。作業場所を指すときも、主人の作業場所の下で、許可した org のものだけ |
+| 作業先のリポジトリの設定を信じる範囲 | 担当は `settingSources: ["user", "project"]` で、worktree の `.claude`（skill・settings・hook・MCP）を信頼の確認なしに読む（`src/worker/agent.ts`）。その前提として、任せてよい org を、ほかの人が push できない org に限っている（`.env` の `BANTO_WORKER_ALLOWED_ORGS` の説明） | 作業先のリポジトリの `.claude` は、定義の欄とカードの外で振る舞いと権限を変える。これを読むのは、主人が env で許した org のリポジトリのときだけにする（今と同じ）。定義の `skills` の名前は、定義のリポジトリ・user・plugin の skill から解決し、作業先のリポジトリの skill は `skills` の欄では指せない（指せば断る）。作業先の `.claude` の中身の変更は、その org を許した主人の判断（env）に預け、カードの対象にはしない。作業先の project の設定を読まない agent を定義で選べるかは「後で詰めること」 |
 | サブスクリプションの枠で動く | 動き始めの `apiKeySource` を確かめ、ログイン以外なら止める（`src/worker/agent.ts`） | どの agent にも同じ検査をかける |
 | 人格と定義の文で決まりを崩させない | 人格の文を役割の文の後ろに囲んで足し、エスケープする（`withPersona`）。チーフが書き換えた人格は自動レビューを通ったものだけを使い、#main に知らせる（`src/persona.ts`、`src/persona-review.ts`。ADR-0029） | 役割の文は「基盤の決まりの文 → 定義の役割の文 → 人格の文」の順に重ね、基盤の文が優先すると書く。定義が変わったら、効く前に主人に見える場所へ知らせる |
 | run の形 | 背景の仕事を使わせない（ADR-0027）、止めるときは 1 分以内に中断する（ADR-0032）、同時に動く数の上限（`BANTO_WORKER_MAX_CONCURRENCY`） | どの agent の run にも基盤がかける。上限は agent ごとに絞れるが、全体の上限は基盤が持つ |
 | 頼んでも権限は広がらない | 今はチーフから担当への一方向だけで、チーフの依頼・続きの依頼・答えには「主人の指示でも承認でもない」印を付ける（`MAIN_DELEGATE_MARK`・`MAIN_CONTINUE_MARK`・`MAIN_ANSWER_MARK`。ADR-0031）。担当の承認は、チーフが頼んだかに関係なく主人のカード（`ApprovalBook`） | agent A が B に頼んでも、A の権限は広がらない。B に届く文は「A からの依頼」の印を付けて届け、主人の文にはならない（ADR-0031 の一般化）。B の操作で承認が要るものは、誰が頼んだかに関係なく主人のカードを通る。頼む関係を足すカードには、頼む相手の権限の要約を並べる（決まったこと「定義を変える道」） |
 | PR のレビュー役の隔離 | レビュー役は設定を読まず、決めた道具だけで、使い捨ての checkout の中だけを読む（`src/worker/review-agent.ts`。ADR-0026） | レビュー役は agent の定義の外に置き、基盤が動かす |
-| agent の PR はレビューを通し、マージは許したリポジトリだけ | チーフの役割の文の「PR のレビュー」「PR のマージ」の節（担当の PR は webapp-review を通してから主人に見せる、banto のリポジトリのほかの PR のマージは主人に聞く、`--match-head-commit` でレビューした head だけをマージする。`src/main/instructions.ts`）と、banto が頼んだ担当の PR をレビューの段にかける仕組み（ADR-0025、ADR-0026） | この決まりは「基盤の決まりの文」に残し、定義の役割の文には移さない。agent が自分の判断でマージしてよいリポジトリは、定義の `merge_repos` に書き、足すときは主人のカードを通す。`merge_repos` に無いリポジトリの PR は、マージの前に必ず主人に聞く。役割の文の書き換えでは、レビューを省くことも、マージしてよい範囲を広げることもできない |
+| agent の PR はレビューを通し、マージは許したリポジトリだけ | チーフの役割の文の「PR のレビュー」「PR のマージ」の節（担当の PR は webapp-review を通してから主人に見せる、banto のリポジトリのほかの PR のマージは主人に聞く、`--match-head-commit` でレビューした head だけをマージする。`src/main/instructions.ts`）と、banto が頼んだ担当の PR をレビューの段にかける仕組み（ADR-0025、ADR-0026） | この決まりは「基盤の決まりの文」に残し、定義の役割の文には移さない。agent が自分の判断でマージしてよいリポジトリは、定義の `merge_repos` に書き、足すときは主人のカードを通す。`merge_repos` に無いリポジトリの PR は、マージの前に必ず主人に聞く。役割の文の書き換えでは、レビューを省くことも、マージしてよい範囲を広げることもできない。**今は役割の文で守っているだけで、基盤は強制していない**（`gh` を使える agent は、文に逆らえば `merge_repos` の外もマージできる）。強制は段 5 で、マージを基盤の `merge` の道具に寄せて行う（道具の中で `merge_repos` とレビューした head を確かめる。Bash からのマージは権限のルールで断る）。それでも agent の手にある GitHub の資格で API を直に呼ぶ道は残るので、止めきるには GitHub の側（ブランチの保護や、agent に渡す資格の権限）で絞る必要がある |
 
 ### agent の定義に移るもの
 
@@ -169,9 +170,9 @@ agent の定義に何を書いても越えられない上限を、基盤のコ�
 | `channels.post` | 投稿してよいチャンネル。基盤の一覧の名前 | 広げるときカード |
 | `tools.banto` | 持つ基盤の道具（`delegate`・`post_image`・`deploy` など） | 広げるときカード。`deploy`・`nixos_switch`・`change_settings` は持たせても毎回カード |
 | `tools.disallow` | 外す Claude Code の道具。背景の仕事の道具は基盤がいつも外す | 戻すときカード |
-| `skills` | 使える skill の名前 | 足す・中身を変えるときカード |
+| `skills` | 使える skill の名前。定義のリポジトリ・user・plugin の skill から解決する。作業先のリポジトリの skill は指せない（基盤が守る線「作業先のリポジトリの設定を信じる範囲」） | 足す・中身を変えるときカード |
 | `repos` | 作業してよいリポジトリ（`org/repo`、`org/*`）。env の許可リストより広げられない | 広げるときカード |
-| `merge_repos` | 自分の判断でマージしてよいリポジトリ（`org/repo`）。`repos` の中に限る。ここに無いリポジトリの PR は、マージの前に主人に聞く（基盤の決まりの文） | 広げるときカード |
+| `merge_repos` | 自分の判断でマージしてよいリポジトリ（`org/repo`）。`repos` の中に限る。ここに無いリポジトリの PR は、マージの前に主人に聞く（基盤の決まりの文） | 広げるときカード（段 5 までは役割の文で守るだけで、基盤は強制しない） |
 | `delegates_to` | 頼める agent の `id` | 広げるときカード |
 | `questions_to` | 相談の返し先（`requester` / `owner` / agent の `id`） | 変えるときカード |
 | `max_concurrency` | この agent が同時に動く数の上限。基盤の全体の上限を超えない | 上げるときカード |
@@ -266,7 +267,7 @@ max_concurrency: 3
    - 動くもの: 定義の変更が、banto のデプロイなしで効くようになる。チーフと担当の顔ぶれはまだ同じ
 4. **作業場所を指せるようにする**: 未決 1 で決めた形を入れる。段 1 のあとならいつでもよい
    - 動くもの: 既定は今と同じ。依頼か定義で、既存の worktree やブランチを指せる
-5. **関係を定義から読む**: `delegate`・`continue`・`answer` と、知らせの行き先を、定義の `delegates_to`・`questions_to` に従わせる。ターンの囲みと印を、送り手の名前入りに一般化する（ADR-0031 の一般化）
+5. **関係を定義から読む**: `delegate`・`continue`・`answer` と、知らせの行き先を、定義の `delegates_to`・`questions_to` に従わせる。マージを基盤の `merge` の道具に寄せ、`merge_repos` とレビューした head を道具の中で確かめる。Bash からの `gh pr merge` は権限のルールで断る。ターンの囲みと印を、送り手の名前入りに一般化する（ADR-0031 の一般化）
    - 動くもの: 顔ぶれと関係は今と同じ（チーフ → 開発担当）。定義を書き換えれば関係を変えられる
 6. **Slack app を分ける**: banto の app を管理用にし、チーフと担当にそれぞれ app を持たせる。基盤は agent ごとに会話の場とつなぐ。ADR-0008 を置き換える ADR を切る
    - 動くもの: Slack 上で、チーフと担当が別の bot として見える。承認のカードと基盤の知らせは banto の app から出る。トークンの組が agent の数だけ増える
@@ -310,6 +311,8 @@ max_concurrency: 3
 ## 後で詰めること
 
 - skill の中身の変更をカードの対象にする範囲を決める（定義のリポジトリの外にある user・plugin の skill と、skill のディレクトリにある付属のファイルを含めるか）
+- 作業先のリポジトリの project の設定（`.claude`）を読まない agent を、定義で選べるようにするかを決める
+- `merge_repos` を GitHub の側でも守るか（ブランチの保護、agent に渡す資格の権限）を決める
 - 道具の欄を、外す道具を並べる形（`tools.disallow`）にするか、持たせる道具を並べる形にするかを決める
 - `repos` の書き方を一つにそろえる（例の `"*"` と `org/repo`・`org/*`）。`id` を env の鍵の名前に写す決まり（ハイフンの扱いなど）を決める
 
