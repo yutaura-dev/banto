@@ -98,7 +98,7 @@ describe("createDeployHandler", () => {
     expect(JSON.stringify(result.content)).toContain("fetch に失敗");
   });
 
-  it("デプロイを頼んだら、終わると <deploy-report> が届くので主人の声かけを待たなくてよいと番頭に返す", async () => {
+  it("デプロイを頼んだら、終わると <deploy-report> が届くので主人の声かけを待たなくてよいとチーフに返す", async () => {
     const { deploy } = setup();
 
     const result = await deploy({ sha: HEAD });

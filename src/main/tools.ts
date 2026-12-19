@@ -45,7 +45,7 @@ export function createMainToolHandlers({ conversation, isMainThread, onLayoutRej
   return {
     reply: async ({ thread_id, text, blocks }: { thread_id: string; text: string; blocks?: unknown[] }): Promise<ToolResult> => {
       // 番頭の場に限る理由: 手代のスレッドに番頭が書き込めると、手代が番頭の文を主人の指示と取り違える経路になるため
-      if (!isMainThread(thread_id)) return failure(`thread_id ${thread_id} は番頭の場のスレッドではありません`);
+      if (!isMainThread(thread_id)) return failure(`thread_id ${thread_id} はチーフの場のスレッドではありません`);
       return send(
         blocks,
         () => conversation.reply(thread_id, text),

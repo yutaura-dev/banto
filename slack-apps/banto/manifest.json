@@ -1,7 +1,7 @@
 {
   "display_information": {
     "name": "banto",
-    "description": "banto の番頭と手代。#main で番頭と話し、#worker で手代が 1 スレッド = 1 セッションで仕事を進める"
+    "description": "banto のチーフと担当。#main でチーフと話し、#worker で担当が 1 スレッド = 1 セッションで仕事を進める"
   },
   "features": {
     "bot_user": {

@@ -1,6 +1,8 @@
 > **Stability**: 🌊 living
 > **最終更新**: 2026-12-19
-> **直近の変更 ADR**: [ADR-0028](decisions/0028-main-continues-delegated-worker.md)
+> **直近の変更 ADR**: [ADR-0029](decisions/0029-persona-files-and-new-role-names.md)
+>
+> **呼び名**: ADR-0029 から、番頭を「チーフ」、手代を「担当」と呼ぶ。今後の文書は新しい呼び名を使う。この文書と ADR-0028 までの文書の「番頭」は「チーフ」、「手代」は「担当」と読み替える
 
 # Architecture — banto
 
@@ -86,6 +88,7 @@
 - [ADR-0026: 番頭が頼んだ手代の PR は、banto が webapp-review にかけ、直させてから番頭に渡す](decisions/0026-review-worker-pr-in-harness.md)
 - [ADR-0027: 手代のセッションでは背景の仕事を使わせず、残ったまま終えた run を done にしない](decisions/0027-no-background-tasks-in-worker.md)
 - [ADR-0028: 番頭が、自分の頼んだ手代のスレッドを continue で続けさせる](decisions/0028-main-continues-delegated-worker.md)
+- [ADR-0029: 役の呼び名をチーフ・担当に変え、人格を状態ディレクトリのファイルで差し替える](decisions/0029-persona-files-and-new-role-names.md)
 
 ## 外部依存
 

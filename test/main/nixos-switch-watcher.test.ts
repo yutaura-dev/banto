@@ -72,7 +72,7 @@ function setup({ states, store = new MemoryStore(), journal = "", startedAt = 0 
 }
 
 describe("NixosSwitchWatcher", () => {
-  it("unit を始め、終わって成功していたら succeeded の知らせを番頭に渡す", async () => {
+  it("unit を始め、終わって成功していたら succeeded の知らせをチーフに渡す", async () => {
     const { watcher, pushed, started } = setup({ states: [idle(), running("inv-1"), running("inv-1"), succeeded("inv-1")] });
 
     const { done } = await watcher.start(SHA);
@@ -91,7 +91,7 @@ describe("NixosSwitchWatcher", () => {
     expect(pushed).toEqual([formatNixosSwitchReport(SHA, "succeeded")]);
   });
 
-  it("失敗していたら、その起動の journal の末尾を伏せて会話の場に出し、failed の知らせを番頭に渡す", async () => {
+  it("失敗していたら、その起動の journal の末尾を伏せて会話の場に出し、failed の知らせをチーフに渡す", async () => {
     const { watcher, pushed, failures, journalAsked } = setup({
       states: [idle(), running("inv-1"), failed("inv-1")],
       journal: "error: builder failed\ntoken s3cret-value\n",
@@ -105,7 +105,7 @@ describe("NixosSwitchWatcher", () => {
     expect(pushed).toEqual([formatNixosSwitchReport(SHA, "failed")]);
   });
 
-  it("journal を読めなくても、読めなかったことを会話の場に出し、failed の知らせを番頭に渡す", async () => {
+  it("journal を読めなくても、読めなかったことを会話の場に出し、failed の知らせをチーフに渡す", async () => {
     const { watcher, pushed, failures } = setup({ states: [idle(), failed("inv-1")], journal: new Error("No journal files were found") });
 
     const { done } = await watcher.start(SHA);
@@ -125,7 +125,7 @@ describe("NixosSwitchWatcher", () => {
     expect(pushed).toEqual([formatNixosSwitchReport(SHA, "succeeded")]);
   });
 
-  it("期限までに終わらなければ、timed-out の知らせを番頭に渡して見張りをやめる", async () => {
+  it("期限までに終わらなければ、timed-out の知らせをチーフに渡して見張りをやめる", async () => {
     const { watcher, pushed } = setup({ states: [idle(), running("inv-1")] });
 
     const { done } = await watcher.start(SHA);

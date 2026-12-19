@@ -10,7 +10,7 @@ function toolResult(toolUseId: string, isError = false) {
 }
 
 describe("ProgressTracker", () => {
-  it("手代の文章は、そのまま文章として出す", () => {
+  it("担当の文章は、そのまま文章として出す", () => {
     const tracker = new ProgressTracker();
 
     expect(tracker.read(assistant([{ type: "text", text: "調べます" }]))).toEqual([{ kind: "text", text: "調べます" }]);

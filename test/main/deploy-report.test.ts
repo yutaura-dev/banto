@@ -30,7 +30,7 @@ function givenResult(result: Record<string, unknown>) {
 }
 
 describe("DeployResultWatcher", () => {
-  it("デプロイが通った結果があれば、入れた sha と結果を <deploy-report> として番頭に渡す", async () => {
+  it("デプロイが通った結果があれば、入れた sha と結果を <deploy-report> としてチーフに渡す", async () => {
     const { watcher, pushed } = setup();
     givenResult({ sha: NEW_SHA, outcome: "deployed", running: NEW_SHA, finishedAt: FINISHED_AT });
 

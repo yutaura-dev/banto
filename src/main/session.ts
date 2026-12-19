@@ -127,7 +127,7 @@ export class MainSession {
         }
       }
       if (run.failure !== undefined) return { kind: "failed", error: run.failure };
-      return run.closed ? { kind: "stopped" } : { kind: "failed", error: "番頭のセッションが終わりました" };
+      return run.closed ? { kind: "stopped" } : { kind: "failed", error: "チーフのセッションが終わりました" };
     } catch (error) {
       if (run.failure !== undefined) return { kind: "failed", error: run.failure };
       return { kind: "failed", error: error instanceof Error ? error.message : String(error) };

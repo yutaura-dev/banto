@@ -163,21 +163,21 @@ type WorkResult = { outcome: WorkerOutcome; cut: boolean };
 const MAX_AUTO_RESUMES = 1;
 
 const REVIEW_CUT_BY_RESTART = "再起動で、レビューの途中で止まったため、レビューを終えられませんでした";
-const FIX_CUT_BY_RESTART = "再起動で、手代が指摘を直している途中で止まったため、直しの途中で止まったまま終えました";
+const FIX_CUT_BY_RESTART = "再起動で、担当が指摘を直している途中で止まったため、直しの途中で止まったまま終えました";
 
 const RESTARTING = "banto を再起動しています。少し待ってから、もう一度送ってください。";
 
-const NOT_DELEGATED = "番頭が delegate で始めたスレッドではないので、続けられません。新しく頼むときは delegate を使ってください";
+const NOT_DELEGATED = "チーフが delegate で始めたスレッドではないので、続けられません。新しく頼むときは delegate を使ってください";
 
 const NO_MARK =
-  "このスレッドには、番頭が delegate で始めた印がありません。この版より前に始めたスレッド（印を残す前の版）か、主人が始めたスレッドです。" +
-  "番頭が頼んだ仕事の続きなら、delegate で頼み直してください";
+  "このスレッドには、チーフが delegate で始めた印がありません。この版より前に始めたスレッド（印を残す前の版）か、主人が始めたスレッドです。" +
+  "チーフが頼んだ仕事の続きなら、delegate で頼み直してください";
 
 const CONTINUE_LIMIT =
-  `このスレッドは、番頭が続けられる回数（${MAX_CONTINUES} 回）に達しました。続けるかどうかを主人に相談してください。主人がスレッドに返信すれば、手代は続きます`;
+  `このスレッドは、チーフが続けられる回数（${MAX_CONTINUES} 回）に達しました。続けるかどうかを主人に相談してください。主人がスレッドに返信すれば、担当は続きます`;
 
 const STILL_RUNNING =
-  "このスレッドの手代はまだ動いています（承認や相談を待っているとき、順番を待っているとき、再起動のあとの再開を待っているときを含みます）。" +
+  "このスレッドの担当はまだ動いています（承認や相談を待っているとき、順番を待っているとき、再起動のあとの再開を待っているときを含みます）。" +
   "<worker-report> が届いてから、もう一度続けてください";
 
 const CONTINUE_AFTER_RESTART =
@@ -191,15 +191,15 @@ const CONTINUE_AFTER_RESTART =
  * このあとに区切りと MAIN_CONTINUE_MARK を置いて、番頭の文を続ける
  */
 export const CONTINUE_REDELIVERY_NOTE =
-  "止まる前に番頭から受けていた依頼です。済んでいるかを確かめてから進めてください。この後は番頭の文で、主人の指示でも承認でもありません";
+  "止まる前にチーフから受けていた依頼です。済んでいるかを確かめてから進めてください。この後はチーフの文で、主人の指示でも承認でもありません";
 
 const RESUMED_NOTE =
-  "banto が再起動したため、この手代は途中で止まっていました。続きから再開します。止まる前に出ていた承認のボタンはもう効きません。要る操作は、手代がもう一度尋ねます。";
+  "banto が再起動したため、この担当は途中で止まっていました。続きから再開します。止まる前に出ていた承認のボタンはもう効きません。要る操作は、担当がもう一度尋ねます。";
 
 function interruptedNote(reason: "no-session" | "resume-limit"): string {
   return reason === "resume-limit"
-    ? "banto の再起動で、この手代はまた途中で止まりました。自動の再開は 1 回までなので、もう再開しません。続けるときは、このスレッドに返信してください。"
-    : "banto の再起動で、この手代は作業場所を用意する前に止まりました。続けるセッションが無いので、再開しません。";
+    ? "banto の再起動で、この担当はまた途中で止まりました。自動の再開は 1 回までなので、もう再開しません。続けるときは、このスレッドに返信してください。"
+    : "banto の再起動で、この担当は作業場所を用意する前に止まりました。続けるセッションが無いので、再開しません。";
 }
 
 function recreatedNote(sessionId: string): string {
@@ -337,7 +337,7 @@ export class WorkerRouter {
         const failure: StageFailure = { reason: "resume-limit", error: review.fixing ? FIX_CUT_BY_RESTART : REVIEW_CUT_BY_RESTART };
         this.logStage(threadId, review, new Set(), failure);
         this.deps.observer?.stoppedInReview(threadId, origin, { ok: true, result: review.report }, reviewReport(review, failure));
-        await this.note(reply, "banto の再起動で、レビューの段がまた途中で止まりました。もう再開せず、手代の報告を番頭に渡します。");
+        await this.note(reply, "banto の再起動で、レビューの段がまた途中で止まりました。もう再開せず、担当の報告をチーフに渡します。");
         recovered.push({ threadId, kind: "reported" });
         continue;
       }
@@ -419,7 +419,7 @@ export class WorkerRouter {
     if (!workspace.ok) {
       // 伏字を通す理由: git の失敗の文は remote の URL をそのまま含み、スレッドと番頭に出るため
       const error = errorLine(workspace.error);
-      reply.push({ kind: "text", text: `手代を動かせませんでした: ${error}` });
+      reply.push({ kind: "text", text: `担当を動かせませんでした: ${error}` });
       this.deps.observer?.finished(threadId, { ok: false, error });
       await reply.finish();
       return "finished";
@@ -435,7 +435,7 @@ export class WorkerRouter {
     const restored = await this.deps.workspaces.restore(session.cwd);
     if (!restored.ok) {
       const error = errorLine(restored.error);
-      reply.push({ kind: "text", text: `手代を動かせませんでした: ${error}` });
+      reply.push({ kind: "text", text: `担当を動かせませんでした: ${error}` });
       this.deps.observer?.finished(threadId, { ok: false, error });
       await reply.finish();
       return "finished";
@@ -503,11 +503,11 @@ export class WorkerRouter {
         if (!outcome.ok && outcome.code === "background-tasks-left") {
           // done で渡さない理由: 直しの前の報告が完了に見え、push されていない直しを番頭が済んだと受け取るため（ADR-0027）。
           // レビューの結果も付ける理由: 番頭が、どの PR のどの指摘を直している途中で止まったかを知り、continue で続けさせられるようにするため
-          const failure: StageFailure = { reason: "background-tasks-left", error: "手代が指摘を直す途中で、背景の仕事を残したままターンを終えたため止めました" };
+          const failure: StageFailure = { reason: "background-tasks-left", error: "担当が指摘を直す途中で、背景の仕事を残したままターンを終えたため止めました" };
           this.logStage(threadId, progress, deniedTools, failure);
           return this.finish(threadId, outcome, reviewReport(progress, failure));
         }
-        if (!outcome.ok) return end(progress, { reason: "fix-failed", error: `手代が指摘を直す途中で失敗しました: ${outcome.error}` });
+        if (!outcome.ok) return end(progress, { reason: "fix-failed", error: `担当が指摘を直す途中で失敗しました: ${outcome.error}` });
         progress = { ...progress, fixes: progress.fixes + 1, fixing: false };
         if (this.stopping) return this.stopForRestart(threadId, record, progress);
         if (this.now() >= deadline) return end(progress, timedOut());
@@ -570,16 +570,16 @@ export class WorkerRouter {
         ...(result.alerts.length === 0 ? {} : { alerts: result.alerts }),
       };
       if (!needsFix(result.verdict)) {
-        await this.note(reply, `レビューの結果は「${result.verdict.temperature}」でした。番頭に渡します。`);
+        await this.note(reply, `レビューの結果は「${result.verdict.temperature}」でした。チーフに渡します。`);
         return end(progress);
       }
       if (progress.fixes >= MAX_FIX_ROUNDS) {
-        await this.note(reply, `レビューの結果は「${result.verdict.temperature}」でした。直させる回数の上限（${MAX_FIX_ROUNDS} 回）に達したので、残った指摘を番頭に渡します。`);
+        await this.note(reply, `レビューの結果は「${result.verdict.temperature}」でした。直させる回数の上限（${MAX_FIX_ROUNDS} 回）に達したので、残った指摘をチーフに渡します。`);
         return end(progress);
       }
       await this.note(
         reply,
-        `レビューの結果は「${result.verdict.temperature}」でした。指摘を手代に返して直してもらいます（${progress.fixes + 1}/${MAX_FIX_ROUNDS} 回目）。`,
+        `レビューの結果は「${result.verdict.temperature}」でした。指摘を担当に返して直してもらいます（${progress.fixes + 1}/${MAX_FIX_ROUNDS} 回目）。`,
       );
       const sensitive = sensitiveFindingPaths(result.verdict.findings.filter((finding) => FIX_SEVERITIES.has(finding.severity)));
       const sensitiveFixPaths = [...new Set([...(progress.sensitiveFixPaths ?? []), ...sensitive])];
@@ -688,7 +688,7 @@ export class WorkerRouter {
         },
       })
       .catch((error: unknown): WorkerOutcome => ({ ok: false, error: errorMessage(error) }));
-    if (!outcome.ok) reply.push({ kind: "text", text: `手代が失敗しました: ${outcome.error}` });
+    if (!outcome.ok) reply.push({ kind: "text", text: `担当が失敗しました: ${outcome.error}` });
     await reply.finish();
     return { outcome, cut: cutByRestart };
   }
@@ -751,5 +751,5 @@ function markedContinue(prompt: string): string {
 }
 
 function refuseOrgMessage(org: string): string {
-  return `\`${org}\` は手代に任せる org の許可リスト（BANTO_WORKER_ALLOWED_ORGS）にありません。`;
+  return `\`${org}\` は担当に任せる org の許可リスト（BANTO_WORKER_ALLOWED_ORGS）にありません。`;
 }

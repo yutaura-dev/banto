@@ -15,7 +15,7 @@ import { postInPieces, splitForMessage } from "./adapters/chat/split-text";
 import { isThreadInChannel, toMainMessage, toWorkerMessage, type IncomingChatMessage } from "./adapters/chat/translate";
 import { MAX_BLOCKS_PER_MESSAGE, postBlocks, slackBlocksSchema } from "./adapters/slack/blocks-message";
 import { slackMessageUrl } from "./adapters/slack/permalink";
-import { asPersonaChatApi, chatSdkWebClient, SlackPersonas, type Persona } from "./adapters/slack/persona";
+import { asPersonaChatApi, chatSdkWebClient, personaFrom, SlackPersonas, type Speaker } from "./adapters/slack/persona";
 import { slackImageUploader, type SlackFilesApi } from "./adapters/slack/file-upload";
 import { slackOutgoingMessage } from "./adapters/slack/message-link";
 import { planStatusSurface } from "./adapters/slack/status-message";
@@ -67,6 +67,7 @@ import { WorkQueue } from "./worker/work-queue";
 import { WorkspacePreparer } from "./worker/workspace";
 import { summarizeSweep, WorktreeSweeper, type SweepResult } from "./worker/worktree-sweeper";
 import { installProcessGuards } from "./process-guard";
+import { loadDefaultPersonas, PersonaFiles, withPersona } from "./persona";
 
 // 承認待ちの手代は同時実行の枠を使い続けるので、主人が離れている間に枠が埋まりきらない長さにする
 const APPROVAL_TIMEOUT_MS = 60 * 60 * 1000;
@@ -144,6 +145,14 @@ const workerRuns = await FileRunJournal.open(join(dirname(config.sessionStorePat
 await mkdir(config.main.cwd, { recursive: true });
 const imagesDir = mainImagesDir(config.main.cwd);
 await mkdir(imagesDir, { recursive: true });
+// 置き場だけ先に作る理由: チーフの Bash の sandbox が書ける場所に名指すので、無いと sandbox を作れないため。
+// 既定のファイルを写さない理由: 無いときは warn を出して既定で動く、と決めたため（ADR-0029）
+await mkdir(config.personasDir, { recursive: true });
+const personaFiles = new PersonaFiles({
+  dir: config.personasDir,
+  defaults: await loadDefaultPersonas(),
+  warn: (message, fields) => console.warn(message, fields),
+});
 const approvals = new ApprovalBook(new Set([config.ownerId]));
 const trustedAuthorIds = new Set([config.ownerId]);
 
@@ -156,9 +165,11 @@ const bot = new Chat({
   state: createMemoryState(),
   logger: "warn",
 });
-// 番頭と手代の投稿を名前とアイコンで見分ける（ADR-0014）。付けられないときは今の表示（app の名前）のまま投稿する
+// 番頭と手代の投稿を名前とアイコンで見分ける（ADR-0014）。名前とアイコンは人格ファイルから読む（ADR-0029）。
+// 付けられないときは今の表示（app の名前）のまま投稿する
 const personas = new SlackPersonas({
   onUnavailable: (error) => console.warn("chat:write.customize is not granted; posting without the main/worker names", { error }),
+  onPersonaError: (error) => console.warn("could not read the persona; posting without the main/worker names", { error }),
 });
 // Chat SDK の投稿と、番頭の様子（slack.client から直接送る）とで WebClient が別なので、両方に付ける
 for (const [name, client] of [
@@ -168,7 +179,8 @@ for (const [name, client] of [
   if (client === undefined) console.warn("could not reach a Slack client; posting without the main/worker names", { client: name });
   else personas.install(client);
 }
-const { main: mainPersona, worker: workerPersona } = config.slack.personas;
+const mainPersona = personaFrom(personaFiles, "chief");
+const workerPersona = personaFrom(personaFiles, "developer");
 
 function postMarkdown(where: { post(message: { markdown: string }): Promise<unknown> }, text: string): Promise<void> {
   return postInPieces(text, DEFAULT_MESSAGE_LIMIT, async (piece) => void (await where.post({ markdown: piece })));
@@ -180,7 +192,7 @@ function postMainText(where: { post(message: { markdown: string } | { raw: strin
   return postInPieces(text, DEFAULT_MESSAGE_LIMIT, async (piece) => void (await where.post(slackOutgoingMessage(piece))));
 }
 
-function threadAs(persona: Persona, threadId: string): ChatThread {
+function threadAs(persona: Speaker, threadId: string): ChatThread {
   const thread = bot.thread(threadId);
   return { post: personas.speaking(persona, (content: Parameters<ChatThread["post"]>[0]) => thread.post(content)) };
 }
@@ -258,6 +270,7 @@ const mainSandbox =
           home: homedir(),
           gitDirs,
           imagesDir,
+          personasDir: config.personasDir,
           secretEnvFiles: await findSecretEnvFiles([config.reposRoot, config.worktreesRoot, process.cwd()]),
           ...bashSandbox.main,
         });
@@ -297,6 +310,7 @@ const router = new WorkerRouter({
     claudeExecutable: config.claudeExecutable,
     fileAccess: { reposRoot: config.reposRoot, home: homedir() },
     tools: workerTools,
+    persona: () => personaFiles.get("developer"),
     ...(workerSandbox === undefined ? {} : { sandbox: workerSandbox }),
   }),
   conversation,
@@ -458,19 +472,19 @@ const bantoTools = createSdkMcpServer({
     ),
     tool(
       "delegate",
-      "手代に仕事を頼む。#worker に依頼を投稿し、そのスレッドで手代が動く。repo は <org>/<repo>（base を変えるなら <org>/<repo>@<branch>）。終わると <worker-report> が届く",
+      "担当に仕事を頼む。#worker に依頼を投稿し、そのスレッドで担当が動く。repo は <org>/<repo>（base を変えるなら <org>/<repo>@<branch>）。終わると <worker-report> が届く",
       { repo: z.string(), prompt: z.string() },
       delegate,
     ),
     tool(
       "continue",
-      "あなたが delegate で始めた手代のスレッドを、同じセッションと作業場所のまま続けさせる。thread_id はそのスレッド、prompt は続きの依頼。手代が動いているあいだは断られる。終わると <worker-report> が届く",
+      "あなたが delegate で始めた担当のスレッドを、同じセッションと作業場所のまま続けさせる。thread_id はそのスレッド、prompt は続きの依頼。担当が動いているあいだは断られる。終わると <worker-report> が届く",
       { thread_id: z.string(), prompt: z.string() },
       continueWorker,
     ),
     tool(
       "answer",
-      "<worker-question> で届いた手代の相談に答える。thread_id と question_id はその相談の囲みにあるもの、answers は質問の番号の順に並べた答え（選択肢のラベルか、自由な文。複数選べる質問はカンマ区切り）",
+      "<worker-question> で届いた担当の相談に答える。thread_id と question_id はその相談の囲みにあるもの、answers は質問の番号の順に並べた答え（選択肢のラベルか、自由な文。複数選べる質問はカンマ区切り）",
       { thread_id: z.string(), question_id: z.string(), answers: z.array(z.string()) },
       delegatedWorkers.answer,
     ),
@@ -514,7 +528,8 @@ const mainSession = new MainSession({
   // （MAIN_ANSWER_MARK、WORKER_INSTRUCTIONS）
   // post_image を入れる理由: 上げられるのは番頭の画像の置き場の中の画像だけで、それ以外は道具の中で断るため（ADR-0023）
   allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__post_image", "mcp__banto__deploy", "mcp__banto__nixos_switch", "mcp__banto__delegate", "mcp__banto__continue", "mcp__banto__answer"],
-  appendSystemPrompt: MAIN_INSTRUCTIONS,
+  // 起動のときに一度だけ読む理由: チーフは 1 つの長いセッションで、役割の文はセッションを始めるときにしか渡せないため
+  appendSystemPrompt: withPersona(MAIN_INSTRUCTIONS, await personaFiles.get("chief"), { editableDir: config.personasDir }),
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),
   claudeExecutable: config.claudeExecutable,
   status: mainStatus,

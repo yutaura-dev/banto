@@ -30,7 +30,7 @@ function setup(options: { check?: ContinueCheck; result?: DelegateResult; noteFa
 }
 
 describe("createContinueHandler", () => {
-  it("番頭の依頼をスレッドに残してから、そのスレッドの手代を続け、報告を番頭に戻す対象として覚える", async () => {
+  it("チーフの依頼をスレッドに残してから、そのスレッドの担当を続け、報告をチーフに戻す対象として覚える", async () => {
     const { handler, steps, notes, continued, tracked } = setup();
 
     const result = await handler({ thread_id: THREAD, prompt: "テストを直して" });
@@ -43,7 +43,7 @@ describe("createContinueHandler", () => {
     expect(JSON.stringify(result.content)).toContain("worker-report");
   });
 
-  it("続けられないスレッドなら、スレッドに何も残さず、手代も動かさずに理由を返す", async () => {
+  it("続けられないスレッドなら、スレッドに何も残さず、担当も動かさずに理由を返す", async () => {
     const { handler, notes, continued, tracked } = setup({ check: { ok: false, reason: "still-running", error: "まだ動いています" } });
 
     const result = await handler({ thread_id: THREAD, prompt: "直して" });
@@ -64,7 +64,7 @@ describe("createContinueHandler", () => {
     expect(steps).toEqual([]);
   });
 
-  it("スレッドに依頼を残せなければ、記録の無い依頼で手代を動かさない", async () => {
+  it("スレッドに依頼を残せなければ、記録の無い依頼で担当を動かさない", async () => {
     const { handler, continued } = setup({ noteFails: true });
 
     const result = await handler({ thread_id: THREAD, prompt: "直して" });

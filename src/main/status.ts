@@ -25,9 +25,9 @@ const MAX_TASKS = 20;
 const TOOL_LABELS: Record<string, string> = {
   mcp__banto__post: "#main に投稿",
   mcp__banto__reply: "スレッドに返信",
-  mcp__banto__delegate: "手代に依頼",
-  mcp__banto__continue: "手代に続きを依頼",
-  mcp__banto__answer: "手代の相談に答える",
+  mcp__banto__delegate: "担当に依頼",
+  mcp__banto__continue: "担当に続きを依頼",
+  mcp__banto__answer: "担当の相談に答える",
   mcp__banto__deploy: "デプロイ",
   mcp__banto__nixos_switch: "NixOS の switch",
 };
@@ -171,7 +171,7 @@ export class MainStatus {
     } catch (error) {
       this.deps.onError(error);
       // 消せなかったら完了の形にする理由: 考え中のまま残ると、番頭が動き続けているように見えるため
-      await shown.handle.update({ title: DONE, tasks: this.finishedTasks }).catch(this.deps.onError);
+      await shown.handle.update(finishedView(this.finishedTasks)).catch(this.deps.onError);
     }
   }
 }
@@ -182,4 +182,10 @@ export class MainStatus {
 function viewWhileRunning(turn: StatusView): StatusView {
   const running = turn.tasks.some((task) => task.status === "in_progress");
   return { title: turn.title, tasks: running ? [...turn.tasks] : [...turn.tasks, { id: CURRENT_TASK_ID, title: turn.title, status: "in_progress" }] };
+}
+
+// 道具を使わなかった番でも、終わったことを完了のタスクとして入れる理由: tasks が空だと adapter がいまの様子を実行中として足し、
+// 「終わりました」なのに動いているように見えるため
+function finishedView(tasks: StatusTask[]): StatusView {
+  return { title: DONE, tasks: tasks.length > 0 ? tasks : [{ id: CURRENT_TASK_ID, title: DONE, status: "complete" }] };
 }

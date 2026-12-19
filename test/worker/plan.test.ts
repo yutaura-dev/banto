@@ -29,7 +29,7 @@ describe("planRun", () => {
     expect(planRun(message({ text: "[../x] 調べて" }), deps())).toEqual({ kind: "ask-target", reason: "invalid" });
   });
 
-  it("許可リストに無い org を指定すると、手代を始めずに断る", () => {
+  it("許可リストに無い org を指定すると、担当を始めずに断る", () => {
     expect(planRun(message({ text: "[other-org/some-repo] 調べて" }), deps())).toEqual({ kind: "refuse-org", org: "other-org" });
   });
 

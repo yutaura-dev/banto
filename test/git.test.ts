@@ -77,7 +77,7 @@ describe("createGit", () => {
     expect(await planted()).toEqual([]);
   });
 
-  it("手代の worktree の状態を見ても、仕込んだ fsmonitor・filter は動かない", async () => {
+  it("担当の worktree の状態を見ても、仕込んだ fsmonitor・filter は動かない", async () => {
     const worktree = join(base, "w1");
     await writeFile(join(worktree, "a.txt"), "changed\n");
 
@@ -110,7 +110,7 @@ describe("createGit", () => {
     await expect(planted).rejects.toThrow();
   });
 
-  describe("手代の worktree に submodule がある", () => {
+  describe("担当の worktree に submodule がある", () => {
     let worktree = "";
 
     // 手代が worktree の中に submodule を作り、その gitdir（.git/config という名前ではない場所）に filter を仕込んだ形

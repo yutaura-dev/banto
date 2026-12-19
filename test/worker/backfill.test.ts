@@ -39,7 +39,7 @@ function setup(records: RunRecord[], sessions: Record<string, WorkerSession>, ma
 }
 
 describe("backfillDelegatedRuns（前の版の記録を補う、ADR-0028）", () => {
-  it("起点が番頭で依頼のリポジトリがある記録に、対応表の番頭が始めた印を補い、保存を待ってから終わる", async () => {
+  it("起点がチーフで依頼のリポジトリがある記録に、対応表のチーフが始めた印を補い、保存を待ってから終わる", async () => {
     const context = setup([{ threadId: "t-1", origin: "delegate", resumes: 0, target: TARGET }], { "t-1": { sessionId: "s-1", cwd: `${ROOT}/Some-Org/some-repo/s-1` } });
 
     await backfillDelegatedRuns(context.deps);

@@ -101,7 +101,7 @@ function reviews(result: Record<string, unknown>): Script {
 }
 
 describe("createReviewRunner", () => {
-  it("差分と PR の情報は、手代の worktree ではなく、使い捨ての checkout を切り出した元（banto 専用の bare clone）で取らせる", async () => {
+  it("差分と PR の情報は、担当の worktree ではなく、使い捨ての checkout を切り出した元（banto 専用の bare clone）で取らせる", async () => {
     const seen: string[] = [];
     const { review } = runner(reviews({ structured_output: CLEAN }), {
       materials: async (source) => {
@@ -508,7 +508,7 @@ describe("createReviewRunner", () => {
     expect(decisions).toEqual([{ behavior: "deny", message: expect.any(String) }]);
   });
 
-  it("途中経過を手代のスレッドに流せるよう渡す", async () => {
+  it("途中経過を担当のスレッドに流せるよう渡す", async () => {
     const events: WorkerEvent[] = [];
     const { review } = runner(async function* (options) {
       yield INIT;

@@ -30,7 +30,7 @@ describe("toWorkerMessage", () => {
     expect(toWorkerMessage(incoming({ messageId: "200.000" }), WORKER_CHANNEL)?.startsThread).toBe(false);
   });
 
-  it("手代のチャンネル以外の投稿は扱わない", () => {
+  it("担当のチャンネル以外の投稿は扱わない", () => {
     expect(toWorkerMessage(incoming({ channelId: "slack:C-other" }), WORKER_CHANNEL)).toBeUndefined();
   });
 
@@ -43,7 +43,7 @@ describe("toWorkerMessage", () => {
 const MAIN_CHANNEL = "slack:C-main";
 
 describe("toMainMessage", () => {
-  it("番頭の場の投稿を、どのスレッドのどの発言かが分かる形にする", () => {
+  it("チーフの場の投稿を、どのスレッドのどの発言かが分かる形にする", () => {
     expect(toMainMessage(incoming({ channelId: MAIN_CHANNEL, threadId: `${MAIN_CHANNEL}:100.000`, messageId: "200.000" }), MAIN_CHANNEL)).toEqual({
       threadId: `${MAIN_CHANNEL}:100.000`,
       messageId: "200.000",
@@ -53,7 +53,7 @@ describe("toMainMessage", () => {
     });
   });
 
-  it("番頭の場以外の投稿と、bot や自分の投稿は扱わない", () => {
+  it("チーフの場以外の投稿と、bot や自分の投稿は扱わない", () => {
     expect(toMainMessage(incoming(), MAIN_CHANNEL)).toBeUndefined();
     expect(toMainMessage(incoming({ channelId: MAIN_CHANNEL, authorIsMe: true }), MAIN_CHANNEL)).toBeUndefined();
   });

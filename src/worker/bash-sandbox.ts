@@ -95,12 +95,14 @@ export type MainSandboxOptions = {
   gitDirs: string[];
   /** 番頭が図やグラフを書き出す置き場（ADR-0023） */
   imagesDir: string;
+  /** チーフと担当の人格ファイルの置き場（ADR-0029）。主人に頼まれたときに、チーフが書き換える */
+  personasDir: string;
   secretEnvFiles: string[];
   extraDomains: string[];
 };
 
 /**
- * 番頭の Bash の sandbox。番頭は書き換えない役なので、書き込みは作業ディレクトリと一時の場所のほかは、画像の置き場と .git とキャッシュだけ。
+ * 番頭の Bash の sandbox。番頭は書き換えない役なので、書き込みは作業ディレクトリと一時の場所のほかは、画像の置き場と人格ファイルの置き場と .git とキャッシュだけ。
  * 画像の置き場は作業ディレクトリの下にあり、Claude Code の既定でも書けるが、番頭の作業ディレクトリが変わっても書けるよう名指しする。
  * 読み込みを絞らない理由: 番頭は手代のブランチや PR、banto のログを読んで確かめるため（ADR-0019）
  */
@@ -109,7 +111,7 @@ export function mainSandboxSettings(options: MainSandboxOptions): BashSandboxSet
   return {
     ...BASE_SETTINGS,
     filesystem: {
-      allowWrite: [resolve(options.imagesDir), ...options.gitDirs, ...writableCaches(home)],
+      allowWrite: [resolve(options.imagesDir), resolve(options.personasDir), ...options.gitDirs, ...writableCaches(home)],
       // 手代と同じ場所を書けなくする理由: 番頭も同じ .git に書け、banto のプロセスがそこで git を呼ぶため（ADR-0026）
       denyWrite: gitMetadataDenyWrite(options.gitDirs),
       // banto の env ファイル（~/.config/banto/env）も隠す理由: Slack のトークンが書いてあり、.env*.local の名前ではないため

@@ -12,6 +12,7 @@ import type { BashSandboxSettings } from "./bash-sandbox";
 import { workerPermissionSettings, type SessionSettings, type WorkerFileAccessOptions } from "./file-access";
 import type { WorkerRun } from "./plan";
 import { WORKER_INSTRUCTIONS } from "./instructions";
+import { withPersona, type Persona } from "../persona";
 import { ProgressTracker, type WorkerEvent } from "./progress";
 import { ASK_USER_QUESTION, parseQuestions, unansweredMessage, type QuestionOutcome, type QuestionRequest } from "./question";
 
@@ -73,6 +74,11 @@ export type AgentRunnerOptions = {
    */
   sandbox?: (run: WorkerRun) => Promise<BashSandboxSettings>;
   claudeExecutable?: string;
+  /**
+   * 担当の人格（ADR-0029）。run ごとに読む理由: チーフが人格ファイルを書き換えたら、次に動き出す担当から効かせるため。
+   * 無ければ役割の文だけで動く
+   */
+  persona?: () => Promise<Persona>;
   /** 安全網が働いたときの記録。プロンプトや報告の本文は渡さない */
   log?: (fields: Record<string, unknown>) => void;
 };
@@ -132,9 +138,20 @@ export const KNOWN_WORKER_TOOLS = [
 
 function leftBackgroundTasks(tasks: number): string {
   return (
-    `手代が背景の仕事（${tasks} 件）を残したままターンを終えたため、done にせずに止めました。背景の仕事の結果は手代に届きません。` +
-    "続けるときは、背景の実行は使えないので、結果の要る仕事はターンの中で終わらせるよう手代に伝えてください"
+    `担当が背景の仕事（${tasks} 件）を残したままターンを終えたため、done にせずに止めました。背景の仕事の結果は担当に届きません。` +
+    "続けるときは、背景の実行は使えないので、結果の要る仕事はターンの中で終わらせるよう担当に伝えてください"
   );
+}
+
+// 読めなくても run を止めない理由: 人格は口調だけの補いで、役割の文があれば担当は決まりどおりに動けるため
+async function workerInstructions(persona: (() => Promise<Persona>) | undefined, log: (fields: Record<string, unknown>) => void): Promise<string> {
+  if (persona === undefined) return WORKER_INSTRUCTIONS;
+  try {
+    return withPersona(WORKER_INSTRUCTIONS, await persona());
+  } catch (error) {
+    log({ event: "persona-unavailable", error: error instanceof Error ? error.message : String(error) });
+    return WORKER_INSTRUCTIONS;
+  }
 }
 
 export function createAgentRunner(options: AgentRunnerOptions) {
@@ -151,6 +168,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       // sandbox なしで続けない理由: 主人が sandbox を有効にしたのに、黙って Bash の守りを外すことになるため
       return { ok: false, error: `Bash の sandbox の設定を組み立てられませんでした: ${error instanceof Error ? error.message : String(error)}` };
     }
+    const instructions = await workerInstructions(options.persona, log);
     const abortController = new AbortController();
     const tracker = new ProgressTracker();
     const messages = options.query({
@@ -168,7 +186,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
         ...(run.kind === "start" ? { sessionId: run.sessionId } : { resume: run.sessionId }),
         ...(options.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: options.claudeExecutable }),
         // 記録を使い回さない理由: 記録すると、この注意を足す前に始まったスレッドを続けたとき、注意が届かないため
-        systemPrompt: { type: "preset", preset: "claude_code", append: WORKER_INSTRUCTIONS, snapshot: false },
+        systemPrompt: { type: "preset", preset: "claude_code", append: instructions, snapshot: false },
         abortController,
         canUseTool: async (toolName, input, { signal }) => {
           const questions = toolName === ASK_USER_QUESTION ? parseQuestions(input) : undefined;
@@ -216,7 +234,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
         }
         for (const event of tracker.read(message)) hooks.onEvent(event);
       }
-      return { ok: false, error: "手代が結果を返さずに終わりました" };
+      return { ok: false, error: "担当が結果を返さずに終わりました" };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }

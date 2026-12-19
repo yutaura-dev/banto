@@ -200,8 +200,8 @@ function reportCorruption({ path, backupPath, error }: SessionStoreCorruption): 
  */
 export function sessionStoreCorruptionNotice({ backupPath }: SessionStoreCorruption): string {
   return (
-    `<banto-notice kind="session-store-corrupt">手代の対応表（worker-sessions.json）が壊れていたので、${basename(backupPath)} に退避して空で起動しました。` +
-    "これまでの手代のスレッドは、返信しても続きません（新しい依頼として扱われ、continue も断られます）。主人に伝えてください。" +
+    `<banto-notice kind="session-store-corrupt">担当の対応表（worker-sessions.json）が壊れていたので、${basename(backupPath)} に退避して空で起動しました。` +
+    "これまでの担当のスレッドは、返信しても続きません（新しい依頼として扱われ、continue も断られます）。主人に伝えてください。" +
     "退避したファイルを直して戻せば、続きを再開できます。</banto-notice>"
   );
 }

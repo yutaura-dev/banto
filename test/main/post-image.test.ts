@@ -48,7 +48,7 @@ describe("createPostImageHandler", () => {
     expect(uploads[0]).toMatchObject({ threadId: "main:1", text: "図です" });
   });
 
-  it("番頭の場でないスレッドには上げない", async () => {
+  it("チーフの場でないスレッドには上げない", async () => {
     const { handler, uploads } = setup();
 
     const result = await handler({ path: "chart.png", text: "x", thread_id: "worker:1" });
@@ -57,7 +57,7 @@ describe("createPostImageHandler", () => {
     expect(result.isError).toBe(true);
   });
 
-  it("置き場の外のファイルは上げず、理由を番頭に返す", async () => {
+  it("置き場の外のファイルは上げず、理由をチーフに返す", async () => {
     const { handler, uploads } = setup();
 
     const result = await handler({ path: "../.env.local", text: "x" });
@@ -79,7 +79,7 @@ describe("createPostImageHandler", () => {
     expect(result.content[0]?.text).toContain("入れ直");
   });
 
-  it("ほかの理由で上げられなければ、その理由を番頭に返す", async () => {
+  it("ほかの理由で上げられなければ、その理由をチーフに返す", async () => {
     const { handler } = setup(async () => {
       throw new Error("ratelimited");
     });

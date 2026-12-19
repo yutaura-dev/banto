@@ -76,7 +76,7 @@ describe("mainPermissionSettings", () => {
     configHome: "/home/someone/.xdg-config",
   });
 
-  it("番頭にも .env*.local を読ませず、書き換えさせない", () => {
+  it("チーフにも .env*.local を読ませず、書き換えさせない", () => {
     expect(settings.permissions.deny).toEqual(expect.arrayContaining(["Read(//**/.env*.local)", "Edit(//**/.env*.local)"]));
   });
 
@@ -91,14 +91,22 @@ describe("mainPermissionSettings", () => {
     );
   });
 
-  it("監督役・監督役の bare repo・リリース・レビューの材料・手代の worktree の置き場を書き換えさせない", () => {
+  it("監督役・監督役の bare repo・リリース・レビューの材料・担当の worktree の置き場を書き換えさせない", () => {
     for (const dir of ["supervisor", "source.git", "releases", "current", "review-mirrors", "reviews", "worktrees"]) {
       expect(settings.permissions.deny).toContain(`Edit(//home/someone/.local/state/banto/${dir}/**)`);
       expect(settings.permissions.deny).toContain(`Write(//home/someone/.local/state/banto/${dir}/**)`);
     }
   });
 
-  it("state を丸ごとは止めず、番頭の作業ディレクトリ（画像の置き場を含む）に当たるルールを置かない", () => {
+  it("人格ファイルの置き場（state/agents）に当たるルールを置かず、state の直下の状態ファイルは今までどおり拒む", () => {
+    const rules = settings.permissions.deny;
+    expect(rules.filter((rule) => rule.includes("/.local/state/banto/agents"))).toEqual([]);
+    // `*` は `/` をまたがないので、state の直下の JSON のルールは agents/ の下に当たらない
+    expect(rules).toContain("Edit(//home/someone/.local/state/banto/*.json)");
+    expect(rules).toContain("Edit(//home/someone/.local/state/banto/worktrees/**)");
+  });
+
+  it("state を丸ごとは止めず、チーフの作業ディレクトリ（画像の置き場を含む）に当たるルールを置かない", () => {
     const rules = settings.permissions.deny.join("\n");
     expect(rules).not.toContain("/.local/state/banto/**");
     expect(rules).not.toContain("/main/**");

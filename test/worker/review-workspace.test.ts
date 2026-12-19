@@ -34,7 +34,7 @@ beforeEach(async () => {
   source = join(base, "state", "review-mirrors", "o", "r.git");
   await exec("git", ["clone", "--quiet", "--bare", "--no-local", worker, source]);
   // 手代の worktree にだけある、コミットしていない変更
-  await writeFile(join(worker, "a.txt"), "手代の手元の中身\n");
+  await writeFile(join(worker, "a.txt"), "担当の手元の中身\n");
   await writeFile(join(worker, "untracked.txt"), "x");
 });
 
@@ -47,7 +47,7 @@ async function worktrees(): Promise<string[]> {
 }
 
 describe("createReviewWorkspace", () => {
-  it("state の下に、head の SHA を切り出した使い捨ての checkout を作る。手代の手元の変更は入らない", async () => {
+  it("state の下に、head の SHA を切り出した使い捨ての checkout を作る。担当の手元の変更は入らない", async () => {
     const workspace = await createReviewWorkspace(root, source, head, run);
 
     expect(workspace.dir.startsWith(`${root}/`)).toBe(true);
@@ -57,7 +57,7 @@ describe("createReviewWorkspace", () => {
     expect((await stat(root)).mode & 0o777).toBe(0o700);
   });
 
-  it("手代が .git に仕込んだ hook・fsmonitor と、PR の .gitattributes や info/attributes で名指した filter を動かさない", async () => {
+  it("担当が .git に仕込んだ hook・fsmonitor と、PR の .gitattributes や info/attributes で名指した filter を動かさない", async () => {
     const markers = join(base, "markers");
     await mkdir(markers);
     await writeFile(join(worker, "a.txt"), "head の中身\n");

@@ -41,7 +41,7 @@ function setup(query: MainSessionDeps["query"], sessionId?: string, status?: Mai
     newSessionId: () => "session-new",
     mcpServers: { banto: { type: "sdk" } },
     allowedTools: ["mcp__banto__reply"],
-    appendSystemPrompt: "あなたは番頭です",
+    appendSystemPrompt: "あなたはチーフです",
     askApproval: async (request, _signal, threadId): Promise<ApprovalOutcome> => {
       approvals.push({ toolName: request.toolName, threadId });
       return { kind: "allow", by: "owner-1" };
@@ -101,7 +101,7 @@ describe("MainSession", () => {
     expect(turns).toEqual(["一つ目", "二つ目"]);
   });
 
-  it("主人の設定を読み、auto の分類器が決めきれない操作だけを尋ね、番頭の道具と役割を渡し、API の認証情報を渡さない", async () => {
+  it("主人の設定を読み、auto の分類器が決めきれない操作だけを尋ね、チーフの道具と役割を渡し、API の認証情報を渡さない", async () => {
     const { query, calls } = fakeQuery();
     const { session } = setup(query);
 
@@ -116,7 +116,7 @@ describe("MainSession", () => {
     expect(calls[0]?.settings).toEqual(mainPermissionSettings(STATE_LOCATIONS));
     expect(calls[0]?.mcpServers).toEqual({ banto: { type: "sdk" } });
     expect(calls[0]?.allowedTools).toEqual(["mcp__banto__reply"]);
-    expect(calls[0]?.systemPrompt).toEqual({ type: "preset", preset: "claude_code", append: "あなたは番頭です", snapshot: false });
+    expect(calls[0]?.systemPrompt).toEqual({ type: "preset", preset: "claude_code", append: "あなたはチーフです", snapshot: false });
     expect(calls[0]?.env.ANTHROPIC_API_KEY).toBeUndefined();
     expect(calls[0]?.env.HOME).toBe("/home/someone");
   });
@@ -266,7 +266,7 @@ describe("MainSession", () => {
   });
   describe("Bash の sandbox（ADR-0021）", () => {
     const sandboxFor = (denied: string) =>
-      mainSandboxSettings({ home: "/home/someone", gitDirs: [], imagesDir: "/state/main/images", secretEnvFiles: [denied], extraDomains: [] });
+      mainSandboxSettings({ home: "/home/someone", gitDirs: [], imagesDir: "/state/main/images", personasDir: "/state/agents", secretEnvFiles: [denied], extraDomains: [] });
 
     /** applyFlagSettings を受け付け、届いた順に記録する偽の query。 */
     function fakeQueryWithFlags() {
@@ -297,7 +297,7 @@ describe("MainSession", () => {
         newSessionId: () => "session-new",
         mcpServers: {},
         allowedTools: [],
-        appendSystemPrompt: "あなたは番頭です",
+        appendSystemPrompt: "あなたはチーフです",
         askApproval: async (): Promise<ApprovalOutcome> => ({ kind: "allow", by: "owner-1" }),
         sandbox,
       });

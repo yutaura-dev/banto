@@ -39,7 +39,7 @@ describe("ProgressCard", () => {
     ]);
   });
 
-  it("手代が文章を書いたら、それまでのカードを完了の形にしてから文章を流す", () => {
+  it("担当が文章を書いたら、それまでのカードを完了の形にしてから文章を流す", () => {
     const card = new ProgressCard();
     card.push({ kind: "tool-started", id: "t-1", name: "Read", summary: "{}" });
     card.push({ kind: "tool-started", id: "t-2", name: "Grep", summary: "{}" });
