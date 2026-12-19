@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { join } from "node:path";
 
 /**
@@ -21,7 +21,8 @@ export const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
  * LFS の filter を名指しで空にする理由: 主人の設定にある filter で、checkout が git-lfs を動かさないようにするため。
  * ほかの名前の filter は、configuredFilterOverrides で設定から拾って空にする。
  * submodule に入らない理由: submodule の gitdir は手代が決められる場所にあり、その設定の filter の名前はここで拾えないため。
- * diff.ignoreSubmodules=dirty でも gitlink の追加や付け替えは見えるので、手代のコミットは見落とさない
+ * diff.ignoreSubmodules=dirty は既定値にすぎず、作業ツリーの .gitmodules の submodule.<name>.ignore で上書きされうる。
+ * 上書きされない守りは、createGit が作業ツリーと比べるサブコマンドに付ける --ignore-submodules=dirty（withSubmoduleBoundary）
  */
 export const HARDENED_GIT_CONFIG: readonly string[] = [
   "core.fsmonitor=false",
@@ -51,10 +52,25 @@ export function hardenedGitArgs(args: readonly string[]): string[] {
 // banto のプロセスの環境から外す git の変数。リポジトリの場所と設定を、ここで決めた値だけにするため
 const LOCATION_AND_CONFIG_ENV = /^GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|CEILING_DIRECTORIES|DISCOVERY_ACROSS_FILESYSTEM|CONFIG.*|ATTR.*)$/;
 
-export function hardenedGitEnv(env: Record<string, string | undefined>, repo?: GitRepo, overrides: readonly [string, string][] = []): Record<string, string> {
+// 1 KB/秒を下回ったまま 60 秒たてば、git の HTTP が自分で抜ける。banto が期限で止めるより前に、止まった通信から抜けさせるため
+const HTTP_LOW_SPEED_ENV = { GIT_HTTP_LOW_SPEED_LIMIT: "1000", GIT_HTTP_LOW_SPEED_TIME: "60" };
+// ssh が応えない相手を待ち続けないようにする。繋がるまで 30 秒、繋がったあとは 15 秒おきに 4 回応えなければ抜ける
+export const SSH_WITH_TIMEOUTS = "ssh -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4";
+
+export type HardenedGitEnvOptions = {
+  /** 設定に core.sshCommand があるか。あれば GIT_SSH_COMMAND で上書きしない（主人の決めた ssh を使わせるため） */
+  sshCommandConfigured?: boolean;
+};
+
+export function hardenedGitEnv(env: Record<string, string | undefined>, repo?: GitRepo, overrides: readonly [string, string][] = [], options: HardenedGitEnvOptions = {}): Record<string, string> {
   const base = Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined && !LOCATION_AND_CONFIG_ENV.test(entry[0])));
+  const ownSsh = options.sshCommandConfigured === true || base.GIT_SSH_COMMAND !== undefined || base.GIT_SSH !== undefined;
   return {
     ...base,
+    ...HTTP_LOW_SPEED_ENV,
+    ...(ownSsh ? {} : { GIT_SSH_COMMAND: SSH_WITH_TIMEOUTS }),
+    // C にする理由: "is not a working tree" などの英語のメッセージで分岐するので、主人のロケールで訳されると判定が外れるため
+    LC_ALL: "C",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_ATTR_NOSYSTEM: "1",
     GIT_ATTR_SOURCE: EMPTY_TREE,
@@ -117,11 +133,36 @@ const NETWORK_SUBCOMMANDS = new Set(["fetch", "ls-remote", "clone", "push", "pul
 // 値を次の引数に取る git の全体の option
 const GLOBAL_OPTIONS_WITH_VALUE = new Set(["-C", "-c"]);
 
-/** 呼び出しに期限を渡さなかったときの期限。サブコマンドが origin と話すかで決める */
-export function defaultGitTimeout(args: readonly string[]): number {
+function subcommandIndex(args: readonly string[]): number {
   let index = 0;
   while (index < args.length && (args[index] ?? "").startsWith("-")) index += GLOBAL_OPTIONS_WITH_VALUE.has(args[index] ?? "") ? 2 : 1;
-  return NETWORK_SUBCOMMANDS.has(args[index] ?? "") ? NETWORK_GIT_TIMEOUT_MS : LOCAL_GIT_TIMEOUT_MS;
+  return index;
+}
+
+/** 呼び出しに期限を渡さなかったときの期限。サブコマンドが origin と話すかで決める */
+export function defaultGitTimeout(args: readonly string[]): number {
+  return NETWORK_SUBCOMMANDS.has(args[subcommandIndex(args)] ?? "") ? NETWORK_GIT_TIMEOUT_MS : LOCAL_GIT_TIMEOUT_MS;
+}
+
+// 作業ツリーと比べるサブコマンド。submodule の中で status を走らせ、その gitdir の設定を読みうる
+const WORKTREE_COMPARING_SUBCOMMANDS = new Set(["status", "diff", "diff-files", "diff-index"]);
+// 呼び出し側が付けてもよいもの。dirty より広く無視するだけで、submodule の中には入らない
+const ACCEPTED_IGNORE_SUBMODULES = new Set(["--ignore-submodules", "--ignore-submodules=dirty", "--ignore-submodules=all"]);
+
+/**
+ * 作業ツリーと比べるサブコマンドに --ignore-submodules=dirty を付ける。
+ * 呼び出し側に任せない理由: 付け忘れると、.gitmodules の submodule.<name>.ignore=none が設定の diff.ignoreSubmodules に勝ち、
+ * submodule の中で手代の決めた filter や fsmonitor が動くため。コマンドラインの指定は .gitmodules に負けない。
+ * 呼び出し側が submodule の中に入る指定（none・untracked）を付けていたら、黙って上書きせずに投げる
+ */
+export function withSubmoduleBoundary(args: readonly string[]): string[] {
+  const index = subcommandIndex(args);
+  if (!WORKTREE_COMPARING_SUBCOMMANDS.has(args[index] ?? "")) return [...args];
+  const separator = args.indexOf("--", index);
+  const options = args.slice(index + 1, separator === -1 ? undefined : separator);
+  const entering = options.find((arg) => arg.startsWith("--ignore-submodules") && !ACCEPTED_IGNORE_SUBMODULES.has(arg));
+  if (entering !== undefined) throw new Error(`git ${args[index]} に submodule の中に入る指定（${entering}）は渡せません`);
+  return [...args.slice(0, index + 1), "--ignore-submodules=dirty", ...args.slice(index + 1)];
 }
 
 /** どのリポジトリの中でもない、決まった場所。リポジトリを要らない git（URL への ls-remote など）の cwd にする */
@@ -137,6 +178,66 @@ export async function remoteMainHead(git: Git, url: string): Promise<string> {
 
 export type CreateGitOptions = { env?: Record<string, string | undefined>; maxBuffer?: number };
 
+/** git が期限までに終わらなかったときに投げる */
+export class GitTimeoutError extends Error {}
+
+// 期限で SIGTERM を送ってから、まだ残っている子を SIGKILL で止めるまでの猶予
+const KILL_GRACE_MS = 2000;
+
+type ExecResult = { code: number; stdout: string; stderr: string };
+
+/**
+ * git を自分のプロセスグループで動かし、期限が来たらグループごと止める。
+ * execFile の timeout を使わない理由: 止まるのは親の git だけで、git が起こした ssh や git-remote-https が残り続けるため。
+ * label はエラーの文に出すサブコマンド
+ */
+function execGroup(args: string[], cwd: string, env: Record<string, string>, timeout: number, maxBuffer: number, label: string): Promise<ExecResult> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    let size = 0;
+    let failure: Error | undefined;
+    const signalGroup = (signal: NodeJS.Signals) => {
+      if (child.pid === undefined) return;
+      try {
+        process.kill(-child.pid, signal);
+      } catch {
+        // グループがもう無いだけ
+      }
+    };
+    const stop = (error: Error) => {
+      if (failure !== undefined) return;
+      failure = error;
+      signalGroup("SIGTERM");
+      // git が抜けたあとも SIGTERM を無視した子が残りうるので、close を待たずに猶予のあとでもう一度グループに送る
+      setTimeout(() => signalGroup("SIGKILL"), KILL_GRACE_MS).unref();
+    };
+    const timer = setTimeout(() => stop(new GitTimeoutError(`git ${label} が ${timeout}ms で期限切れになりました`)), timeout);
+    const collect = (chunks: Buffer[]) => (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > maxBuffer) return stop(new Error(`git ${label} の出力が ${maxBuffer} バイトを超えました`));
+      chunks.push(chunk);
+    };
+    child.stdout.on("data", collect(stdout));
+    child.stderr.on("data", collect(stderr));
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      const errorText = Buffer.concat(stderr).toString("utf8");
+      if (failure !== undefined) return reject(Object.assign(failure, { stderr: errorText }));
+      if (code === null) return reject(Object.assign(new Error(`git ${label} が ${signal ?? "シグナル"} で止まりました`), { stderr: errorText }));
+      resolve({ code, stdout: Buffer.concat(stdout).toString("utf8"), stderr: errorText });
+    });
+  });
+}
+
+// 前段で拾う設定の名前。filter のコマンドと、主人が決めた ssh のコマンド
+const LOOKUP_CONFIG_PATTERN = "^filter\\.|^core\\.sshcommand$";
+
 /**
  * banto が呼ぶ git の入口。banto のプロセスで動く git は、すべてここを通す（ADR-0026）。
  * 呼ぶたびに設定から filter の名前を拾い直す理由: 拾った名前を覚えておくと、そのあとに主人が足した filter を空にできないため。
@@ -145,28 +246,23 @@ export type CreateGitOptions = { env?: Record<string, string | undefined>; maxBu
 export function createGit(options: CreateGitOptions = {}): Git {
   const env = options.env ?? process.env;
   const maxBuffer = options.maxBuffer ?? 64 * 1024 * 1024;
-  const exec = (args: string[], cwd: string, childEnv: Record<string, string>, timeout: number) =>
-    new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
-      execFile("git", args, { cwd, env: childEnv, maxBuffer, encoding: "utf8", timeout }, (error, stdout, stderr) => {
-        if (error === null) return resolve({ code: 0, stdout, stderr });
-        const code = (error as { code?: unknown }).code;
-        if (typeof code === "number") return resolve({ code, stdout, stderr });
-        reject(Object.assign(error, { stderr }));
-      });
-    });
   return async (args, { cwd, repo, timeout }) => {
+    const bounded = withSubmoduleBoundary(args);
+    const label = args[subcommandIndex(args)] ?? "";
     const total = timeout ?? defaultGitTimeout(args);
     const started = Date.now();
     // 1 は「当てはまる設定が無い」
-    const listed = await exec(hardenedGitArgs(["config", "--null", "--name-only", "--get-regexp", "^filter\\."]), cwd, hardenedGitEnv(env, repo), Math.min(CONFIG_LOOKUP_TIMEOUT_MS, total));
-    if (listed.code !== 0 && listed.code !== 1) throw gitError(["config"], listed.stderr);
+    const listed = await execGroup(hardenedGitArgs(["config", "--null", "--name-only", "--get-regexp", LOOKUP_CONFIG_PATTERN]), cwd, hardenedGitEnv(env, repo), Math.min(CONFIG_LOOKUP_TIMEOUT_MS, total), maxBuffer, label);
+    if (listed.code !== 0 && listed.code !== 1) throw gitError("config", listed.stderr);
+    const sshCommandConfigured = listed.stdout.split("\0").includes("core.sshcommand");
     const remaining = Math.max(total - (Date.now() - started), 1);
-    const result = await exec(hardenedGitArgs(args), cwd, hardenedGitEnv(env, repo, filterOverrides(listed.stdout)), remaining);
-    if (result.code !== 0) throw gitError(args, result.stderr);
+    const childEnv = hardenedGitEnv(env, repo, filterOverrides(listed.stdout), { sshCommandConfigured });
+    const result = await execGroup(hardenedGitArgs(bounded), cwd, childEnv, remaining, maxBuffer, label);
+    if (result.code !== 0) throw gitError(label, result.stderr);
     return result.stdout;
   };
 }
 
-function gitError(args: readonly string[], stderr: string): Error {
-  return Object.assign(new Error(`git ${args[0] ?? ""} が失敗しました: ${stderr.trim()}`), { stderr });
+function gitError(subcommand: string, stderr: string): Error {
+  return Object.assign(new Error(`git ${subcommand} が失敗しました: ${stderr.trim()}`), { stderr });
 }

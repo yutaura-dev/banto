@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { checkoutRepo, createGit, defaultGitTimeout, LOCAL_GIT_TIMEOUT_MS, linkedWorktreeRepo, NETWORK_GIT_TIMEOUT_MS, remoteMainHead, type Git, type GitOptions } from "../src/git";
+import { checkoutRepo, createGit, defaultGitTimeout, LOCAL_GIT_TIMEOUT_MS, linkedWorktreeRepo, NETWORK_GIT_TIMEOUT_MS, remoteMainHead, withSubmoduleBoundary, type Git, type GitOptions } from "../src/git";
 
 const exec = promisify(execFile);
 
@@ -122,7 +122,9 @@ describe("createGit", () => {
       await writeFile(join(sub, "s.txt"), "s\n");
       await plainGit(sub, "add", ".");
       await plainGit(sub, "commit", "--quiet", "-m", "s");
-      await plainGit(worktree, "add", "sub");
+      // ignore = none は、banto が設定で渡す diff.ignoreSubmodules より強い。呼び出し側の指定に頼らずに守れることを確かめる
+      await writeFile(join(worktree, ".gitmodules"), '[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n\tignore = none\n');
+      await plainGit(worktree, "add", "sub", ".gitmodules");
       await plainGit(worktree, "commit", "--quiet", "-m", "add sub");
       await mkdir(join(subGitDir, "info"), { recursive: true });
       await writeFile(join(subGitDir, "info", "attributes"), "* filter=sub\n");
@@ -189,6 +191,27 @@ describe("defaultGitTimeout", () => {
   });
 });
 
+describe("withSubmoduleBoundary", () => {
+  it("作業ツリーと比べるサブコマンドには、submodule に入らない指定を付ける", () => {
+    expect(withSubmoduleBoundary(["status", "--porcelain"])).toEqual(["status", "--ignore-submodules=dirty", "--porcelain"]);
+    expect(withSubmoduleBoundary(["-C", "/x", "diff", "--quiet", "--", "a"])).toEqual(["-C", "/x", "diff", "--ignore-submodules=dirty", "--quiet", "--", "a"]);
+    expect(withSubmoduleBoundary(["diff-index", "HEAD"])).toEqual(["diff-index", "--ignore-submodules=dirty", "HEAD"]);
+  });
+
+  it("作業ツリーと比べないサブコマンドは変えない", () => {
+    expect(withSubmoduleBoundary(["rev-parse", "HEAD"])).toEqual(["rev-parse", "HEAD"]);
+  });
+
+  it("submodule の中に入る指定を渡されたら投げる", () => {
+    expect(() => withSubmoduleBoundary(["status", "--ignore-submodules=none"])).toThrow("submodule");
+    expect(() => withSubmoduleBoundary(["diff", "--ignore-submodules=untracked"])).toThrow("submodule");
+  });
+
+  it("-- のあとのパスは指定として読まない", () => {
+    expect(withSubmoduleBoundary(["diff", "--", "--ignore-submodules=none"])).toEqual(["diff", "--ignore-submodules=dirty", "--", "--ignore-submodules=none"]);
+  });
+});
+
 describe("remoteMainHead", () => {
   it("リポジトリの外の決まった場所で ls-remote し、main の先頭の SHA を返す", async () => {
     const seen: { args: string[]; options: GitOptions }[] = [];
@@ -219,5 +242,69 @@ describe("createGit の期限", () => {
     const slow = createGit({ env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ""}` } });
 
     await expect(slow(["status"], { cwd: base, timeout: 600 })).rejects.toThrow();
+  });
+
+  it("期限切れなら、どの git がどれだけの期限で切れたかの分かるエラーにする", async () => {
+    const slow = createGit({ env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ""}` } });
+
+    await expect(slow(["fetch", "origin"], { cwd: base, timeout: 300 })).rejects.toThrow("git fetch が 300ms で期限切れ");
+  });
+
+  it("期限切れなら、git が起こした子のプロセス（ssh など）も止める", async () => {
+    const pids = join(base, "pids");
+    // ssh や git-remote-https の代わりに、子を起こして待つ git
+    await writeFile(join(fakeBin, "git"), `#!/bin/sh\nsleep 30 &\necho $! >> '${pids}'\nwait\n`);
+    const slow = createGit({ env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ""}` } });
+
+    await expect(slow(["fetch", "origin"], { cwd: base, timeout: 300 })).rejects.toThrow();
+    await Bun.sleep(300);
+
+    const children = (await readFile(pids, "utf8")).trim().split("\n");
+    expect(children.length).toBeGreaterThan(0);
+    for (const pid of children) expect(await isRunning(pid)).toBe(false);
+  });
+});
+
+/** ps で見て、止まっていない（無い・ゾンビでない）か */
+async function isRunning(pid: string): Promise<boolean> {
+  const state = await exec("ps", ["-o", "stat=", "-p", pid]).then(({ stdout }) => stdout.trim(), () => "");
+  return state !== "" && !state.startsWith("Z");
+}
+
+describe("createGit が git に渡す環境", () => {
+  let fakeBin = "";
+
+  beforeEach(async () => {
+    fakeBin = join(base, "fake-bin");
+    await mkdir(fakeBin);
+  });
+
+  async function envSeenByGit(env: Record<string, string | undefined>, configured = ""): Promise<Record<string, string>> {
+    // 前段（設定の名前を拾う）には configured を返し、本体では受け取った環境を出す git
+    await writeFile(join(fakeBin, "git"), `#!/bin/sh\ncase "$*" in *--get-regexp*) printf '${configured}'; exit 0;; esac\nenv -0\n`);
+    await chmod(join(fakeBin, "git"), 0o755);
+    const output = await createGit({ env: { ...env, PATH: `${fakeBin}:${process.env.PATH ?? ""}` } })(["fetch", "origin"], { cwd: base });
+    return Object.fromEntries(output.split("\0").filter((line) => line.includes("=")).map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+  }
+
+  it("ロケールを C に固め、git のメッセージの判定が主人のロケールで変わらないようにする", async () => {
+    const seen = await envSeenByGit({ LANG: "ja_JP.UTF-8", LC_ALL: "ja_JP.UTF-8" });
+
+    expect(seen.LC_ALL).toBe("C");
+  });
+
+  it("HTTP と ssh で、応えない相手から git が自分でも抜けるようにする", async () => {
+    const seen = await envSeenByGit({});
+
+    expect(Number(seen.GIT_HTTP_LOW_SPEED_LIMIT)).toBeGreaterThan(0);
+    expect(Number(seen.GIT_HTTP_LOW_SPEED_TIME)).toBeGreaterThan(0);
+    expect(seen.GIT_SSH_COMMAND).toContain("ConnectTimeout=");
+    expect(seen.GIT_SSH_COMMAND).toContain("ServerAliveInterval=");
+    expect(seen.GIT_SSH_COMMAND).toContain("ServerAliveCountMax=");
+  });
+
+  it("主人が ssh のコマンドを決めていれば、上書きしない", async () => {
+    expect((await envSeenByGit({ GIT_SSH_COMMAND: "my-ssh" })).GIT_SSH_COMMAND).toBe("my-ssh");
+    expect((await envSeenByGit({}, "core.sshcommand\\0")).GIT_SSH_COMMAND).toBeUndefined();
   });
 });
