@@ -1,6 +1,6 @@
 > **Stability**: 🌊 living
 > **最終更新**: 2026-12-19
-> **直近の変更 ADR**: [ADR-0024](decisions/0024-worker-bash-to-classifier-when-sandboxed.md)
+> **直近の変更 ADR**: [ADR-0025](decisions/0025-webapp-review-before-showing-pr.md)
 
 # Architecture — banto
 
@@ -80,6 +80,7 @@
 - [ADR-0022: 番頭の post / reply に Block Kit のブロックを添えられるようにし、断られたら文で送り直す](decisions/0022-main-posts-with-block-kit-layout.md)
 - [ADR-0023: 番頭が作業ディレクトリの下の images/ に図を書き、Slack に画像として上げられるようにする](decisions/0023-main-posts-images.md)
 - [ADR-0024: Bash が sandbox の中で動くとき、手代の Bash の可否をパスの読み解きではなく分類器に任せる](decisions/0024-worker-bash-to-classifier-when-sandboxed.md)
+- [ADR-0025: 手代の PR は、主人に見せる前とマージする前に必ず webapp-review を通す](decisions/0025-webapp-review-before-showing-pr.md)
 
 ## 外部依存
 
