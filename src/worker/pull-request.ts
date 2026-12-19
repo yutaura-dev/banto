@@ -1,4 +1,4 @@
-import { checkoutRepo, type Git, type GitRepo } from "../git";
+import { bareRepo, checkoutRepo, type Git, type GitRepo } from "../git";
 import type { PullRequestRef } from "./review";
 import type { RepoTarget } from "./target";
 
@@ -89,20 +89,20 @@ const BRANCH_NAME = /^(?!-)[A-Za-z0-9._/-]+$/;
 const REGULAR_FILE_MODES = new Set(["100644", "100755"]);
 
 /**
- * レビュー役に渡す差分と PR の情報を取る（ADR-0026）。checkout は主人の作業場所の checkout（手代の worktree の元）。
+ * レビュー役に渡す差分と PR の情報を取る（ADR-0026）。mirror は banto 専用の bare clone（review-mirror.ts）で、PR の head を取ってある。
+ * 主人の作業場所の checkout で取らない理由: 手代の sandbox はその .git の objects に書けるので、GitHub の PR と違う中身を返させうるため。
  * 使い捨ての checkout で取らない理由: 取るものはどれもコミットと ref だけで決まり、作業ツリーが要らないため。
  * banto の側で取る理由: レビュー役に Bash を持たせないため。
  * 差分とファイルの一覧を gh pr diff ではなく git で取る理由: 名前を変えたファイルの元の名前、バイナリ、mode だけの変更、
  * 引用の要る名前まで、-z の出力で漏れなく取るため。
  * 取れなければ投げる。差分を読めないまま「問題なし」にさせないため
  */
-export async function fetchReviewMaterials(checkout: string, pr: PullRequestRef, run: CommandRunner, git: Git): Promise<ReviewMaterials> {
-  const repo = checkoutRepo(checkout);
-  const inCheckout = (args: string[]) => gitOrThrow(git, args, checkout, repo);
+export async function fetchReviewMaterials(mirror: string, pr: PullRequestRef, run: CommandRunner, git: Git): Promise<ReviewMaterials> {
+  const inCheckout = (args: string[]) => gitOrThrow(git, args, mirror, bareRepo(mirror));
   const [, owner, name] = PR_URL.exec(pr.url) ?? [];
   if (owner === undefined || name === undefined) throw new Error(`PR の URL の形を読めませんでした: ${pr.url}`);
   // --repo で名指す理由: gh に checkout の remote を git で読ませないため
-  const detailsText = await runOrThrow(run, "gh", ["pr", "view", String(pr.number), "--repo", `${owner}/${name}`, "--json", "title,body,baseRefName,baseRefOid,headRefName,headRefOid"], checkout);
+  const detailsText = await runOrThrow(run, "gh", ["pr", "view", String(pr.number), "--repo", `${owner}/${name}`, "--json", "title,body,baseRefName,baseRefOid,headRefName,headRefOid"], mirror);
   const details = JSON.parse(detailsText) as Record<string, unknown>;
   if (details.headRefOid !== pr.headSha) throw new Error(`差分を取るあいだに PR の head が ${pr.headSha} から動きました`);
   const { baseRefName, baseRefOid } = details;

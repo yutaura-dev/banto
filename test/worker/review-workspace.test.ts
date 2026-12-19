@@ -11,6 +11,7 @@ const exec = promisify(execFile);
 const run: Git = createGit();
 
 let base = "";
+let worker = "";
 let source = "";
 let root = "";
 let head = "";
@@ -21,17 +22,20 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
 
 beforeEach(async () => {
   base = await mkdtemp(join(tmpdir(), "review-workspace-test-"));
-  source = join(base, "worker");
+  worker = join(base, "worker");
   root = join(base, "state", "reviews");
-  await mkdir(source);
-  await git(source, "init", "--quiet");
-  await writeFile(join(source, "a.txt"), "head の中身\n");
-  await git(source, "add", "a.txt");
-  await git(source, "commit", "--quiet", "-m", "x");
-  head = await git(source, "rev-parse", "HEAD");
+  await mkdir(worker);
+  await git(worker, "init", "--quiet");
+  await writeFile(join(worker, "a.txt"), "head の中身\n");
+  await git(worker, "add", "a.txt");
+  await git(worker, "commit", "--quiet", "-m", "x");
+  head = await git(worker, "rev-parse", "HEAD");
+  // 切り出す元は banto 専用の bare clone（review-mirror.ts）
+  source = join(base, "state", "review-mirrors", "o", "r.git");
+  await exec("git", ["clone", "--quiet", "--bare", "--no-local", worker, source]);
   // 手代の worktree にだけある、コミットしていない変更
-  await writeFile(join(source, "a.txt"), "手代の手元の中身\n");
-  await writeFile(join(source, "untracked.txt"), "x");
+  await writeFile(join(worker, "a.txt"), "手代の手元の中身\n");
+  await writeFile(join(worker, "untracked.txt"), "x");
 });
 
 afterEach(async () => {
@@ -56,16 +60,19 @@ describe("createReviewWorkspace", () => {
   it("手代が .git に仕込んだ hook・fsmonitor と、PR の .gitattributes や info/attributes で名指した filter を動かさない", async () => {
     const markers = join(base, "markers");
     await mkdir(markers);
-    await writeFile(join(source, ".gitattributes"), "*.txt filter=tree\n");
-    await git(source, "add", ".gitattributes");
-    await git(source, "commit", "--quiet", "-m", "attributes");
-    const planted = await git(source, "rev-parse", "HEAD");
+    await writeFile(join(worker, "a.txt"), "head の中身\n");
+    await writeFile(join(worker, ".gitattributes"), "*.txt filter=tree\n");
+    await git(worker, "add", ".gitattributes");
+    await git(worker, "commit", "--quiet", "-m", "attributes");
+    const planted = await git(worker, "rev-parse", "HEAD");
+    await git(source, "fetch", "--quiet", worker, "HEAD");
     const mark = (name: string) => `touch '${join(markers, name)}'; cat`;
     await git(source, "config", "filter.tree.smudge", mark("tree-smudge"));
     await git(source, "config", "filter.info.smudge", mark("info-smudge"));
-    await writeFile(join(source, ".git", "info", "attributes"), "* filter=info\n");
-    await writeFile(join(source, ".git", "hooks", "post-checkout"), `#!/bin/sh\ntouch '${join(markers, "post-checkout")}'\n`);
-    await chmod(join(source, ".git", "hooks", "post-checkout"), 0o755);
+    await mkdir(join(source, "info"), { recursive: true });
+    await writeFile(join(source, "info", "attributes"), "* filter=info\n");
+    await writeFile(join(source, "hooks", "post-checkout"), `#!/bin/sh\ntouch '${join(markers, "post-checkout")}'\n`);
+    await chmod(join(source, "hooks", "post-checkout"), 0o755);
     await writeFile(join(base, "fsmonitor.sh"), `#!/bin/sh\ntouch '${join(markers, "fsmonitor")}'\n`);
     await chmod(join(base, "fsmonitor.sh"), 0o755);
     await git(source, "config", "core.fsmonitor", join(base, "fsmonitor.sh"));
@@ -87,6 +94,21 @@ describe("createReviewWorkspace", () => {
 
     expect(await readdir(root)).toEqual([]);
     expect(await worktrees()).toHaveLength(1);
+  });
+});
+
+describe("createReviewWorkspace の片付けのログ", () => {
+  it("checkout を作る前に失敗したときは、消すものが無いだけなので warn を出さない", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const failing: Git = async (args, options) => {
+      if (args[0] === "worktree" && args[1] === "add") throw new Error("作る前に失敗");
+      return run(args, options);
+    };
+
+    await expect(createReviewWorkspace(root, source, head, failing)).rejects.toThrow("作る前に失敗");
+
+    expect(warn.mock.calls.filter(([message]) => message === "removing half-made review checkout failed")).toEqual([]);
+    warn.mockRestore();
   });
 });
 
@@ -137,6 +159,18 @@ describe("cleanupReviewLeftovers", () => {
 
     expect(removed).toBe(2);
     expect(await readdir(root)).toEqual([]);
+  });
+
+  it("前の版が残した、主人の checkout から切り出した置き場所も、その checkout の登録まで片付ける", async () => {
+    const dir = join(root, "review-old");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "source"), worker);
+    await git(worker, "worktree", "add", "--quiet", "--detach", join(dir, "checkout"), head);
+
+    await cleanupReviewLeftovers(root, run);
+
+    expect(await readdir(root)).toEqual([]);
+    expect((await git(worker, "worktree", "list", "--porcelain")).split("\n").filter((line) => line.startsWith("worktree "))).toHaveLength(1);
   });
 
   it("置き場所が無ければ何もしない", async () => {

@@ -187,7 +187,7 @@ describe("parseNameStatus", () => {
 });
 
 describe("fetchReviewMaterials", () => {
-  const CHECKOUT = "/repos/o/r";
+  const CHECKOUT = "/state/review-mirrors/o/r.git";
   const PR = { number: 12, url: "https://github.com/o/r/pull/12", headSha: HEAD };
   const BASE = "fedcba9876543210fedcba9876543210fedcba98";
   const MERGE_BASE = "1111111111111111111111111111111111111111";
@@ -209,7 +209,7 @@ describe("fetchReviewMaterials", () => {
     });
   }
 
-  it("PR の情報を gh で、差分と変えたファイルを元の checkout の git で、merge-base から head までで取る", async () => {
+  it("PR の情報を gh で、差分と変えたファイルを banto 専用の bare clone の git で、merge-base から head までで取る", async () => {
     const { run, git, calls } = materialsRunner();
 
     const materials = await fetchReviewMaterials(CHECKOUT, PR, run, git);
@@ -223,7 +223,7 @@ describe("fetchReviewMaterials", () => {
       `git ls-tree -l -z ${HEAD} -- CLAUDE.md`,
     ]);
     expect(calls.every((call) => call.timeout === GH_TIMEOUT_MS && call.cwd === CHECKOUT)).toBe(true);
-    expect(calls.filter((call) => call.command === "git").every((call) => call.repo?.gitDir === `${CHECKOUT}/.git`)).toBe(true);
+    expect(calls.filter((call) => call.command === "git").every((call) => call.repo?.gitDir === CHECKOUT && call.repo.commonDir === CHECKOUT && call.repo.workTree === undefined)).toBe(true);
     expect(materials.diff).toBe(DIFF);
     expect(materials.files).toEqual(["src/a.ts", "old.ts", ".github/new.yml"]);
     expect(materials.diffLines).toBe(DIFF.split("\n").length);

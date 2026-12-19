@@ -19,7 +19,9 @@ export const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
  * banto が呼ぶ git にいつも付ける設定（ADR-0026）。
  * 手代は sandbox の中から checkout の .git に書けるので、そこの設定や hook が banto のプロセス（sandbox の外）で動かないようにする。
  * LFS の filter を名指しで空にする理由: 主人の設定にある filter で、checkout が git-lfs を動かさないようにするため。
- * ほかの名前の filter は、configuredFilterOverrides で設定から拾って空にする
+ * ほかの名前の filter は、configuredFilterOverrides で設定から拾って空にする。
+ * submodule に入らない理由: submodule の gitdir は手代が決められる場所にあり、その設定の filter の名前はここで拾えないため。
+ * diff.ignoreSubmodules=dirty でも gitlink の追加や付け替えは見えるので、手代のコミットは見落とさない
  */
 export const HARDENED_GIT_CONFIG: readonly string[] = [
   "core.fsmonitor=false",
@@ -30,6 +32,10 @@ export const HARDENED_GIT_CONFIG: readonly string[] = [
   "filter.lfs.process=",
   "filter.lfs.required=false",
   "protocol.ext.allow=never",
+  "diff.ignoreSubmodules=dirty",
+  "status.submoduleSummary=false",
+  "submodule.recurse=false",
+  "fetch.recurseSubmodules=false",
 ];
 
 export function hardenedGitArgs(args: readonly string[]): string[] {
@@ -70,6 +76,10 @@ export function checkoutRepo(checkout: string): GitRepo {
   return { gitDir, commonDir: gitDir, workTree: checkout };
 }
 
+export function bareRepo(gitDir: string): GitRepo {
+  return { gitDir, commonDir: gitDir };
+}
+
 /** checkout から git worktree add で作った worktree。name は .git/worktrees の下の名前（作った場所の basename） */
 export function linkedWorktreeRepo(checkout: string, name: string, worktree: string): GitRepo {
   const commonDir = join(checkout, ".git");
@@ -97,18 +107,47 @@ export function filterOverrides(configNames: string): [string, string][] {
   ]);
 }
 
+/** origin と話す git（fetch・ls-remote・clone・push）の既定の期限。GitHub が応えないときに、呼んだ側がいつまでも止まらないようにする */
+export const NETWORK_GIT_TIMEOUT_MS = 5 * 60 * 1000;
+export const LOCAL_GIT_TIMEOUT_MS = 30 * 1000;
+// filter の名前を拾う前段の期限。設定を読むだけなので短くし、残りを本体に渡す
+const CONFIG_LOOKUP_TIMEOUT_MS = 10 * 1000;
+
+const NETWORK_SUBCOMMANDS = new Set(["fetch", "ls-remote", "clone", "push", "pull"]);
+// 値を次の引数に取る git の全体の option
+const GLOBAL_OPTIONS_WITH_VALUE = new Set(["-C", "-c"]);
+
+/** 呼び出しに期限を渡さなかったときの期限。サブコマンドが origin と話すかで決める */
+export function defaultGitTimeout(args: readonly string[]): number {
+  let index = 0;
+  while (index < args.length && (args[index] ?? "").startsWith("-")) index += GLOBAL_OPTIONS_WITH_VALUE.has(args[index] ?? "") ? 2 : 1;
+  return NETWORK_SUBCOMMANDS.has(args[index] ?? "") ? NETWORK_GIT_TIMEOUT_MS : LOCAL_GIT_TIMEOUT_MS;
+}
+
+/** どのリポジトリの中でもない、決まった場所。リポジトリを要らない git（URL への ls-remote など）の cwd にする */
+export const OUTSIDE_ANY_REPO = "/";
+
+/**
+ * url の main の先頭の SHA。
+ * cwd を banto の作業ディレクトリにしない理由: git がそこから上へリポジトリを探し、見つけたリポジトリの設定を読むため
+ */
+export async function remoteMainHead(git: Git, url: string): Promise<string> {
+  return (await git(["ls-remote", url, "refs/heads/main"], { cwd: OUTSIDE_ANY_REPO, timeout: NETWORK_GIT_TIMEOUT_MS })).split("\t")[0] ?? "";
+}
+
 export type CreateGitOptions = { env?: Record<string, string | undefined>; maxBuffer?: number };
 
 /**
  * banto が呼ぶ git の入口。banto のプロセスで動く git は、すべてここを通す（ADR-0026）。
- * 呼ぶたびに設定から filter の名前を拾い直す理由: 拾った名前を覚えておくと、そのあとに主人が足した filter を空にできないため
+ * 呼ぶたびに設定から filter の名前を拾い直す理由: 拾った名前を覚えておくと、そのあとに主人が足した filter を空にできないため。
+ * 期限は前段と本体を合わせたもの。渡さなければ defaultGitTimeout で決める
  */
 export function createGit(options: CreateGitOptions = {}): Git {
   const env = options.env ?? process.env;
   const maxBuffer = options.maxBuffer ?? 64 * 1024 * 1024;
-  const exec = (args: string[], cwd: string, childEnv: Record<string, string>, timeout?: number) =>
+  const exec = (args: string[], cwd: string, childEnv: Record<string, string>, timeout: number) =>
     new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
-      execFile("git", args, { cwd, env: childEnv, maxBuffer, encoding: "utf8", ...(timeout === undefined ? {} : { timeout }) }, (error, stdout, stderr) => {
+      execFile("git", args, { cwd, env: childEnv, maxBuffer, encoding: "utf8", timeout }, (error, stdout, stderr) => {
         if (error === null) return resolve({ code: 0, stdout, stderr });
         const code = (error as { code?: unknown }).code;
         if (typeof code === "number") return resolve({ code, stdout, stderr });
@@ -116,10 +155,13 @@ export function createGit(options: CreateGitOptions = {}): Git {
       });
     });
   return async (args, { cwd, repo, timeout }) => {
+    const total = timeout ?? defaultGitTimeout(args);
+    const started = Date.now();
     // 1 は「当てはまる設定が無い」
-    const listed = await exec(hardenedGitArgs(["config", "--null", "--name-only", "--get-regexp", "^filter\\."]), cwd, hardenedGitEnv(env, repo), timeout);
+    const listed = await exec(hardenedGitArgs(["config", "--null", "--name-only", "--get-regexp", "^filter\\."]), cwd, hardenedGitEnv(env, repo), Math.min(CONFIG_LOOKUP_TIMEOUT_MS, total));
     if (listed.code !== 0 && listed.code !== 1) throw gitError(["config"], listed.stderr);
-    const result = await exec(hardenedGitArgs(args), cwd, hardenedGitEnv(env, repo, filterOverrides(listed.stdout)), timeout);
+    const remaining = Math.max(total - (Date.now() - started), 1);
+    const result = await exec(hardenedGitArgs(args), cwd, hardenedGitEnv(env, repo, filterOverrides(listed.stdout)), remaining);
     if (result.code !== 0) throw gitError(args, result.stderr);
     return result.stdout;
   };

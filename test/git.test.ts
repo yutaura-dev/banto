@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { checkoutRepo, createGit, linkedWorktreeRepo } from "../src/git";
+import { checkoutRepo, createGit, defaultGitTimeout, LOCAL_GIT_TIMEOUT_MS, linkedWorktreeRepo, NETWORK_GIT_TIMEOUT_MS, remoteMainHead, type Git, type GitOptions } from "../src/git";
 
 const exec = promisify(execFile);
 
@@ -110,7 +110,114 @@ describe("createGit", () => {
     await expect(planted).rejects.toThrow();
   });
 
+  describe("手代の worktree に submodule がある", () => {
+    let worktree = "";
+
+    // 手代が worktree の中に submodule を作り、その gitdir（.git/config という名前ではない場所）に filter を仕込んだ形
+    beforeEach(async () => {
+      worktree = join(base, "w1");
+      const sub = join(worktree, "sub");
+      const subGitDir = join(base, "sub-gitdir");
+      await exec("git", ["init", "--quiet", "-b", "main", `--separate-git-dir=${subGitDir}`, sub]);
+      await writeFile(join(sub, "s.txt"), "s\n");
+      await plainGit(sub, "add", ".");
+      await plainGit(sub, "commit", "--quiet", "-m", "s");
+      await plainGit(worktree, "add", "sub");
+      await plainGit(worktree, "commit", "--quiet", "-m", "add sub");
+      await mkdir(join(subGitDir, "info"), { recursive: true });
+      await writeFile(join(subGitDir, "info", "attributes"), "* filter=sub\n");
+      await plainGit(sub, "config", "filter.sub.clean", marking("sub-clean"));
+      await plainGit(sub, "config", "filter.sub.smudge", marking("sub-smudge"));
+      await writeFile(join(base, "sub-fsmonitor.sh"), `#!/bin/sh\ntouch '${join(markers, "sub-fsmonitor")}'\n`);
+      await chmod(join(base, "sub-fsmonitor.sh"), 0o755);
+      await plainGit(sub, "config", "core.fsmonitor", join(base, "sub-fsmonitor.sh"));
+      // 大きさを変えずに中身を変え、git が clean filter で中身を比べ直すようにする
+      await writeFile(join(sub, "s.txt"), "t\n");
+      await plainGit(worktree, "status", "--porcelain");
+      expect(await planted()).toEqual(expect.arrayContaining(["sub-clean", "sub-fsmonitor"]));
+      await rm(markers, { recursive: true });
+      await mkdir(markers);
+    });
+
+    it("status を見ても、submodule に仕込んだ filter・fsmonitor は動かない", async () => {
+      await git(["status", "--porcelain"], { cwd: worktree, repo: linkedWorktreeRepo(checkout, "w1", worktree) });
+
+      expect((await planted()).filter((name) => name.startsWith("sub-"))).toEqual([]);
+      expect(await planted()).toEqual([]);
+    });
+
+    it("submodule の付け替えは、status に見えたまま", async () => {
+      await plainGit(join(worktree, "sub"), "commit", "--quiet", "--allow-empty", "-m", "moved");
+
+      const status = await git(["status", "--porcelain", "--ignore-submodules=dirty"], { cwd: worktree, repo: linkedWorktreeRepo(checkout, "w1", worktree) });
+
+      expect(status).toContain("sub");
+    });
+
+    // 今の git は submodule のある worktree を消すのを断るが、断らなくなったときに気づけるよう残す
+    it("worktree を消そうとしても、submodule に仕込んだ filter・fsmonitor は動かない", async () => {
+      await git(["worktree", "remove", worktree], { cwd: checkout, repo: checkoutRepo(checkout) }).catch(() => {});
+
+      expect(await planted()).toEqual([]);
+    });
+
+    it("diff --quiet で比べても、submodule に仕込んだ filter・fsmonitor は動かない", async () => {
+      await git(["diff", "--quiet"], { cwd: worktree, repo: linkedWorktreeRepo(checkout, "w1", worktree) }).catch(() => {});
+
+      expect(await planted()).toEqual([]);
+    });
+  });
+
   it("git が失敗したら、stderr を添えて投げる", async () => {
     await expect(git(["rev-parse", "--verify", "refs/heads/none"], { cwd: checkout, repo: checkoutRepo(checkout) })).rejects.toThrow();
+  });
+});
+
+describe("defaultGitTimeout", () => {
+  it("origin と話す fetch・ls-remote・clone・push は長めの期限にする", () => {
+    for (const args of [["fetch", "origin"], ["ls-remote", "origin"], ["clone", "--bare", "x", "y"], ["push", "origin"], ["-C", "/x", "fetch"]]) {
+      expect(defaultGitTimeout(args)).toBe(NETWORK_GIT_TIMEOUT_MS);
+    }
+    expect(NETWORK_GIT_TIMEOUT_MS).toBeGreaterThanOrEqual(2 * 60 * 1000);
+    expect(NETWORK_GIT_TIMEOUT_MS).toBeLessThanOrEqual(5 * 60 * 1000);
+  });
+
+  it("ローカルだけで済む操作は 30 秒", () => {
+    expect(defaultGitTimeout(["status", "--porcelain"])).toBe(LOCAL_GIT_TIMEOUT_MS);
+    expect(defaultGitTimeout(["-C", "/x", "rev-parse", "HEAD"])).toBe(LOCAL_GIT_TIMEOUT_MS);
+    expect(LOCAL_GIT_TIMEOUT_MS).toBe(30 * 1000);
+  });
+});
+
+describe("remoteMainHead", () => {
+  it("リポジトリの外の決まった場所で ls-remote し、main の先頭の SHA を返す", async () => {
+    const seen: { args: string[]; options: GitOptions }[] = [];
+    const fake: Git = async (args, options) => {
+      seen.push({ args, options });
+      return `${"a".repeat(40)}\trefs/heads/main\n`;
+    };
+
+    const head = await remoteMainHead(fake, "https://github.com/o/r.git");
+
+    expect(head).toBe("a".repeat(40));
+    expect(seen).toEqual([{ args: ["ls-remote", "https://github.com/o/r.git", "refs/heads/main"], options: { cwd: "/", timeout: NETWORK_GIT_TIMEOUT_MS } }]);
+  });
+});
+
+describe("createGit の期限", () => {
+  let fakeBin = "";
+
+  beforeEach(async () => {
+    fakeBin = join(base, "fake-bin");
+    await mkdir(fakeBin);
+    // 呼ばれるたびに 0.4 秒かかる git
+    await writeFile(join(fakeBin, "git"), "#!/bin/sh\nsleep 0.4\n");
+    await chmod(join(fakeBin, "git"), 0o755);
+  });
+
+  it("filter の名前を拾う前段と本体を合わせて、渡した期限の中で打ち切る", async () => {
+    const slow = createGit({ env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ""}` } });
+
+    await expect(slow(["status"], { cwd: base, timeout: 600 })).rejects.toThrow();
   });
 });

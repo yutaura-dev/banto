@@ -1,11 +1,11 @@
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { checkoutRepo, type Git } from "../git";
+import { bareRepo, checkoutRepo, type Git, type GitRepo } from "../git";
 import { GH_TIMEOUT_MS } from "./pull-request";
 
 /**
  * レビュー役 1 回分の置き場所（ADR-0026）。dir の下に、head を切り出した checkout と、banto が取ったものと、レビュー役の plugin を置く。
- * source は checkout を切り出した元（主人の作業場所の checkout）。git の worktree の登録を片付けるのに使う。
+ * source は checkout を切り出した元（banto 専用の bare clone、review-mirror.ts）。git の worktree の登録を片付けるのに使う。
  */
 export type ReviewWorkspace = { dir: string; checkout: string; source: string };
 
@@ -15,10 +15,11 @@ const CHECKOUT_DIR = "checkout";
 export const MATERIALS_DIR = "materials";
 
 /**
- * root（banto の state の下）に、head の SHA を切り出した使い捨ての checkout を作る。source は手代の worktree の元の checkout。
+ * root（banto の state の下）に、head の SHA を切り出した使い捨ての checkout を作る。source は banto 専用の bare clone（review-mirror.ts）。
  * 手代の worktree をレビュー役の cwd にしない理由: 手代の worktree には、コミットしていないファイルや、
  * .worktreeinclude で写したファイルがあり、レビュー役に PR の外のものを読ませうるため。
- * 手代の worktree から切り出さない理由: worktree の中は手代が書けるので、git に別の .git の設定を読ませうるため。
+ * 手代の worktree からも、主人の作業場所の checkout からも切り出さない理由: どちらも手代の sandbox から .git に書けるので、
+ * git に別の設定を読ませたり、GitHub の PR と違う中身を返させたりしうるため。
  * state の下に置く理由: 手代の sandbox から読めない場所で、レビュー役に渡すものを手代に書き換えさせないため。
  * 手代が .git に仕込んだ hook・fsmonitor・filter を動かさないのは、固めた git（src/git.ts）に任せる
  */
@@ -30,7 +31,7 @@ export async function createReviewWorkspace(root: string, source: string, headSh
   await writeFile(join(dir, SOURCE_FILE), source, { mode: 0o600 });
   const checkout = join(dir, CHECKOUT_DIR);
   try {
-    await git(["worktree", "add", "--quiet", "--detach", checkout, headSha], { cwd: source, repo: checkoutRepo(source), timeout: GH_TIMEOUT_MS });
+    await git(["worktree", "add", "--quiet", "--detach", checkout, headSha], { cwd: source, repo: bareRepo(source), timeout: GH_TIMEOUT_MS });
   } catch (error) {
     await discardCheckout(source, checkout, git);
     await removeReviewWorkspace(dir, git);
@@ -39,16 +40,20 @@ export async function createReviewWorkspace(root: string, source: string, headSh
   return { dir, checkout, source };
 }
 
+const NOT_A_WORKTREE = /is not a working tree/;
+
 /**
  * 作りかけの checkout の登録を外す。ロックが残っていると prune では外れないので、外してから --force で消す。
  * 失敗しても投げない理由: 片付けの失敗で、作れなかった元の理由を隠さないため。次の起動でもう一度片付ける
  */
 async function discardCheckout(source: string, checkout: string, git: Git): Promise<void> {
-  const options = { cwd: source, repo: checkoutRepo(source), timeout: GH_TIMEOUT_MS };
+  const options = { cwd: source, repo: bareRepo(source), timeout: GH_TIMEOUT_MS };
   await git(["worktree", "unlock", checkout], options).catch(() => {});
-  await git(["worktree", "remove", "--force", "--force", checkout], options).catch((error: unknown) =>
-    console.warn("removing half-made review checkout failed", { checkout, error }),
-  );
+  await git(["worktree", "remove", "--force", "--force", checkout], options).catch((error: unknown) => {
+    // checkout を作る前に失敗したときは、消すものが無いだけなので黙る
+    if (NOT_A_WORKTREE.test(String((error as { stderr?: unknown }).stderr ?? ""))) return;
+    console.warn("removing half-made review checkout failed", { checkout, error });
+  });
 }
 
 /** 置き場所を消し、git の worktree の登録も片付ける。失敗しても投げない（次の起動でもう一度片付ける） */
@@ -59,10 +64,16 @@ export async function removeReviewWorkspace(dir: string, git: Git): Promise<void
     await rm(dir, { recursive: true, force: true });
     if (source === undefined) return;
     // remove ではなく prune にする理由: ディレクトリはもう消したので、残った登録だけを片付ければよいため
-    await git(["worktree", "prune"], { cwd: source, repo: checkoutRepo(source), timeout: GH_TIMEOUT_MS });
+    await git(["worktree", "prune"], { cwd: source, repo: await leftoverSourceRepo(source), timeout: GH_TIMEOUT_MS });
   } catch (error) {
     console.warn("removing review workspace failed", { dir, error });
   }
+}
+
+/** 前の版の banto は、主人の作業場所の checkout から切り出していた。その置き場所が残っていても、元の登録を片付けられるようにする */
+async function leftoverSourceRepo(source: string): Promise<GitRepo> {
+  const isCheckout = await stat(join(source, ".git")).then((s) => s.isDirectory(), () => false);
+  return isCheckout ? checkoutRepo(source) : bareRepo(source);
 }
 
 /** 起動したときに、前の banto が残した置き場所をすべて片付ける。片付けようとした数を返す */

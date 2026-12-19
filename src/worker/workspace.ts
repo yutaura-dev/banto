@@ -59,7 +59,9 @@ export class WorkspacePreparer {
     try {
       if (!(await isDirectory(cwd))) return { kind: "absent" };
       const repo = this.worktreeRepo(location);
-      if ((await this.git(["status", "--porcelain"], { cwd, repo })).trim() !== "") return { kind: "kept", reason: "uncommitted-changes" };
+      // --ignore-submodules=dirty にする理由: submodule の中で status を走らせず、その gitdir の設定を読ませないため（ADR-0026）。
+      // gitlink の追加や付け替えは見えたまま
+      if ((await this.git(["status", "--porcelain", "--ignore-submodules=dirty"], { cwd, repo })).trim() !== "") return { kind: "kept", reason: "uncommitted-changes" };
       const unpushedCommits = Number((await this.git(["rev-list", "--count", "HEAD", "--not", "--remotes"], { cwd, repo })).trim());
       // --force を付けない理由: 確かめたあとに変更が入っても、git の側でもう一度止めてもらうため
       await this.inCheckout(location.checkout, "worktree", "remove", cwd);

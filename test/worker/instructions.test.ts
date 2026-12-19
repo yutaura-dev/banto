@@ -22,4 +22,9 @@ describe("手代の役割の文", () => {
     );
     expect(WORKER_INSTRUCTIONS).toContain("直さなかった理由は、最後の報告にだけ書いてください");
   });
+
+  it("PR のブランチは、ローカルのブランチと同じ名前で push するよう伝える", () => {
+    expect(WORKER_INSTRUCTIONS).toContain("ローカルのブランチと同じ名前で push してください");
+    expect(WORKER_INSTRUCTIONS).toContain("git push origin HEAD");
+  });
 });

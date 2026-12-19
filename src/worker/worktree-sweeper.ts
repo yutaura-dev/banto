@@ -12,6 +12,15 @@ export type WorktreeSweeperDeps = {
 
 export type SweepResult = { threadId: string; cwd: string; result: Exclude<RemoveResult, { kind: "absent" }> };
 
+export type SweepSummary = { removed: number; kept: number; failed: number };
+
+/** 1 回の片付けの数。kept が増え続けると片付けられない worktree が溜まっているので、ログで追えるようにする */
+export function summarizeSweep(results: readonly SweepResult[]): SweepSummary {
+  const summary: SweepSummary = { removed: 0, kept: 0, failed: 0 };
+  for (const { result } of results) summary[result.kind] += 1;
+  return summary;
+}
+
 /** 動きの無いスレッドの worktree を片付ける（ADR-0015）。対応表の対応は残し、返信が来たら router が作り直す。 */
 export class WorktreeSweeper {
   private sweeping: Promise<SweepResult[]> | undefined;

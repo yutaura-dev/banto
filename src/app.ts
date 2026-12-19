@@ -42,6 +42,7 @@ import { ApprovalBook, type ApprovalOutcome } from "./worker/approval";
 import {
   commandDirsToReveal,
   findCheckoutGitDirs,
+  findSubmoduleGitDirs,
   findSecretEnvFiles,
   mainSandboxSettings,
   missingSandboxCommands,
@@ -51,9 +52,10 @@ import {
 import { loadWorkerConfig } from "./worker/config";
 import { createEnvKeysHandler } from "./worker/env-keys";
 import type { WorkerRun } from "./worker/plan";
-import { createGit } from "./git";
+import { createGit, remoteMainHead } from "./git";
 import { fetchReviewMaterials, findPullRequest, isBranchPushed, type CommandRunner, type WorkerWorktree } from "./worker/pull-request";
 import { createReviewRunner, type ReviewQuery } from "./worker/review-agent";
+import { syncReviewMirror } from "./worker/review-mirror";
 import { cleanupReviewLeftovers, createReviewWorkspace, installedPluginPath, removeReviewWorkspace } from "./worker/review-workspace";
 import { REVIEWER_PLUGIN_NAME } from "./worker/reviewer-guard";
 import { WorkerRouter, type RecoveredRun } from "./worker/router";
@@ -61,7 +63,7 @@ import { FileRunJournal } from "./worker/run-journal";
 import { FileSessionStore } from "./worker/session-store";
 import { WorkQueue } from "./worker/work-queue";
 import { WorkspacePreparer } from "./worker/workspace";
-import { WorktreeSweeper, type SweepResult } from "./worker/worktree-sweeper";
+import { summarizeSweep, WorktreeSweeper, type SweepResult } from "./worker/worktree-sweeper";
 import { installProcessGuards } from "./process-guard";
 
 // 承認待ちの手代は同時実行の枠を使い続けるので、主人が離れている間に枠が埋まりきらない長さにする
@@ -201,20 +203,24 @@ const workerSandbox =
           home: homedir(),
           pathDirs,
           secretEnvFiles: await findSecretEnvFiles(checkout === undefined ? [run.cwd] : [run.cwd, checkout]),
+          submoduleGitDirs: checkout === undefined ? [] : await findSubmoduleGitDirs([join(checkout, ".git")]),
           ...bashSandbox.worker,
         });
       };
 const mainSandbox =
   bashSandbox === undefined
     ? undefined
-    : async () =>
-        mainSandboxSettings({
+    : async () => {
+        const gitDirs = await findCheckoutGitDirs(config.reposRoot);
+        return mainSandboxSettings({
           home: homedir(),
-          gitDirs: await findCheckoutGitDirs(config.reposRoot),
+          gitDirs,
+          submoduleGitDirs: await findSubmoduleGitDirs(gitDirs),
           imagesDir,
           secretEnvFiles: await findSecretEnvFiles([config.reposRoot, config.worktreesRoot, process.cwd()]),
           ...bashSandbox.main,
         });
+      };
 // 64 MB にする理由: 大きな PR の差分でも execFile の既定（1 MB）で切れて、差分を読めないまま失敗にならないようにするため
 const GH_MAX_BUFFER = 64 * 1024 * 1024;
 const runGh: CommandRunner = (command, args, options) => run(command, args, { ...options, encoding: "utf8", maxBuffer: GH_MAX_BUFFER });
@@ -229,7 +235,7 @@ const reviewPullRequest = createReviewRunner({
   query: query as unknown as ReviewQuery,
   claudeExecutable: config.claudeExecutable,
   workspaces: {
-    create: async (cwd, headSha) => createReviewWorkspace(config.reviewsRoot, workerWorktree(cwd).checkout, headSha, git),
+    create: async (cwd, pr) => createReviewWorkspace(config.reviewsRoot, await syncReviewMirror(config.reviewMirrorsRoot, workerWorktree(cwd).checkout, pr, git), pr.headSha, git),
     remove: (dir) => removeReviewWorkspace(dir, git),
   },
   materials: (source, pr) => fetchReviewMaterials(source, pr, runGh, git),
@@ -305,7 +311,7 @@ const deploy =
   deployRepo === undefined
     ? undefined
     : createDeployHandler({
-        mainHead: async () => (await git(["ls-remote", deployRepo, "refs/heads/main"], { cwd: process.cwd() })).split("\t")[0] ?? "",
+        mainHead: () => remoteMainHead(git, deployRepo),
         // --no-block で頼むだけにする理由: 監督役は banto 自身を再起動するので、終わりを待つと自分の停止を待つことになるため
         startDeploy: async (sha) => void (await run("systemctl", ["--user", "start", "--no-block", `banto-deploy@${sha}.service`])),
         supervisor: new SupervisorInstaller({
@@ -355,7 +361,7 @@ const nixosSwitch =
   nixosRepo === undefined || nixosSwitchWatcher === undefined
     ? undefined
     : createNixosSwitchHandler({
-        mainHead: async () => (await git(["ls-remote", nixosRepo, "refs/heads/main"], { cwd: process.cwd() })).split("\t")[0] ?? "",
+        mainHead: () => remoteMainHead(git, nixosRepo),
         askOwner: (sha) =>
           askOwner(
             mainChannelConversation,
@@ -532,7 +538,10 @@ function logSweepResult({ threadId, cwd, result }: SweepResult): void {
 function sweepWorktrees(): void {
   worktreeSweeper
     .sweep()
-    .then((results) => results.forEach(logSweepResult))
+    .then((results) => {
+      results.forEach(logSweepResult);
+      if (results.length > 0) console.log("worktree sweep finished", summarizeSweep(results));
+    })
     .catch((error: unknown) => console.error("worktree sweep failed", { error }));
 }
 

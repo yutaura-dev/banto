@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import type { SessionEntry } from "../../src/worker/session-store";
 import { WorkQueue } from "../../src/worker/work-queue";
 import type { RemoveResult } from "../../src/worker/workspace";
-import { WorktreeSweeper } from "../../src/worker/worktree-sweeper";
+import { summarizeSweep, WorktreeSweeper } from "../../src/worker/worktree-sweeper";
 
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = Date.parse("2026-12-19T00:00:00Z");
@@ -101,5 +101,18 @@ describe("WorktreeSweeper", () => {
     await Promise.all([sweeper.sweep(), sweeper.sweep()]);
 
     expect(removed).toEqual(["/worktrees/o/r/session-a"]);
+  });
+});
+
+describe("summarizeSweep", () => {
+  it("片付けた・残した・失敗した worktree の数を数える", () => {
+    const summary = summarizeSweep([
+      { threadId: "a", cwd: "/a", result: { kind: "removed", unpushedCommits: 0 } },
+      { threadId: "b", cwd: "/b", result: { kind: "kept", reason: "uncommitted-changes" } },
+      { threadId: "c", cwd: "/c", result: { kind: "kept", reason: "uncommitted-changes" } },
+      { threadId: "d", cwd: "/d", result: { kind: "failed", error: "x" } },
+    ]);
+
+    expect(summary).toEqual({ removed: 1, kept: 2, failed: 1 });
   });
 });

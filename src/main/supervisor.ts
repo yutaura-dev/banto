@@ -2,17 +2,17 @@ import { execFile } from "node:child_process";
 import { chmod, copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
-import { hardenedGitArgs, hardenedGitEnv } from "../git";
+import { defaultGitTimeout, hardenedGitArgs, hardenedGitEnv } from "../git";
 
 const run = promisify(execFile);
 
 // src/git.ts の createGit を使わない理由: show でファイルの中身をバイト列のまま受け取るため。設定と環境変数は同じものを付ける
 function git(args: string[]) {
-  return run("git", hardenedGitArgs(args), { env: hardenedGitEnv(process.env) });
+  return run("git", hardenedGitArgs(args), { env: hardenedGitEnv(process.env), timeout: defaultGitTimeout(args) });
 }
 
 function gitBytes(args: string[]) {
-  return run("git", hardenedGitArgs(args), { encoding: "buffer", env: hardenedGitEnv(process.env) });
+  return run("git", hardenedGitArgs(args), { encoding: "buffer", env: hardenedGitEnv(process.env), timeout: defaultGitTimeout(args) });
 }
 
 const SUPERVISOR_PATH = "deploy/banto-deploy";

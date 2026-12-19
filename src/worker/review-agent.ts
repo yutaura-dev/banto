@@ -51,9 +51,12 @@ export type ReviewQuery = (params: { prompt: string; options: ReviewQueryOptions
 export type ReviewRunnerOptions = {
   env: Record<string, string | undefined>;
   query: ReviewQuery;
-  /** レビュー 1 回分の置き場所（使い捨ての checkout を含む）を作り、消す */
-  workspaces: { create(source: string, headSha: string): Promise<ReviewWorkspace>; remove(dir: string): Promise<void> };
-  /** レビュー役に読ませる差分と PR の情報を、banto の側で取る。source は使い捨ての checkout を切り出した元の checkout */
+  /**
+   * レビュー 1 回分の置き場所（使い捨ての checkout を含む）を作り、消す。cwd は手代の worktree。
+   * PR を渡す理由: checkout を切り出す元（banto 専用の bare clone）に、GitHub から PR の head を取ってから切り出すため
+   */
+  workspaces: { create(cwd: string, pr: PullRequestRef): Promise<ReviewWorkspace>; remove(dir: string): Promise<void> };
+  /** レビュー役に読ませる差分と PR の情報を、banto の側で取る。source は使い捨ての checkout を切り出した元（banto 専用の bare clone） */
   materials: (source: string, pr: PullRequestRef) => Promise<ReviewMaterials>;
   /** 主人の入れた yutaura-toolkit の plugin のディレクトリ。見つからなければ undefined */
   pluginSource: () => Promise<string | undefined>;
@@ -122,7 +125,7 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
   return async (cwd: string, pr: PullRequestRef, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal): Promise<ReviewOutcome> => {
     let workspace: ReviewWorkspace;
     try {
-      workspace = await options.workspaces.create(cwd, pr.headSha);
+      workspace = await options.workspaces.create(cwd, pr);
     } catch (error) {
       return { ok: false, reason: "checkout-failed", error: `PR の head を切り出せませんでした: ${errorLine(errorMessage(error))}` };
     }

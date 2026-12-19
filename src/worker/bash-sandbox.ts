@@ -51,6 +51,8 @@ export type WorkerSandboxOptions = {
   secretEnvFiles: string[];
   extraDomains: string[];
   extraReadPaths: string[];
+  /** 元の checkout の .git の下にある submodule の gitdir（findSubmoduleGitDirs） */
+  submoduleGitDirs?: string[];
 };
 
 /**
@@ -68,7 +70,7 @@ export function workerSandboxSettings(options: WorkerSandboxOptions): BashSandbo
       // .git の中でもここを書けなくする理由: banto のプロセス（sandbox の外）が同じ .git で git を呼ぶので、手代が設定・hook・
       // info/attributes を書けると、banto の git の中で手代の決めたコマンドが動きうるため（ADR-0026）。banto の git も設定で固めるが、
       // ここでも止めて二重にする。commit や fetch で書く objects と refs は書けるまま
-      denyWrite: gitDir === undefined ? [] : ["config", "hooks", "info"].map((name) => join(gitDir, name)),
+      denyWrite: gitDir === undefined ? [] : gitMetadataDenyWrite([gitDir], options.submoduleGitDirs ?? []),
       denyRead: [home, ...options.secretEnvFiles],
       allowRead: unique([
         resolve(options.reposRoot),
@@ -97,6 +99,8 @@ export type MainSandboxOptions = {
   imagesDir: string;
   secretEnvFiles: string[];
   extraDomains: string[];
+  /** gitDirs の下にある submodule の gitdir（findSubmoduleGitDirs） */
+  submoduleGitDirs?: string[];
 };
 
 /**
@@ -110,11 +114,50 @@ export function mainSandboxSettings(options: MainSandboxOptions): BashSandboxSet
     ...BASE_SETTINGS,
     filesystem: {
       allowWrite: [resolve(options.imagesDir), ...options.gitDirs, ...writableCaches(home)],
+      // 手代と同じ場所を書けなくする理由: 番頭も同じ .git に書け、banto のプロセスがそこで git を呼ぶため（ADR-0026）
+      denyWrite: gitMetadataDenyWrite(options.gitDirs, options.submoduleGitDirs ?? []),
       // banto の env ファイル（~/.config/banto/env）も隠す理由: Slack のトークンが書いてあり、.env*.local の名前ではないため
       denyRead: [join(home, ".config", "banto"), ...options.secretEnvFiles],
     },
     network: { allowedDomains: [...DEFAULT_ALLOWED_DOMAINS, ...options.extraDomains] },
   };
+}
+
+/**
+ * .git のうち、banto の git が読む設定・hook・info と、submodule の gitdir の設定・info。
+ * submodule を 1 つずつ名指す理由: Linux の sandbox は書き込みのルールの glob を読み飛ばし、modules/*\/config では何も止まらないため。
+ * 名指せるのは設定を作った時点の submodule だけだが、banto の git は submodule の中に入らないので（src/git.ts）、こちらは二重の守り
+ */
+function gitMetadataDenyWrite(gitDirs: readonly string[], submoduleGitDirs: readonly string[]): string[] {
+  return [
+    ...gitDirs.flatMap((gitDir) => ["config", "hooks", "info"].map((name) => join(gitDir, name))),
+    ...submoduleGitDirs.flatMap((gitDir) => ["config", "info"].map((name) => join(gitDir, name))),
+  ];
+}
+
+/**
+ * gitDirs の modules と worktrees/<名前>/modules の下にある submodule の gitdir を、入れ子も含めて並べる。
+ * submodule の名前は / を含みうるので、HEAD のあるディレクトリを gitdir とみなして下りていく
+ */
+export async function findSubmoduleGitDirs(gitDirs: readonly string[]): Promise<string[]> {
+  const found: string[] = [];
+  const visitModules = async (modulesDir: string): Promise<void> => {
+    // subdirectories を使わない理由: submodule の名前は . で始まりうるため
+    const entries = await readdir(modulesDir, { withFileTypes: true }).catch(() => []);
+    for (const dir of entries.filter((entry) => entry.isDirectory()).map((entry) => join(modulesDir, entry.name))) {
+      if (await isFile(join(dir, "HEAD"))) {
+        found.push(dir);
+        await visitModules(join(dir, "modules"));
+      } else {
+        await visitModules(dir);
+      }
+    }
+  };
+  for (const gitDir of gitDirs) {
+    await visitModules(join(gitDir, "modules"));
+    for (const worktree of await subdirectories(join(gitDir, "worktrees"))) await visitModules(join(worktree, "modules"));
+  }
+  return found.sort();
 }
 
 // bun install がパッケージを置く場所。ここに書けないと、worktree での bun install が通らない
@@ -214,6 +257,10 @@ async function subdirectories(dir: string): Promise<string[]> {
   } catch {
     return [];
   }
+}
+
+async function isFile(path: string): Promise<boolean> {
+  return stat(path).then((s) => s.isFile(), () => false);
 }
 
 async function isDirectory(path: string): Promise<boolean> {

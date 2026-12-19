@@ -67,11 +67,11 @@ function runner(script: Script, extra: Extra = {}) {
     workspaces: {
       create:
         extra.createWorkspace ??
-        (async (source, headSha) => {
+        (async (cwd, pr) => {
           const dir = await mkdtemp(join(reviewRoot, "review-"));
           await mkdir(join(dir, "checkout"));
-          workspaces.push({ source, headSha, dir });
-          return { dir, checkout: join(dir, "checkout"), source };
+          workspaces.push({ source: cwd, headSha: pr.headSha, dir });
+          return { dir, checkout: join(dir, "checkout"), source: `${cwd}.mirror` };
         }),
       remove: async (dir) => {
         removed.push(dir);
@@ -101,7 +101,7 @@ function reviews(result: Record<string, unknown>): Script {
 }
 
 describe("createReviewRunner", () => {
-  it("差分と PR の情報は、使い捨ての checkout ではなく、切り出した元の checkout で取らせる", async () => {
+  it("差分と PR の情報は、手代の worktree ではなく、使い捨ての checkout を切り出した元（banto 専用の bare clone）で取らせる", async () => {
     const seen: string[] = [];
     const { review } = runner(reviews({ structured_output: CLEAN }), {
       materials: async (source) => {
@@ -112,7 +112,7 @@ describe("createReviewRunner", () => {
 
     await review(CWD, PR, () => {});
 
-    expect(seen).toEqual([CWD]);
+    expect(seen).toEqual([`${CWD}.mirror`]);
   });
 
   it("レビュー役の env から、設定や plugin を読み込ませる Claude Code の変数を外す", async () => {

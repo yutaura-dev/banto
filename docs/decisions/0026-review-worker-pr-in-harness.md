@@ -21,7 +21,9 @@
   - PR の base のリポジトリが、依頼の target（`<org>/<repo>`）と一致する。target は run の記録（worker-runs.json）に残し、立ち上がり直したあとも確かめられるようにする
   - PR の head が fork にない
   - PR の `headRefOid` が、worktree の HEAD と一致する
-- `gh` と `git` の呼び出しには期限を付ける
+- `gh` と `git` の呼び出しには期限を付ける。banto が呼ぶ git は、期限を渡さなければ、origin と話すもの（fetch・ls-remote・clone・push）は 5 分、ローカルだけで済むものは 30 秒で打ち切る
+- GitHub の障害中は、PR を探せず `pr-lookup-failed` になるので、主人への相談が増える
+- 手代には、PR のブランチをローカルのブランチと同じ名前で push するよう、役割の文で伝える。banto はローカルのブランチの名前で PR を探すため
 - 報告の文の URL は使わない。手代は関係する別の PR（参考にした PR、先にマージした PR）の URL も書くので、どれがこの仕事の PR か決められない
 
 ### レビュー役
@@ -29,9 +31,11 @@
 - 同じスレッドで、手代とは別の Agent SDK のセッション（新しいセッション ID）を立てる。手代のセッションを使わない理由は、作った本人の文脈に引きずられず、PR だけを見て判断させるため
 - レビュー役の作業ディレクトリは、手代の worktree ではなく、PR の head の SHA を `git worktree add --detach` で切り出した使い捨ての checkout にする。手代の worktree には、コミットしていないファイルや `.worktreeinclude` で写したファイルがあり、PR の外のものをレビュー役に読ませうるため
   - 置き場所は banto の state の下（`<state>/reviews/`）。手代の sandbox から読めない場所にし、レビュー役に渡すものを手代に書き換えさせない
-  - 切り出す元は、手代の worktree ではなく、その元の checkout（主人の作業場所）にする。worktree の中は手代が書けるので、git に別の `.git` を読ませうるため
+  - 切り出す元は、手代の worktree でも、その元の checkout（主人の作業場所）でもなく、banto 専用の bare clone（`<state>/review-mirrors/<org>/<repo>.git`）にする。手代の sandbox はどちらの `.git` にも書けるので、GitHub の PR と違う中身をレビュー役に読ませうるため。bare clone は手代の sandbox の読み書きの外に置く
+  - レビューのたびに、bare clone に GitHub から PR の head（`refs/pull/<番号>/head`）を取り、取った head が `headRefOid` と一致することを確かめてから切り出す。一致しなければ `checkout-failed` にする。元の checkout から読むのは、bare clone を最初に作るときの origin の URL だけ（`.git` の `config` は手代の sandbox で書けない）
+  - bare clone は、取り直しを減らすために残す。使い捨ての checkout の置き場所（`<state>/reviews/`）とは分ける。起動のたびに `reviews/` の中身はすべて消すため
   - レビューが終わったら（失敗でも）消し、git の worktree の登録も片付ける。作る途中で失敗したときも、ロックを外して登録を消してから失敗にする。banto が途中で止まって残ったものは、次の起動で、run の再開より先に 1 件ずつ片付け、1 件の失敗でほかを止めない
-- PR の差分と情報は、banto が TypeScript の側で取る。タイトルと本文と base は `gh pr view` で、差分と変えたファイルの一覧は、元の checkout で merge-base から head までの `git diff`（一覧は `--name-status -z --find-renames`）で取る。名前を変えたファイルは元の名前と新しい名前の両方を、バイナリや mode だけの変更、引用の要る名前も拾う。外部の diff と textconv は動かさない。取ったものは読むだけのファイルとして置き、そのパスを prompt で渡す。専門レビュワーにもパスで渡せる
+- PR の差分と情報は、banto が TypeScript の側で取る。タイトルと本文と base は `gh pr view` で、差分と変えたファイルの一覧と CLAUDE.md は、banto 専用の bare clone に base を取ってから、merge-base から head までの `git diff`（一覧は `--name-status -z --find-renames`）で取る。名前を変えたファイルは元の名前と新しい名前の両方を、バイナリや mode だけの変更、引用の要る名前も拾う。外部の diff と textconv は動かさない。取ったものは読むだけのファイルとして置き、そのパスを prompt で渡す。専門レビュワーにもパスで渡せる
   - 差分かファイルの一覧を取れなかったときは、レビュー役を起こさずに `failed` にする。差分を読めないまま「問題なし」と返されるのを防ぐため
 - リポジトリの CLAUDE.md は、ファイルとして読まず、head の git の中身として取る。普通のファイル（mode 100644 / 100755）で、上限（64 KiB）以下のときだけ写しを渡す。symlink などはリンク先の文字列も渡さない。レビューの対象のデータとして渡し、レビュー役への指示としては扱わせない
 - レビュー役には「webapp-review スキルでその PR をレビューし、結果を決まった形で返す」とだけ頼む。結果は Agent SDK の `outputFormat`（JSON Schema）で受け取る。形は指摘の一覧（severity `Critical` / `High` / `Medium` / `Low`、場所、要約）と、主人に相談すべきか（`escalate: boolean` と `escalation_reason: string`）。構造化の結果が無いときは、最後の文の中の JSON を読む。どちらも無ければ、レビューを終えられなかったものとして扱う
@@ -92,7 +96,10 @@
   - 属性を読む木を空のツリーにする（`GIT_ATTR_SOURCE`）。PR の `.gitattributes` が名指す filter を、checkout や status で動かさないため。`core.attributesFile` を空にするだけでは、木の `.gitattributes` と `.git/info/attributes` が残る
   - 設定にある filter をすべて拾い、コマンドを空にする上書き。filter の名前は自由に名指せるので、LFS のように名前を決め打ちしても足りないため
   - リポジトリの場所を、git に探させずに環境変数で名指す（`GIT_DIR`・`GIT_COMMON_DIR`・`GIT_WORK_TREE`）。手代の worktree の `.git` のファイルや、`.git` の中に置いたファイルで、別の `.git` の設定へ向けさせないため。手代の worktree は、元の checkout とスレッドの ID から場所を決める
-- 手代の Bash の sandbox では、元の checkout の `.git` のうち `config`・`hooks`・`info` を書けなくする。入口で固めるのと二重にする。commit や fetch で書く objects と refs は書けるまま
+- submodule の扱いも固める。banto の git は submodule の中に入らない（`diff.ignoreSubmodules=dirty`・`submodule.recurse=false`・`fetch.recurseSubmodules=false`・`status.submoduleSummary=false`）。worktree を片付けるかの判定の `status` にも `--ignore-submodules=dirty` を付ける。gitlink の追加や付け替えは見えたままなので、手代のコミットは見落とさない。submodule の中の変更は見ないので、submodule の中だけを変えた worktree は片付ける側に倒れうるが、git が submodule のある worktree の削除を断るので消えない
+- 手代の Bash の sandbox では、元の checkout の `.git` のうち `config`・`hooks`・`info` と、submodule の gitdir（`modules/` の下）の `config`・`info` を書けなくする。番頭の Bash の sandbox でも、書ける checkout の `.git` に同じものを付ける。入口で固めるのと二重にする。commit や fetch で書く objects と refs は書けるまま
+  - submodule の gitdir は、sandbox の設定を作るときにあるものを 1 つずつ名指す。Linux の sandbox は書き込みのルールの glob を読み飛ばすため。設定を作ったあとに増えた submodule は次の run から名指される
+- リポジトリを要らない git（デプロイの先頭を確かめる `ls-remote`）は、どのリポジトリの中でもない決まった場所（`/`）で呼ぶ。banto の作業ディレクトリから上へリポジトリを探させないため
 - 固めた結果、banto が作る worktree では LFS のファイルが実体ではなくポインタのまま置かれ、`.gitattributes` の改行の変換もされない。worktree を片付けるかの判定では、変更があるように見えて片付けずに残る側に倒れうる（消してはいけないものを消す側には倒れない）
 
 ### 主人に相談するか（escalate）
@@ -167,6 +174,8 @@ ADR-0025 は、番頭が自分で webapp-review をかける前提で決まり�
 - **escalate をレビュー役の判断だけにする**: 直しの上限に達したか、Critical/High を残したかは banto のコードが確かめられる。モデルの判断の揺れで相談が抜けないよう、両方を合わせる
 - **レビューの結果を毎回主人に伝える**: 主人が要らないと決めた。主人の注意を、判断が要るものだけに使う
 - **banto の git の設定を `-c` で決め打ちするだけにする**: filter の名前と、リポジトリの場所の探し方は手代が決めうるので、決め打ちでは漏れる。設定から filter を拾って空にし、場所は環境変数で名指す
+- **レビューの材料と checkout を、主人の作業場所の checkout から取る**: 手代の sandbox がその `.git` に書けるので、GitHub の PR と違う中身を読ませうる。banto 専用の bare clone に GitHub から取り、head の SHA を確かめる
+- **sandbox の書き込みのルールに `modules/*/config` の glob を書く**: Linux の sandbox は書き込みの glob を読み飛ばすので効かない
 - **checkout を `--no-checkout` のあと `read-tree` と `checkout-index` で作る**: `checkout-index` も属性と filter を読むので、それだけでは足りない。属性を読む木を空にし、filter を空にする方が、checkout 以外（status など）にも同じように効く
 - **PR が無ければ、push したかに関係なく段を飛ばす**: PR を作り損ねた作業が、レビューも相談も通らずに番頭に完了として渡る
 - **banto の MCP の道具をレビュー役に渡したまま hook だけで断る**: 断られることは守れるが、見えている道具は呼ぼうとされ、hook の決まりを誤って緩めたときの守りが残らない
@@ -185,7 +194,9 @@ ADR-0025 は、番頭が自分で webapp-review をかける前提で決まり�
 ### Negative
 
 - 番頭への報告が、レビューと直しの分だけ遅れる。トークンも増える
-- PR が今のブランチに紐づいていない（別のブランチ名で push した、など）と見つけられず、レビューの段を飛ばす
+- PR が今のブランチに紐づいていない（別のブランチ名で push した、など）と見つけられず、レビューの段を飛ばすか、push していれば `no-pr` で相談になる。手代の役割の文で同じ名前で push するよう伝えて減らす
+- GitHub の障害中は、`pr-lookup-failed` による相談が増え、レビューの材料も取れずに `checkout-failed` になりうる
+- banto 専用の bare clone の分だけ、state の下のディスクを使う
 - レビューの段で 2 度続けて止まった run は、`outcome="failed"` で番頭に渡るので、番頭が自分で webapp-review をかける
 - `escalate` の判断はレビュー役のモデルに頼る部分があり、相談すべきものが `false` で来ることもありうる。番頭は `escalate="false"` でも、主人の判断が要ると気づいたものは今までどおり相談する
 - `strictMcpConfig` で主人の設定や plugin の MCP も読まないので、webapp-review が MCP の道具を使うようになっても、レビュー役では使えない

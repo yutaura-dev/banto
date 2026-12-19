@@ -21,6 +21,11 @@ export type WorkerConfig = {
   worktreesRoot: string;
   /** レビュー役の使い捨ての checkout を置く場所（ADR-0026）。手代の sandbox から読めない state の下 */
   reviewsRoot: string;
+  /**
+   * レビューの材料と使い捨ての checkout の元にする、banto 専用の bare clone を置く場所（ADR-0026）。
+   * reviewsRoot と分ける理由: reviewsRoot は起動のたびに中身をすべて消すが、bare clone は取り直しを減らすために残すため
+   */
+  reviewMirrorsRoot: string;
   main: { cwd: string; statePath: string };
   /** 起動して接続できたことを監督役に知らせるファイル（ADR-0009） */
   readyPath: string;
@@ -88,6 +93,7 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
     sessionStorePath: join(stateDir(env), "worker-sessions.json"),
     worktreesRoot: join(stateDir(env), "worktrees"),
     reviewsRoot: join(stateDir(env), "reviews"),
+    reviewMirrorsRoot: join(stateDir(env), "review-mirrors"),
     // 番頭の作業ディレクトリをリポジトリの外の動かない場所に置く理由: セッションの記録は作業ディレクトリごとに保存され、同じ場所でないと再開できないため
     main: { cwd: join(stateDir(env), "main"), statePath: join(stateDir(env), "main-state.json") },
     readyPath: join(stateDir(env), "ready.json"),
