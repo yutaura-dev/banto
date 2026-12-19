@@ -35,6 +35,7 @@ describe("loadWorkerConfig", () => {
       },
       readyPath: "/home/someone/.local/state/banto/ready.json",
       deployResultPath: "/home/someone/.local/state/banto/deploy-result.json",
+      nixosSwitchPendingPath: "/home/someone/.local/state/banto/nixos-switch-pending.json",
       supervisor: {
         dir: "/home/someone/.local/state/banto/supervisor",
         unitsDir: "/home/someone/.config/systemd/user",
@@ -101,6 +102,12 @@ describe("loadWorkerConfig", () => {
 
   it("デプロイに使うリポジトリの URL を指定できる", () => {
     expect(loadWorkerConfig({ ...REQUIRED, BANTO_DEPLOY_REPO: "https://example.com/some-org/some-repo.git" }).deployRepo).toBe("https://example.com/some-org/some-repo.git");
+  });
+
+  it("NixOS 設定のリポジトリの URL を指定できる", () => {
+    expect(loadWorkerConfig({ ...REQUIRED, BANTO_NIXOS_REPO: "https://example.com/some-org/nixos-config.git" }).nixosRepo).toBe(
+      "https://example.com/some-org/nixos-config.git",
+    );
   });
 
   it("番頭と手代の投稿の名前とアイコンを変えられる", () => {
