@@ -1574,6 +1574,68 @@ describe("WorkerRouter の run の記録と、banto が止まったあとの再�
     expect([...journal.values()]).toEqual([]);
   });
 
+  it("作業場所のリポジトリが担当の定義の repos から外れていれば、再開せず、止まったことを知らせて記録から消す", async () => {
+    const { router, sessions, journal, runs, replies, observed } = setup(undefined, undefined, undefined, undefined, {
+      allowsRepo: () => false,
+      sessionTarget: () => ({ org: "some-org", repo: "some-repo" }),
+    });
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 0, prompt: "直して" });
+
+    const recovered = await router.recover();
+
+    expect(recovered).toEqual([{ threadId: THREAD, kind: "interrupted", reason: "repo-refused" }]);
+    expect(runs).toEqual([]);
+    expect(replies[0]?.events).toEqual([{ kind: "text", text: expect.stringContaining("some-org/some-repo") }]);
+    expect(observed).toEqual([{ event: "interrupted", threadId: THREAD, detail: "delegate" }]);
+    expect([...journal.values()]).toEqual([]);
+  });
+
+  it("レビューの段で止まった run も、repos から外れていれば再開しない", async () => {
+    const { router, sessions, journal, runs } = setup(undefined, undefined, undefined, undefined, {
+      allowsRepo: () => false,
+      sessionTarget: () => ({ org: "some-org", repo: "some-repo" }),
+    });
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 0, review: { report: "済みました", reviews: 0, fixes: 0, fixing: false, startedAt: 0 } });
+
+    const recovered = await router.recover();
+
+    expect(recovered).toEqual([{ threadId: THREAD, kind: "interrupted", reason: "repo-refused" }]);
+    expect(runs).toEqual([]);
+  });
+
+  it("作業場所の形からリポジトリが分からない run は、repos を確かめられないので再開しない", async () => {
+    const { router, sessions, journal, runs, replies } = setup(undefined, undefined, undefined, undefined, {
+      allowsRepo: () => true,
+      sessionTarget: () => undefined,
+    });
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "owner", resumes: 0 });
+
+    const recovered = await router.recover();
+
+    expect(recovered).toEqual([{ threadId: THREAD, kind: "interrupted", reason: "repo-unknown" }]);
+    expect(runs).toEqual([]);
+    expect(replies[0]?.events).toEqual([{ kind: "text", text: expect.stringContaining("再開しません") }]);
+    expect([...journal.values()]).toEqual([]);
+  });
+
+  it("作業場所のリポジトリが repos に入っていれば、これまでどおり再開する", async () => {
+    const { router, sessions, journal, runs } = setup(undefined, undefined, undefined, undefined, {
+      allowsRepo: () => true,
+      sessionTarget: () => ({ org: "some-org", repo: "some-repo" }),
+    });
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "owner", resumes: 0 });
+
+    const [recovered] = await router.recover();
+    if (recovered?.kind === "resumed") await recovered.done;
+
+    expect(recovered?.kind).toBe("resumed");
+    expect(runs).toHaveLength(1);
+  });
+
   it("再起動のために承認が取り消された run は、終わっても記録に残し、チーフに終わったとは知らせない", async () => {
     const { router, journal, approvals, observed } = setup(async (hooks) => {
       await ask(hooks);

@@ -127,6 +127,11 @@ function covered(pattern: string, by: readonly string[]): boolean {
   return repo === "*" ? by.some((item) => item === "*" || item.toLowerCase() === pattern.toLowerCase()) : repoAllowed(by, org, repo);
 }
 
+/** 両方の repos がともに許すリポジトリだけを許す形（片方が他方に含まれるパターンだけを残す） */
+export function narrowerRepos(a: readonly string[], b: readonly string[]): string[] {
+  return [...new Set([...a.filter((pattern) => covered(pattern, b)), ...b.filter((pattern) => covered(pattern, a))])];
+}
+
 /**
  * 欄が、前の値（最後に効いた定義）から権限を広げる変更か。前の値が無い欄は、どれも広げる変更とする。
  * 比べる相手が無いときも、主人が一度は中身を確かめてから効かせるため（ADR-0037「比べる基準が無い・読めないとき」）

@@ -5,6 +5,7 @@ import {
   FIELD_KEYS,
   fieldsHash,
   inspectDefinition,
+  narrowerRepos,
   planChanges,
   reachableDelegators,
   repoAllowed,
@@ -29,7 +30,7 @@ export type EffectiveFields = { tools: { banto: readonly string[]; disallow: rea
 
 /**
  * 一度も主人が許していない欄の、振る舞いの値。段 1 までコードが決めていた値（今の振る舞い）で、banto の PR とデプロイを通ったもの。
- * 覚えた定義が無いあいだ（この段を入れた直後と、記録が読めないとき）も、今の振る舞いのまま動かすため
+ * 覚えた定義が無いあいだ（この段を入れた直後と、記録が読めないとき）も、今の振る舞いより広げずに動かすため（定義がこれより狭ければ、定義の値が効く）
  */
 export const DEFINITION_BASELINE: Record<AgentId, EffectiveFields> = {
   chief: { tools: { banto: BANTO_TOOL_LIMITS.chief, disallow: [] }, repos: [] },
@@ -179,10 +180,12 @@ type Inspected = { definition: AgentDefinition; fields: PermissionFields; reject
  * 定義の権限の欄を、最後に効いた定義と比べて効かせる（ADR-0037 段 2「定義を変える道」）。
  * - 線を越える欄は断り、最後に効いた値のまま動いて #main に知らせる
  * - 狭める欄と変わらない欄は、カードなしで効かせる
- * - 広げる欄は、主人がカードで許すまで、最後に効いた値（一度も許されていなければ baseline）のまま動く
+ * - 広げる欄は、主人がカードで許すまで、最後に効いた値（一度も許されていなければ baseline）のまま動く。どちらの場合も、いまの定義の値より広くはしない
  */
 export class DefinitionGate {
   private applying: Promise<void> = Promise.resolve();
+  /** いま読み込んでいる定義の、線を越えなかった欄。効く値をこれより広くしないために使う */
+  private latest: Partial<Record<AgentId, PermissionFields>> = {};
 
   private constructor(
     private readonly deps: DefinitionGateDeps,
@@ -195,16 +198,29 @@ export class DefinitionGate {
    */
   static async open(deps: DefinitionGateDeps): Promise<DefinitionGate> {
     const gate = new DefinitionGate(deps, await deps.store.load());
-    if (gate.applyNarrowing(PERSONA_ROLES.map((id) => gate.inspect(id, deps.definitions[id], undefined)))) await deps.store.save(gate.data);
+    const inspected = PERSONA_ROLES.map((id) => gate.inspect(id, deps.definitions[id], undefined));
+    gate.observe(inspected);
+    if (gate.applyNarrowing(inspected)) await deps.store.save(gate.data);
     return gate;
   }
 
+  /**
+   * 効く値は、覚えた値（無ければ baseline）と、いまの定義の値のうち狭いほう。
+   * 狭いほうを取る理由: 記録が無い・読めない・初回のカードが通らないあいだに、定義で狭めた値より広い baseline で動かさないため
+   */
   effective(id: AgentId): EffectiveFields {
     const fields = this.data.agents[id]?.fields;
+    const latest = this.latest[id];
     const baseline = this.deps.baseline[id];
+    const banto = fields?.["tools.banto"] ?? baseline.tools.banto;
+    const disallow = fields?.["tools.disallow"] ?? baseline.tools.disallow;
+    const repos = fields?.repos ?? baseline.repos;
     return {
-      tools: { banto: fields?.["tools.banto"] ?? baseline.tools.banto, disallow: fields?.["tools.disallow"] ?? baseline.tools.disallow },
-      repos: fields?.repos ?? baseline.repos,
+      tools: {
+        banto: latest?.["tools.banto"] === undefined ? banto : banto.filter((name) => latest["tools.banto"]?.includes(name)),
+        disallow: latest?.["tools.disallow"] === undefined ? disallow : [...new Set([...disallow, ...latest["tools.disallow"]])],
+      },
+      repos: latest?.repos === undefined ? repos : narrowerRepos(repos, latest.repos),
     };
   }
 
@@ -219,6 +235,7 @@ export class DefinitionGate {
   async review(): Promise<void> {
     const lookup = await this.lookupChannels();
     const inspected = PERSONA_ROLES.map((id) => this.inspect(id, this.deps.definitions[id], lookup));
+    this.observe(inspected);
     if (this.applyNarrowing(inspected)) await this.deps.store.save(this.data);
     await Promise.all(inspected.map((item) => this.noticeRejections(item)));
     const graph = this.delegationGraph(inspected);
@@ -243,6 +260,10 @@ export class DefinitionGate {
       channels,
     };
     return { definition, ...inspectDefinition(definition, context) };
+  }
+
+  private observe(inspected: readonly Inspected[]): void {
+    for (const { definition, fields } of inspected) this.latest[definition.id] = fields;
   }
 
   /** 覚えた定義がある agent の、狭める欄と変わらない欄を覚え直す。覚え直した欄があれば true */
@@ -351,6 +372,7 @@ export class DefinitionGate {
       await this.tell(id, `${this.deps.labels[id]}の定義の変更は許されましたが、定義を読み直せなかったので効かせていません（${errorText(error)}）。前の値のまま動き、次に立ち上がったときにもう一度尋ねます。`);
       return { kind: "failed" };
     }
+    this.observe([current]);
     if (fieldsHash(current.fields) !== hash) {
       this.deps.warn("agent definition changed after the owner was asked; the approval does not cover the new content", { id });
       await this.tell(id, `${this.label(current.definition)}の定義が、カードを出したあとに変わっていたので（チャンネルの引き当ての結果が変わった場合を含む）、許しは新しい中身には及ばず、効かせていません。広げる変更が残っていれば、新しい中身でカードを出し直します。`);

@@ -145,6 +145,39 @@ describe("覚えた定義が無いとき", () => {
     expect(warnings.some((message) => message.includes("unreadable"))).toBe(true);
     expect(await readFile(`${storePath}.corrupt`, "utf8")).toBe("{ broken");
   });
+
+  it("定義が既定より狭ければ、カードが通る前から定義の狭い値が効く", async () => {
+    const narrow = { ...DEVELOPER, tools: { banto: [], disallow: ["WebFetch"] }, repos: ["example-org/base"] };
+    const { deps } = setup({ definitions: { developer: narrow }, outcome: { kind: "expired" } });
+
+    const gate = await DefinitionGate.open(deps);
+
+    expect(gate.effective("developer")).toEqual({ tools: { banto: [], disallow: ["WebFetch"] }, repos: ["example-org/base"] });
+    expect(gate.allowsRepo("developer", "example-org", "other")).toBe(false);
+  });
+
+  it("初回のカードを拒んだあとも、定義の狭い値が効き、既定の広い値には戻らない", async () => {
+    const mixed = { ...DEVELOPER, tools: { banto: [], disallow: [] }, repos: ["example-org/*"], skills: ["lint"] };
+    const { deps, asked } = setup({ definitions: { developer: mixed }, outcome: { kind: "deny", by: "OWNER" } });
+
+    const gate = await DefinitionGate.open(deps);
+    await gate.review();
+
+    expect(asked.some((card) => card.id === "developer")).toBe(true);
+    expect(gate.effective("developer")).toEqual({ tools: { banto: [], disallow: [] }, repos: ["example-org/*"] });
+    expect(gate.allowsRepo("developer", "another-org", "base")).toBe(false);
+  });
+
+  it("記録が壊れても、定義の狭い値より広くはならない", async () => {
+    await writeFile(storePath, "{ broken");
+    const narrow = { ...DEVELOPER, repos: ["example-org/base"] };
+    const { deps } = setup({ definitions: { developer: narrow }, outcome: { kind: "expired" } });
+
+    const gate = await DefinitionGate.open(deps);
+    await gate.review();
+
+    expect(gate.effective("developer").repos).toEqual(["example-org/base"]);
+  });
 });
 
 describe("覚えた定義から変わったとき", () => {

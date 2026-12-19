@@ -9,6 +9,7 @@ export type RunPlan =
   | { kind: "ask-target"; reason: "missing" | "invalid" }
   | { kind: "refuse-org"; org: string }
   | { kind: "refuse-repo"; org: string; repo: string }
+  | { kind: "refuse-unknown-repo" }
   | { kind: "ignore"; reason: "unknown-thread" };
 
 /** 手代を動かすときに渡す、どのセッションをどこで動かすか。 */
@@ -41,7 +42,11 @@ export function planRun(message: WorkerMessage, { sessions, newSessionId, allowe
   // 対応の無いスレッドで新しいセッションを始めない理由: banto を通さず始まったスレッドの途中から
   // 文脈の無いセッションが動き出すと、主人の意図と違う仕事を進めてしまうため。
   if (session === undefined) return { kind: "ignore", reason: "unknown-thread" };
-  const target = allowsRepo === undefined ? undefined : sessionTarget?.(session);
-  if (target !== undefined && allowsRepo?.(target) === false) return { kind: "refuse-repo", org: target.org, repo: target.repo };
+  if (allowsRepo !== undefined) {
+    const target = sessionTarget?.(session);
+    // 分からなければ断る理由: repos を確かめずに動かすと、主人が repos から外したリポジトリでも動いてしまうため
+    if (target === undefined) return { kind: "refuse-unknown-repo" };
+    if (!allowsRepo(target)) return { kind: "refuse-repo", org: target.org, repo: target.repo };
+  }
   return { kind: "resume", session, prompt: message.text };
 }

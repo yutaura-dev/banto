@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { AgentDefinition } from "../src/agent-definition";
-import { inspectDefinition, planChanges, reachableDelegators, repoAllowed, widens, type ChannelLookup, type LineContext } from "../src/agent-definition-policy";
+import { inspectDefinition, narrowerRepos, planChanges, reachableDelegators, repoAllowed, widens, type ChannelLookup, type LineContext } from "../src/agent-definition-policy";
 
 const PERSONA = { name: "作り物の将", iconEmoji: ":fake-general:", character: "落ち着いて話す。" };
 
@@ -192,6 +192,14 @@ describe("repoAllowed", () => {
     expect(repoAllowed(["example-org/tool"], "example-org", "TOOL")).toBe(true);
     expect(repoAllowed(["example-org/tool"], "example-org", "other")).toBe(false);
     expect(repoAllowed([], "example-org", "tool")).toBe(false);
+  });
+});
+
+describe("narrowerRepos", () => {
+  it("両方がともに許すリポジトリだけを許す形を返す", () => {
+    expect(narrowerRepos(["*"], ["example-org/*"])).toEqual(["example-org/*"]);
+    expect(narrowerRepos(["example-org/*"], ["example-org/base", "other-org/*"])).toEqual(["example-org/base"]);
+    expect(narrowerRepos(["example-org/base"], [])).toEqual([]);
   });
 });
 

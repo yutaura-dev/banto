@@ -49,6 +49,16 @@ describe("planRun", () => {
     expect(plan).toEqual({ kind: "refuse-repo", org: "some-org", repo: "some-repo" });
   });
 
+  it("スレッドへの返信で、作業場所の形からリポジトリが分からなければ、repos を確かめられないので断る", () => {
+    const plan = planRun(message({ startsThread: false, text: "続けて" }), {
+      ...deps({ "thread-1": SESSION }),
+      allowsRepo: () => true,
+      sessionTarget: () => undefined,
+    });
+
+    expect(plan).toEqual({ kind: "refuse-unknown-repo" });
+  });
+
   it("スレッドへの返信で、作業場所のリポジトリが repos に入っていれば再開する", () => {
     const plan = planRun(message({ startsThread: false, text: "続けて" }), {
       ...deps({ "thread-1": SESSION }),

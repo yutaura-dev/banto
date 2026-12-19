@@ -487,7 +487,7 @@ const router = new WorkerRouter({
   trustedAuthorIds,
   allowedOrgs: config.allowedOrgs,
   allowsRepo: (target) => definitionGate.allowsRepo("developer", target.org, target.repo),
-  // 作業場所は <worktreesRoot>/<org>/<repo>/<セッション ID>（src/worker/workspace.ts）。形が違えば引けないとして、今までどおり再開する
+  // 作業場所は <worktreesRoot>/<org>/<repo>/<セッション ID>（src/worker/workspace.ts）。形が違えば引けないとして、repos を確かめられないので再開しない
   sessionTarget: (session) => {
     const [org, repo, id, ...rest] = relative(config.worktreesRoot, session.cwd).split(sep);
     return org === undefined || repo === undefined || id === undefined || rest.length > 0 || org === ".." ? undefined : { org, repo };
