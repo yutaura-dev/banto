@@ -259,6 +259,21 @@ describe("findSecretEnvFiles", () => {
     await expect(findSecretEnvFiles([root], readDirectory)).rejects.toThrow("ENAMETOOLONG");
   });
 
+  it("読めないディレクトリが別の根の祖先なら、その根を隠すことになるので投げる", async () => {
+    await mkdir(join(root, "a", "b"), { recursive: true });
+    const readDirectory = failingFor(join(root, "a"), "EACCES");
+
+    await expect(findSecretEnvFiles([root, join(root, "a", "b")], readDirectory)).rejects.toThrow(join(root, "a"));
+  });
+
+  it("パスが長すぎて一つ上を隠すとき、それが別の根の祖先なら投げる", async () => {
+    await mkdir(join(root, "a", "b"), { recursive: true });
+    await mkdir(join(root, "a", "c"));
+    const readDirectory = failingFor(join(root, "a", "c"), "ENAMETOOLONG");
+
+    await expect(findSecretEnvFiles([root, join(root, "a", "b")], readDirectory)).rejects.toThrow("ENAMETOOLONG");
+  });
+
   it.each(["EMFILE", "ENFILE", "ENOMEM", "EAGAIN", "EINTR"])("一時の失敗（%s）で読めないディレクトリがあれば投げる", async (code) => {
     await mkdir(join(root, "busy"));
     const readDirectory = failingFor(join(root, "busy"), code);

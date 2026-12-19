@@ -180,8 +180,9 @@ const readDirectoryEntries: ReadDirectory = (dir) => readdir(dir, { withFileType
  *   投げない理由: 待っても直らず、1 つあるだけで番頭も全部の手代も、主人が手で直すまで動けなくなるため。手代は自分の worktree に
  *   深い入れ子を作れ、そこは番頭の走査の根の下にもある。ごと隠してよい理由: 読めないので手代の仕事には使えず、x だけ許されていて
  *   名前を当てれば開ける形でも隠れるため。パスが長すぎるものは、そのパスを sandbox に渡せないので一つ上を隠す
- * - 根が読めないときは投げる。根を denyRead に入れて続けない理由: 根は手代の worktree や読ませる場所そのもの（allowRead と同じパス）で、
- *   どちらが勝つかが sandbox の実装次第になり、隠れる保証が無いため
+ * - 根が読めないとき、隠すことになるディレクトリが根そのものか根の祖先のときは投げる。それを denyRead に入れて続けない理由: 根は
+ *   手代の worktree や読ませる場所そのもの（allowRead と同じパス）で、その祖先を deny すると、どちらが勝つかが sandbox の実装次第になり、
+ *   隠れる保証が無いうえ、deny が勝てば主人の承認した読ませる場所が知らせなく読めなくなるため
  */
 export async function findSecretEnvFiles(roots: string[], readDirectory: ReadDirectory = readDirectoryEntries): Promise<string[]> {
   const found = new Set<string>();
@@ -197,7 +198,7 @@ export async function findSecretEnvFiles(roots: string[], readDirectory: ReadDir
       // 根がファイルのときも飛ばす理由: 主人の足す読ませる場所はファイルのこともあり、その下に探すものが無いため
       if (isRoot && code === "ENOTDIR") return;
       const hidden = isRoot ? undefined : unreadableDirectoryToHide(dir, code);
-      if (hidden !== undefined && !rootDirs.has(hidden)) {
+      if (hidden !== undefined && ![...rootDirs].some((root) => isSameOrAncestor(hidden, root))) {
         found.add(hidden);
         return;
       }
@@ -217,6 +218,10 @@ export async function findSecretEnvFiles(roots: string[], readDirectory: ReadDir
 function unreadableDirectoryToHide(dir: string, code: string | undefined): string | undefined {
   if (code === undefined || TRANSIENT_ERROR_CODES.has(code)) return undefined;
   return code === "ENAMETOOLONG" ? dirname(dir) : dir;
+}
+
+function isSameOrAncestor(dir: string, path: string): boolean {
+  return path === dir || path.startsWith(`${dir}/`);
 }
 
 function concurrencyLimiter(limit: number): <T>(task: () => Promise<T>) => Promise<T> {
