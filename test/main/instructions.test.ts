@@ -296,4 +296,9 @@ describe("チーフの役割の文", () => {
     expect(MAIN_INSTRUCTIONS).toContain("restored-previous");
     expect(MAIN_INSTRUCTIONS).toContain("set-aside");
   });
+
+  it("前の中身に戻って読ませる場所・つなげる先が戻ったときは、主人に確かめてもらうよう書いている", () => {
+    expect(MAIN_INSTRUCTIONS).toContain('reverted="…" widened="…"');
+    expect(MAIN_INSTRUCTIONS).toContain("widened に鍵があるとき");
+  });
 });

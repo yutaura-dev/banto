@@ -322,6 +322,34 @@ describe("起動のときに設定のファイルを読む", () => {
     expect(await readFile(`${path}.rejected`, "utf8")).toBe("BANTO_UNKNOWN=1\n");
   });
 
+  it("前の中身に戻したときは、退避したファイルと値が違う鍵を、値を入れずに知らせる", async () => {
+    await writeFile(path, "BANTO_WORKER_REVIEW=broken\nBANTO_WORKER_BASH_SANDBOX_DOMAINS=a.example.com\nBANTO_WORKER_MAX_CONCURRENCY=3\n");
+    await writeFile(`${path}.prev`, "BANTO_WORKER_REVIEW=off\nBANTO_WORKER_BASH_SANDBOX_DOMAINS=a.example.com,b.example.com\nBANTO_WORKER_MAX_CONCURRENCY=3\n");
+
+    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept });
+
+    expect(loaded.recovery?.kind).toBe("restored-previous");
+    expect(loaded.recovery?.revertedKeys).toEqual(["BANTO_WORKER_BASH_SANDBOX_DOMAINS", "BANTO_WORKER_REVIEW"]);
+    const message = settingsRecoveryOwnerMessage(loaded.recovery!);
+    expect(message).toContain("BANTO_WORKER_BASH_SANDBOX_DOMAINS");
+    expect(message).toContain("広がっている");
+    expect(message).not.toContain("b.example.com");
+    const notice = settingsRecoveryNotice(loaded.recovery!);
+    expect(notice).toContain('reverted="BANTO_WORKER_BASH_SANDBOX_DOMAINS,BANTO_WORKER_REVIEW"');
+    expect(notice).toContain('widened="BANTO_WORKER_BASH_SANDBOX_DOMAINS"');
+    expect(notice).not.toContain("b.example.com");
+  });
+
+  it("前の中身に戻した鍵の知らせは、次に立ち上がったときも残る", async () => {
+    await writeFile(path, "BANTO_WORKER_REVIEW=broken\n");
+    await writeFile(`${path}.prev`, "BANTO_WORKER_REVIEW=off\nBANTO_WORKER_BASH_SANDBOX_READ_PATHS=/home/someone/docs\n");
+    await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept });
+
+    const again = await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept });
+
+    expect(again.recovery?.revertedKeys).toEqual(["BANTO_WORKER_BASH_SANDBOX_READ_PATHS", "BANTO_WORKER_REVIEW"]);
+  });
+
   it("壊れていて前の中身も使えなければ、退避して env だけで起動を続ける", async () => {
     await writeFile(path, "壊れた行\n");
     const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept });

@@ -121,7 +121,7 @@ const { settings: fileSettings, recovery: settingsRecovery } = await loadSetting
   validateBaseline: () => void loadWorkerConfig(baselineEnv),
   validate: (settingsEnv) => void loadWorkerConfig({ ...baselineEnv, ...settingsEnv }),
 });
-if (settingsRecovery !== undefined) console.error("settings file rejected at startup", { kind: settingsRecovery.kind, rejected: settingsRecovery.rejectedPath, reason: settingsRecovery.reason });
+if (settingsRecovery !== undefined) console.error("settings file rejected at startup", { kind: settingsRecovery.kind, rejected: settingsRecovery.rejectedPath, reason: settingsRecovery.reason, revertedKeys: settingsRecovery.revertedKeys ?? [] });
 const overridden = overriddenKeys(baselineEnv, fileSettings);
 if (overridden.length > 0) console.log("settings file overrides env", { keys: overridden, path: settingsPath });
 const config = loadWorkerConfig(applySettings(baselineEnv, fileSettings));

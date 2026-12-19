@@ -218,6 +218,8 @@ export type SettingsRecovery = {
   /** 退避した壊れたファイル */
   rejectedPath: string;
   reason: string;
+  /** restored-previous のとき、退避したファイルと前の中身で値が違う鍵。値は持たない */
+  revertedKeys?: SettingKey[];
 };
 
 export type LoadedSettings = { settings: Settings; recovery?: SettingsRecovery };
@@ -265,7 +267,9 @@ export async function loadSettingsAtStartup({
   const rejectedPath = `${path}.rejected`;
   const previous = await readOptional(`${path}.prev`);
   const fallback = previous === undefined ? undefined : tryLoad(previous, policy, validate);
-  const recovery: SettingsRecovery = { kind: fallback?.ok ? "restored-previous" : "set-aside", rejectedPath, reason: tried.reason };
+  const recovery: SettingsRecovery = fallback?.ok && previous !== undefined
+    ? { kind: "restored-previous", rejectedPath, reason: tried.reason, revertedKeys: keysWithDifferentLines(current, previous) }
+    : { kind: "set-aside", rejectedPath, reason: tried.reason };
   // 退避より先に記録する理由: 退避や戻しの途中で落ちても、次の起動で知らせと戻しをやり直せるようにするため
   await writeFileAtomically(recordPath, JSON.stringify(recovery));
   await rename(path, rejectedPath);
@@ -291,12 +295,32 @@ async function readRecovery(recordPath: string): Promise<SettingsRecovery | unde
   try {
     const parsed = JSON.parse(content) as Partial<SettingsRecovery>;
     if ((parsed.kind === "restored-previous" || parsed.kind === "set-aside") && typeof parsed.rejectedPath === "string" && typeof parsed.reason === "string") {
-      return { kind: parsed.kind, rejectedPath: parsed.rejectedPath, reason: parsed.reason };
+      const revertedKeys = Array.isArray(parsed.revertedKeys) ? parsed.revertedKeys.filter((key): key is SettingKey => (SETTING_KEYS as readonly string[]).includes(key)) : undefined;
+      return { kind: parsed.kind, rejectedPath: parsed.rejectedPath, reason: parsed.reason, ...(revertedKeys === undefined ? {} : { revertedKeys }) };
     }
   } catch {
     // 壊れた記録も、退避したことだけは知らせる
   }
   return { kind: "set-aside", rejectedPath: "", reason: "退避の記録が壊れていました" };
+}
+
+/**
+ * 退避したファイルと前の中身で、値の違う許可リストの鍵を返す。
+ * 退避したファイルは parseSettingsFile を通らないことがあるので、KEY=値 の行だけを緩く拾って比べる。
+ * 鍵だけを返す理由: 戻ったことで広がった読ませる場所・つなげる先を主人が確かめられるように、ただし値は知らせに写さないため
+ */
+function keysWithDifferentLines(rejected: string, previous: string): SettingKey[] {
+  const loose = (content: string) => {
+    const values = new Map<string, string>();
+    for (const line of content.split("\n")) {
+      const match = /^\s*([A-Z0-9_]+)\s*=(.*)$/.exec(line);
+      if (match) values.set(match[1]!, match[2]!.trim());
+    }
+    return values;
+  };
+  const before = loose(rejected);
+  const after = loose(previous);
+  return SETTING_KEYS.filter((key) => before.get(key) !== after.get(key)).sort();
 }
 
 function tryLoad(content: string, policy: SettingsPolicy, validate: StartupValidate): { ok: true; settings: Settings } | { ok: false; reason: string } {
@@ -316,12 +340,28 @@ export function settingsRecoveryOwnerMessage(recovery: SettingsRecovery): string
       ? "change_settings で書く前の中身に戻して動いています"
       : "設定のファイル無し（env ファイルと既定の値だけ）で動いています";
   const where = recovery.rejectedPath === "" ? "" : `壊れたファイルは ${recovery.rejectedPath} に退避しました。`;
-  return `⚠️ banto の設定のファイルが読めないか、その設定では立ち上がれなかったので、${what}。${where}\n理由: ${recovery.reason.replaceAll("`", "'")}`;
+  return `⚠️ banto の設定のファイルが読めないか、その設定では立ち上がれなかったので、${what}。${where}\n理由: ${recovery.reason.replaceAll("`", "'")}${revertedKeysMessage(recovery)}`;
+}
+
+function revertedKeysMessage(recovery: SettingsRecovery): string {
+  const reverted = recovery.revertedKeys ?? [];
+  if (reverted.length === 0) return "";
+  const widened = widenedKeys(recovery);
+  const warning =
+    widened.length === 0
+      ? ""
+      : `\n${widened.join(", ")} は、担当に読ませる場所・つなげる先です。外したはずの場所が戻って、広がっている場合があります。mcp__banto__settings で確かめ、要らなければ change_settings で外し直してください。`;
+  return `\n前の値に戻った鍵: ${reverted.join(", ")}${warning}`;
+}
+
+function widenedKeys(recovery: SettingsRecovery): SettingKey[] {
+  return (recovery.revertedKeys ?? []).filter((key) => LIST_SETTING_KEYS.has(key));
 }
 
 /** チーフに渡す知らせ。理由は parseSettingsFile と loadWorkerConfig の文で、値は入れていない */
 export function settingsRecoveryNotice(recovery: SettingsRecovery): string {
-  return `<settings-recovered kind="${recovery.kind}" rejected="${escapeAttribute(recovery.rejectedPath)}">${escapeAttribute(recovery.reason)}</settings-recovered>`;
+  const reverted = recovery.revertedKeys === undefined ? "" : ` reverted="${recovery.revertedKeys.join(",")}" widened="${widenedKeys(recovery).join(",")}"`;
+  return `<settings-recovered kind="${recovery.kind}" rejected="${escapeAttribute(recovery.rejectedPath)}"${reverted}>${escapeAttribute(recovery.reason)}</settings-recovered>`;
 }
 
 async function readOptional(path: string): Promise<string | undefined> {

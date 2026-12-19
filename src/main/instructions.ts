@@ -89,10 +89,12 @@ banto の設定を mcp__banto__change_settings で書き換え、banto が立ち
 
 banto が立ち上がるときに、設定のファイルが読めなかったり、その設定では立ち上がれなかったりしたときは、次の形で知らせが届きます。
 
-<settings-recovered kind="restored-previous|set-aside" rejected="…">理由</settings-recovered>
+<settings-recovered kind="restored-previous|set-aside" rejected="…" reverted="…" widened="…">理由</settings-recovered>
 
 - banto は壊れた設定のファイルを rejected のパスに退避して、起動を続けています。restored-previous は change_settings で書く前の中身に戻したこと、set-aside は戻せる中身が無く、設定のファイル無し（env ファイルと既定の値だけ）で動いていることです
 - これを受けたら、すぐ #main で主人に、何が起きたかと理由を伝えてください。主人が承認した設定が効いていない状態です。直すには、主人が退避したファイルを見て直すか、あなたが mcp__banto__change_settings で改めて主人に尋ねてください
+- reverted は、前の中身に戻ったことで値の変わった鍵です（restored-previous のときだけ付きます）。主人に鍵の名前を伝えてください
+- widened に鍵があるときは、担当に読ませる場所やつなげる先が、主人が外す前の値に戻っている場合があります。mcp__banto__settings で今の値を見て主人に伝え、要らないものは mcp__banto__change_settings で外し直すか、主人に尋ねてください
 
 ## 返事のしかた
 
