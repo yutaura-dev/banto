@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -160,6 +160,8 @@ describe("createProjectConfigGuard", () => {
 
     const result = await check(cwd);
     expect(result.ok ? "" : result.error).toContain(".claude/settings.json");
+    // 手代が触っていない設定が古いだけなので、既定のブランチを取り込めば続けられると伝える
+    expect(result.ok ? "" : result.error).toContain("既定のブランチを取り込");
   });
 
   it("設定のファイルの実行の権限が既定のブランチと違えば止める", async () => {
@@ -197,6 +199,82 @@ describe("createProjectConfigGuard", () => {
     expect(result.ok ? "" : result.error).toContain(".claude/settings.json");
   });
 
+  it("CLAUDE.md の symlink の途中の symlink も、一段ずつ比べる", async () => {
+    await rm(join(seed, "CLAUDE.md"));
+    await symlink("AGENTS.md", join(seed, "CLAUDE.md"));
+    await pushToDefault({ "AGENTS.md": "# 本当の指示\n", "docs/other.md": "# 本当の指示\n" });
+    const cwd = await worktreeFrom("origin/main");
+    await rm(join(cwd, "AGENTS.md"));
+    await symlink("docs/other.md", join(cwd, "AGENTS.md"));
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain("AGENTS.md");
+  });
+
+  it("ほかの場所と hardlink でつながった設定のファイルは、中身が同じでも止める", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    const elsewhere = join(base, "elsewhere-settings.json");
+    await writeFile(elsewhere, SETTINGS);
+    await rm(join(cwd, ".claude/settings.json"));
+    await link(elsewhere, join(cwd, ".claude/settings.json"));
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain(".claude/settings.json");
+  });
+
+  it(". で始まるディレクトリの下の CLAUDE.md も比べる", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    await put(cwd, ".github/CLAUDE.md", "# 足した指示\n");
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain(".github/CLAUDE.md");
+  });
+
+  it("作業場所の外のディレクトリを指す symlink があれば止める", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    const outside = join(base, "outside-dir");
+    await put(outside, "CLAUDE.md", "# 外の指示\n");
+    await symlink(outside, join(cwd, "pkg"));
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain("pkg");
+  });
+
+  it("GitHub の既定のブランチが最初に確かめたときのブランチから変わったら、起動しない", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    const check = guard();
+    expect(await check(cwd)).toEqual({ ok: true });
+
+    await plainGit(seed, "push", "--quiet", "origin", "HEAD:refs/heads/other");
+    await plainGit(origin, "symbolic-ref", "HEAD", "refs/heads/other");
+
+    const result = await check(cwd);
+    expect(result.ok).toBe(false);
+    expect(result.ok ? "" : result.error).toContain("other");
+  });
+
+  it("前の取得が残した lock が mirror にあっても、作り直して確かめる", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    const check = guard();
+    expect(await check(cwd)).toEqual({ ok: true });
+    await writeFile(join(mirrorsRoot, "o", "r.git", "shallow.lock"), "");
+    await pushToDefault({ "src/b.ts": "export {};\n" });
+
+    expect(await check(cwd)).toEqual({ ok: true });
+  });
+
+  it("同じリポジトリの作業場所を同時に確かめても、どちらも確かめられる", async () => {
+    const first = await worktreeFrom("origin/main", "t1");
+    const second = await worktreeFrom("origin/main", "t2");
+    const check = guard();
+
+    expect(await Promise.all([check(first), check(second)])).toEqual([{ ok: true }, { ok: true }]);
+  });
+
   it("読まれない .claude/settings.local.json と、node_modules の下の CLAUDE.md は比べない", async () => {
     const cwd = await worktreeFrom("origin/main");
     await put(cwd, ".claude/settings.local.json", "{}\n");
@@ -221,14 +299,14 @@ describe("createProjectConfigGuard", () => {
 });
 
 describe("isProjectConfigPath", () => {
-  it.each([".claude/settings.json", ".claude/hooks/a.sh", ".claude/skills/x/SKILL.md", ".mcp.json", "CLAUDE.md", "CLAUDE.local.md", "packages/web/CLAUDE.md", "packages/web/.claude/skills/y/SKILL.md"])(
+  it.each([".claude/settings.json", ".claude/hooks/a.sh", ".claude/skills/x/SKILL.md", ".mcp.json", "CLAUDE.md", "CLAUDE.local.md", "packages/web/CLAUDE.md", "packages/web/.claude/skills/y/SKILL.md", ".github/CLAUDE.md"])(
     "%s は Claude Code が読むプロジェクト設定として比べる",
     (path) => {
       expect(isProjectConfigPath(path)).toBe(true);
     },
   );
 
-  it.each([".claude/settings.local.json", "src/a.ts", "packages/web/.mcp.json", "node_modules/pkg/CLAUDE.md", ".github/CLAUDE.md"])("%s は比べない", (path) => {
+  it.each([".claude/settings.local.json", "src/a.ts", "packages/web/.mcp.json", "node_modules/pkg/CLAUDE.md", ".git/CLAUDE.md"])("%s は比べない", (path) => {
     expect(isProjectConfigPath(path)).toBe(false);
   });
 });

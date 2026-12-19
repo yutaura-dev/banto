@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { chmod, lstat, mkdir, readdir, readFile, readlink, realpath, stat } from "node:fs/promises";
-import { isAbsolute, join, relative } from "node:path";
-import { bareRepo, LOCAL_GIT_TIMEOUT_MS, NETWORK_GIT_TIMEOUT_MS, type Git } from "../git";
+import { chmod, lstat, mkdir, readdir, readFile, readlink, realpath, rename, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { bareRepo, LOCAL_GIT_TIMEOUT_MS, type Git } from "../git";
 import { errorMessage } from "./error-message";
+import { GH_TIMEOUT_MS } from "./pull-request";
 import { brokenMirrorReason, createMirror, githubOriginUrl, MISSING_MIRROR, onReviewMirror, removeAbandonedCreations, removeInterruptedFetchLeftovers } from "./review-mirror";
 
 /**
@@ -19,7 +20,15 @@ export type ProjectConfigGuardOptions = {
   target: (cwd: string) => { org: string; repo: string } | undefined;
   /** テストで GitHub の代わりを名指すための口 */
   originUrl?: (owner: string, name: string) => string;
+  /** 作業場所の走査の期限。既定は WALK_TIMEOUT_MS */
+  walkTimeoutMs?: number;
 };
+
+/**
+ * 作業場所の走査の期限。
+ * 期限を付ける理由: 走査は同時に動ける手代の枠を握ったまま走るので、大きな作業場所で長引くと、ほかのスレッドの手代も待たせるため
+ */
+export const WALK_TIMEOUT_MS = 60 * 1000;
 
 /** git の木の 1 つの項目。mode は git の mode（100644・100755・120000 など）、oid は blob の SHA */
 type Entry = { mode: string; oid: string };
@@ -31,13 +40,14 @@ const UNSUPPORTED_MODE = "unsupported";
 // 長い一覧でスレッドを埋めないための上限
 const SHOWN_PATHS = 10;
 const REPO_SEGMENT = /^[A-Za-z0-9_.-]+$/;
+const BRANCH_NAME = /^[A-Za-z0-9._/-]+$/;
 
 /**
  * Claude Code がプロジェクト設定として読むパスか。リポジトリの根からの / 区切りの相対パスで渡す。
  * .claude/ はまるごと比べる理由: hooks・skills・agents・commands・rules など、読むものは Claude Code の版で増えていくため。
  * settings.local.json を外す理由: 手代のセッションは local を読まず（agent.ts の settingSources）、.worktreeinclude で写されうるため。
- * node_modules と、.claude のほかの . で始まるディレクトリの下を外す理由: 依存や道具の中身で、セッションを始めるときには読まれず、
- * 含めると依存を入れただけで既定のブランチと違ってしまうため
+ * .claude の外の node_modules の下を外す理由: 依存の中身で、含めると依存を入れただけで既定のブランチと違ってしまうため。
+ * . で始まるディレクトリ（.github など）は外さない。追跡されていて、その下のファイルに触れたときに CLAUDE.md が読まれうるため
  */
 export function isProjectConfigPath(path: string): boolean {
   const parts = path.split("/");
@@ -51,7 +61,7 @@ export function isProjectConfigPath(path: string): boolean {
 }
 
 function skippedDirectory(name: string): boolean {
-  return name === "node_modules" || (name.startsWith(".") && name !== ".claude");
+  return name === "node_modules" || name === ".git";
 }
 
 /**
@@ -65,33 +75,57 @@ export function createProjectConfigGuard(options: ProjectConfigGuardOptions): (c
     const target = options.target(cwd);
     if (target === undefined) return { ok: false, error: `${cwd} は worktree の置き場所の中にないため、プロジェクト設定を確かめられませんでした` };
     const name = `${target.org}/${target.repo}`;
-    let trusted: Map<string, Entry>;
+    const startedAt = Date.now();
+    const log = (result: string, fields: Record<string, unknown> = {}) =>
+      console.log("project config checked", { repo: name, cwd, result, elapsedMs: Date.now() - startedAt, ...fields });
+    let trusted: TrustedTree;
     try {
-      const { mirror, commit } = await syncDefaultBranch(options, target.org, target.repo);
-      trusted = await listTree(options.git, mirror, commit);
+      trusted = await trustedDefaultTree(options, target.org, target.repo);
     } catch (error) {
+      log("unverified", { reason: errorMessage(error) });
       // 確かめられないまま起動しない理由: 確かめていない設定を読み込ませることになるため
-      return { ok: false, error: `${name} の既定のブランチを取れず、プロジェクト設定を確かめられなかったので、手代を起動しませんでした: ${errorMessage(error)}` };
+      const reason = error instanceof DefaultBranchChangedError ? error.message : `既定のブランチを取れませんでした: ${errorMessage(error)}`;
+      return { ok: false, error: `${name} のプロジェクト設定を確かめられなかったので、手代を起動しませんでした。${reason}` };
     }
-    const differing = diffProjectConfig(trusted, await readWorktreeConfig(cwd));
+    let differing: Difference[];
+    try {
+      differing = diffProjectConfig(trusted.entries, await readWorktreeConfig(cwd, Date.now() + (options.walkTimeoutMs ?? WALK_TIMEOUT_MS)));
+    } catch (error) {
+      log("unverified", { commit: trusted.commit, reason: errorMessage(error) });
+      return { ok: false, error: `作業場所のプロジェクト設定を読み切れなかったので、手代を起動しませんでした: ${errorMessage(error)}` };
+    }
+    // パスをログに出さない理由: 手代が決められる文字列で、数だけで足りるため
+    log(differing.length === 0 ? "matched" : "differs", { commit: trusted.commit, differing: differing.length });
     if (differing.length === 0) return { ok: true };
-    return { ok: false, error: mismatchMessage(name, differing) };
+    return { ok: false, error: mismatchMessage(name, trusted, differing) };
   };
 }
 
-function mismatchMessage(name: string, differing: string[]): string {
+/** 違い。worktree-only は作業場所にだけある、default-only は既定のブランチにだけある、changed は両方にあって種類か中身が違う */
+type Difference = { path: string; kind: "worktree-only" | "default-only" | "changed" };
+
+const DIFFERENCE_LABEL: Record<Difference["kind"], string> = { "worktree-only": "作業場所にだけある", "default-only": "既定のブランチにだけある", changed: "中身が違う" };
+
+/** GitHub の既定のブランチが、最初に確かめたときのブランチから変わった */
+class DefaultBranchChangedError extends Error {}
+
+function mismatchMessage(name: string, trusted: TrustedTree, differing: Difference[]): string {
   // JSON の文字列にする理由: パスは手代が決められ、改行や記号でスレッドや番頭への文を崩しうるため
-  const shown = differing.slice(0, SHOWN_PATHS).map((path) => JSON.stringify(path));
+  const shown = differing.slice(0, SHOWN_PATHS).map(({ path, kind }) => `${JSON.stringify(path)}（${DIFFERENCE_LABEL[kind]}）`);
   const rest = differing.length > SHOWN_PATHS ? `（ほか ${differing.length - SHOWN_PATHS} 件）` : "";
   return (
-    `作業場所のプロジェクト設定（.claude/、.mcp.json、CLAUDE.md など）が ${name} の既定のブランチの版と違うため、読み込ませずに手代の起動を止めました。` +
+    `作業場所のプロジェクト設定（.claude/、.mcp.json、CLAUDE.md など）が ${name} の既定のブランチ（${trusted.branch} の ${trusted.commit.slice(0, 7)}）の版と違うため、読み込ませずに手代の起動を止めました。` +
     `違うパス: ${shown.join(", ")}${rest}。` +
-    "設定の変更を既定のブランチに入れる（PR をマージする）か、作業場所のその設定を既定のブランチの版に戻してから、もう一度送ってください。"
+    "手代が設定を変えたのなら、その PR をマージしてから続けてください。既定のブランチで設定が変わったのなら、作業場所のブランチに既定のブランチを取り込んで（merge か rebase）から続けてください。" +
+    "どちらでもないファイル（依存や道具が置いたものなど）なら、作業場所から消してから、もう一度送ってください。"
   );
 }
 
-/** 既定のブランチの先頭を banto 専用の bare clone に取り、そのコミットの SHA を返す */
-async function syncDefaultBranch(options: ProjectConfigGuardOptions, org: string, repo: string): Promise<{ mirror: string; commit: string }> {
+/** 比べる元。branch は GitHub の既定のブランチの名前、commit はその先頭、entries はその木の全部の項目 */
+type TrustedTree = { branch: string; commit: string; entries: Map<string, Entry> };
+
+/** 既定のブランチの先頭を banto 専用の bare clone に取り、その木を返す */
+async function trustedDefaultTree(options: ProjectConfigGuardOptions, org: string, repo: string): Promise<TrustedTree> {
   // 名前を確かめる理由: org と repo で state の下の場所を組み立てるので、.. などで外へ出さないため
   for (const segment of [org, repo]) {
     if (!REPO_SEGMENT.test(segment) || segment.startsWith(".")) throw new Error(`リポジトリの名前の形を読めませんでした: ${org}/${repo}`);
@@ -99,34 +133,86 @@ async function syncDefaultBranch(options: ProjectConfigGuardOptions, org: string
   const mirror = join(options.root, org, `${repo}.git`);
   // origin の URL を主人の checkout の remote から読まない理由: 依頼の org と repo から組み立てれば、手代が触れうる場所の値に頼らずに済むため
   const url = (options.originUrl ?? githubOriginUrl)(org, repo);
-  const git = options.git;
-  const local = { cwd: mirror, repo: bareRepo(mirror), timeout: LOCAL_GIT_TIMEOUT_MS };
-  // 同じ mirror への fetch を並べない理由: 並んだ fetch が同じ ref の lock を取り合って、片方の手代の起動が失敗するため
-  const commit = await onReviewMirror(mirror, async () => {
+  // 同じ mirror への取得と読み取りを並べない理由: 並んだ fetch が同じ ref の lock を取り合って片方の手代の起動が失敗し、
+  // 作り直した mirror の上で鎖の外の読み取りが走ると、git が自分で取りに行くため
+  return onReviewMirror(mirror, async () => {
     await mkdir(options.root, { recursive: true, mode: 0o700 });
     await chmod(options.root, 0o700);
-    await removeAbandonedCreations(mirror);
-    const broken = await brokenMirrorReason(mirror, git, local);
-    if (broken === undefined) await git(["config", "remote.origin.url", url], local);
-    else {
-      if (broken !== MISSING_MIRROR) console.warn("config mirror recreated", { mirror, reason: broken });
-      await createMirror(mirror, url, git);
+    try {
+      return await syncAndList(options.git, mirror, url, false);
+    } catch (error) {
+      if (error instanceof DefaultBranchChangedError) throw error;
+      // 1 度だけ作り直してやり直す理由: この mirror は浅く中身も持たないので作り直しは安く、止まった取得が残した lock や
+      // 壊れた shallow で、そのリポジトリの手代がずっと起動できなくなるのを避けるため。一時的なネットワークの失敗もここで取り直す
+      console.warn("config mirror: retrying with a fresh mirror", { mirror, reason: errorMessage(error) });
+      return syncAndList(options.git, mirror, url, true);
     }
-    await removeInterruptedFetchLeftovers(mirror);
-    // HEAD を取る理由: GitHub の既定のブランチの名前を、手代が書ける checkout の refs/remotes/origin/HEAD から引かずに済むため。
-    // --depth=1 と --filter=blob:none にする理由: 比べるのは木に書かれた blob の SHA だけで、履歴も中身も要らないため。
-    // 大きなリポジトリでも、手代を起動するたびに待たせる時間を短くする
-    await git(
-      ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-gc", "--no-auto-maintenance", "--depth=1", "--filter=blob:none", "origin", `+HEAD:${DEFAULT_REF}`],
-      { ...local, timeout: NETWORK_GIT_TIMEOUT_MS },
-    );
-    return (await git(["rev-parse", "--verify", `${DEFAULT_REF}^{commit}`], local)).trim();
   });
-  return { mirror, commit };
 }
 
-async function listTree(git: Git, mirror: string, commit: string): Promise<Map<string, Entry>> {
-  const listing = await git(["ls-tree", "-r", "-z", "--full-tree", commit], { cwd: mirror, repo: bareRepo(mirror), timeout: LOCAL_GIT_TIMEOUT_MS });
+async function syncAndList(git: Git, mirror: string, url: string, fresh: boolean): Promise<TrustedTree> {
+  const local = { cwd: mirror, repo: bareRepo(mirror), timeout: LOCAL_GIT_TIMEOUT_MS };
+  await removeAbandonedCreations(mirror);
+  const broken = fresh ? "作り直す" : await brokenMirrorReason(mirror, git, local);
+  if (broken === undefined) await git(["config", "remote.origin.url", url], local);
+  else {
+    if (broken !== MISSING_MIRROR) console.warn("config mirror recreated", { mirror, reason: broken });
+    await createMirror(mirror, url, git);
+  }
+  await removeInterruptedFetchLeftovers(mirror);
+  const branch = await defaultBranch(git, mirror, local);
+  await checkPinnedBranch(mirror, branch);
+  // 名前を付けて取る理由: 確かめた名前のブランチを取り、名前を確かめたあとで GitHub の HEAD が変わっても、確かめていないブランチを取らないため。
+  // --depth=1 と --filter=blob:none にする理由: 比べるのは木に書かれた blob の SHA だけで、履歴も中身も要らないため。
+  // 大きなリポジトリでも、手代を起動するたびに待たせる時間を短くする
+  await git(
+    ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-gc", "--no-auto-maintenance", "--depth=1", "--filter=blob:none", "origin", `+refs/heads/${branch}:${DEFAULT_REF}`],
+    { ...local, timeout: GH_TIMEOUT_MS },
+  );
+  const commit = (await git(["rev-parse", "--verify", `${DEFAULT_REF}^{commit}`], local)).trim();
+  return { branch, commit, entries: await listTree(git, local, commit) };
+}
+
+// origin/HEAD を見ない理由: 手代が書ける checkout の refs/remotes/origin/HEAD ではなく、GitHub に既定のブランチを尋ねるため
+async function defaultBranch(git: Git, mirror: string, local: Parameters<Git>[1]): Promise<string> {
+  const output = await git(["ls-remote", "--symref", "origin", "HEAD"], { ...local, timeout: GH_TIMEOUT_MS });
+  const branch = /^ref: refs\/heads\/(\S+)\s+HEAD$/m.exec(output)?.[1];
+  if (branch === undefined || !BRANCH_NAME.test(branch) || branch.startsWith("-") || branch.split("/").includes("..")) {
+    throw new Error(`${mirror} の origin の既定のブランチがわかりません`);
+  }
+  return branch;
+}
+
+/**
+ * 既定のブランチの名前を、最初に確かめたときのものに固定する。変わっていれば投げる。
+ * 固定する理由: 既定のブランチの名前は GitHub の設定で変えられ、手代のブランチに向け替えられると、手代の書いた設定を既定のブランチの版として信じてしまうため。
+ * mirror の外に置く理由: mirror を作り直しても固定を失わないため。変わったことが正しいなら、主人がこのファイルを消す
+ */
+async function checkPinnedBranch(mirror: string, branch: string): Promise<void> {
+  const pinFile = `${mirror.replace(/\.git$/, "")}.default-branch`;
+  const pinned = await readFile(pinFile, "utf8").then(
+    (text) => text.trim(),
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    },
+  );
+  if (pinned === undefined) {
+    const writing = `${pinFile}.${process.pid}.tmp`;
+    await writeFile(writing, `${branch}\n`, { mode: 0o600 });
+    await rename(writing, pinFile);
+    return;
+  }
+  if (pinned !== branch) {
+    throw new DefaultBranchChangedError(
+      `GitHub の既定のブランチが、最初に確かめた ${JSON.stringify(pinned)} から ${JSON.stringify(branch)} に変わっています。` +
+        `変えたのが主人なら、${pinFile} を消してから、もう一度送ってください。`,
+    );
+  }
+}
+
+async function listTree(git: Git, local: Parameters<Git>[1], commit: string): Promise<Map<string, Entry>> {
+  const listing = await git(["ls-tree", "-r", "-z", "--full-tree", commit], local);
   const entries = new Map<string, Entry>();
   for (const record of listing.split("\0")) {
     const tab = record.indexOf("\t");
@@ -139,45 +225,83 @@ async function listTree(git: Git, mirror: string, commit: string): Promise<Map<s
 
 /**
  * 作業場所のプロジェクト設定。entries は比べるパスの項目。
- * followed は、設定の symlink が指す作業場所の中のパス。行き先の中身も比べる（CLAUDE.md → AGENTS.md のように、行き先が読まれるため）。
- * escaping は、作業場所の外か作業場所そのものを指す symlink。既定のブランチの版では中身を保証できないので、違うものとして扱う
+ * followed は、設定の symlink が一段ずつ指す作業場所の中のパス。行き先の中身も比べる（CLAUDE.md → AGENTS.md のように、行き先が読まれるため）。
+ * escaping は、作業場所の外か作業場所そのものを指す設定の symlink と、作業場所の外か node_modules・.git の下のディレクトリを指す symlink。
+ * 既定のブランチの版では中身を保証できず、その下の CLAUDE.md が読まれうるので、違うものとして扱う
  */
 type WorktreeConfig = { entries: Map<string, Entry>; followed: Set<string>; escaping: string[] };
 
-async function readWorktreeConfig(cwd: string): Promise<WorktreeConfig> {
+async function readWorktreeConfig(cwd: string, deadline: number): Promise<WorktreeConfig> {
   const root = await realpath(cwd);
   const config: WorktreeConfig = { entries: new Map(), followed: new Set(), escaping: [] };
   const links: string[] = [];
+  const inside = (absolute: string): string | undefined => {
+    const path = relative(root, absolute);
+    return path === "" || path.startsWith("..") || isAbsolute(path) ? undefined : path;
+  };
   const record = async (path: string): Promise<void> => {
     const entry = await entryOf(join(root, path));
     config.entries.set(path, entry);
     if (entry.mode === SYMLINK_MODE) links.push(path);
   };
-  await walk(root, "", false, async (path) => {
-    if (isProjectConfigPath(path)) await record(path);
-  });
+  const visit = async (path: string, isLink: boolean): Promise<void> => {
+    if (isProjectConfigPath(path)) return record(path);
+    if (isLink && (await linksToUnwalkedDirectory(root, path, inside))) config.escaping.push(path);
+  };
+  await walk(root, "", false, visit, deadline);
   for (let link = links.shift(); link !== undefined; link = links.shift()) {
-    const resolved = await realpath(join(root, link)).catch(() => undefined);
+    const hop = await nextHop(root, link);
     // 行き先の無い symlink は、Claude Code も読めないので、symlink そのものだけを比べる
-    if (resolved === undefined) continue;
-    const target = relative(root, resolved);
-    if (target === "" || target.startsWith("..") || isAbsolute(target)) {
+    if (hop === undefined) continue;
+    const target = inside(hop);
+    if (target === undefined) {
       config.escaping.push(link);
       continue;
     }
     if (config.followed.has(target)) continue;
     config.followed.add(target);
-    if ((await stat(resolved)).isDirectory()) await walk(root, target, true, record);
+    const stats = await lstat(hop).catch(() => undefined);
+    if (stats === undefined) continue;
+    if (stats.isDirectory()) await walk(root, target, true, (path) => record(path), deadline);
     else await record(target);
   }
   return config;
 }
 
 /**
- * dir の下のファイルと symlink を、root からの相対パスで visit に渡す。.git は辿らない。symlink の先は辿らない。
- * everything でなければ、.claude の外の node_modules と . で始まるディレクトリも辿らない（isProjectConfigPath と同じ線引き）
+ * symlink の一段先を返す。途中のディレクトリは解決し、最後の名前は解決しない。行き先のディレクトリが無ければ undefined。
+ * 一段ずつにする理由: 最後まで解決すると、途中の symlink（CLAUDE.md → AGENTS.md → 別のファイル）を比べずに飛ばしてしまうため
  */
-async function walk(root: string, dir: string, everything: boolean, visit: (path: string) => Promise<void>, insideClaude = false): Promise<void> {
+async function nextHop(root: string, link: string): Promise<string | undefined> {
+  const absolute = join(root, link);
+  const pointed = resolve(dirname(absolute), await readlink(absolute));
+  const parent = await realpath(dirname(pointed)).catch(() => undefined);
+  return parent === undefined ? undefined : join(parent, basename(pointed));
+}
+
+/** 設定でない symlink が、走査しないディレクトリ（作業場所の外、node_modules や .git の下）を指すか */
+async function linksToUnwalkedDirectory(root: string, link: string, inside: (absolute: string) => string | undefined): Promise<boolean> {
+  const resolved = await realpath(join(root, link)).catch(() => undefined);
+  if (resolved === undefined) return false;
+  const isDirectory = await lstat(resolved).then((stats) => stats.isDirectory(), () => false);
+  if (!isDirectory) return false;
+  const target = inside(resolved);
+  return target === undefined || target.split("/").some(skippedDirectory);
+}
+
+/**
+ * dir の下のファイルと symlink を、root からの相対パスで visit に渡す。.git は辿らない。symlink の先は辿らない。
+ * everything でなければ、.claude の外の node_modules も辿らない（isProjectConfigPath と同じ線引き）。deadline を過ぎたら投げる
+ */
+async function walk(
+  root: string,
+  dir: string,
+  everything: boolean,
+  visit: (path: string, isLink: boolean) => Promise<void>,
+  deadline: number,
+  insideClaude = false,
+): Promise<void> {
+  if (Date.now() > deadline) throw new Error("作業場所の走査が期限までに終わりませんでした");
   let entries;
   try {
     entries = await readdir(join(root, dir), { withFileTypes: true });
@@ -188,13 +312,13 @@ async function walk(root: string, dir: string, everything: boolean, visit: (path
   for (const entry of entries) {
     const path = dir === "" ? entry.name : `${dir}/${entry.name}`;
     if (!entry.isDirectory()) {
-      await visit(path);
+      await visit(path, entry.isSymbolicLink());
       continue;
     }
     if (entry.name === ".git") continue;
     const inside = insideClaude || entry.name === ".claude";
     if (!everything && !inside && skippedDirectory(entry.name)) continue;
-    await walk(root, path, everything, visit, inside);
+    await walk(root, path, everything, visit, deadline, inside);
   }
 }
 
@@ -202,7 +326,9 @@ async function walk(root: string, dir: string, everything: boolean, visit: (path
 async function entryOf(path: string): Promise<Entry> {
   const stats = await lstat(path);
   if (stats.isSymbolicLink()) return { mode: SYMLINK_MODE, oid: blobOid(await readlink(path, { encoding: "buffer" })) };
-  if (!stats.isFile()) return { mode: UNSUPPORTED_MODE, oid: "" };
+  // hardlink を一致させない理由: 作業場所の外のファイルとつながっていると、確かめたあとに外から中身を書き換えられるため。
+  // git の checkout が作るファイルは hardlink にならない
+  if (!stats.isFile() || stats.nlink > 1) return { mode: UNSUPPORTED_MODE, oid: "" };
   // git は実行の権限を所有者の x で決める
   return { mode: stats.mode & 0o100 ? "100755" : "100644", oid: blobOid(await readFile(path)) };
 }
@@ -212,15 +338,16 @@ function blobOid(content: Buffer): string {
 }
 
 /** 既定のブランチの木（trusted）と作業場所で、プロジェクト設定として比べるパスのうち違うものを返す */
-function diffProjectConfig(trusted: ReadonlyMap<string, Entry>, worktree: WorktreeConfig): string[] {
+function diffProjectConfig(trusted: ReadonlyMap<string, Entry>, worktree: WorktreeConfig): Difference[] {
   const underFollowed = (path: string) => [...worktree.followed].some((target) => path === target || path.startsWith(`${target}/`));
   const compared = new Set([...worktree.entries.keys()]);
   for (const path of trusted.keys()) if (isProjectConfigPath(path) || underFollowed(path)) compared.add(path);
-  const differing = new Set(worktree.escaping);
+  const differing = new Map<string, Difference>(worktree.escaping.map((path) => [path, { path, kind: "changed" }]));
   for (const path of compared) {
     const expected = trusted.get(path);
     const actual = worktree.entries.get(path);
-    if (expected?.mode !== actual?.mode || expected?.oid !== actual?.oid) differing.add(path);
+    if (expected?.mode === actual?.mode && expected?.oid === actual?.oid) continue;
+    if (!differing.has(path)) differing.set(path, { path, kind: expected === undefined ? "worktree-only" : actual === undefined ? "default-only" : "changed" });
   }
-  return [...differing].sort();
+  return [...differing.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
