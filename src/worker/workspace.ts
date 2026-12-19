@@ -25,6 +25,13 @@ export type WorktreeLocation = { cwd: string; checkout: string; id: string };
 
 const WORKTREE_INCLUDE_FILE = ".worktreeinclude";
 
+/**
+ * worktree の add と remove の期限。
+ * ローカルの既定（30 秒）にしない理由: node_modules の多い worktree の remove や大きなリポジトリの add は 30 秒を超えうり、
+ * 途中で切れると半端な worktree と登録が残って、片付けも作り直しも通らなくなるため
+ */
+export const WORKTREE_GIT_TIMEOUT_MS = 10 * 60 * 1000;
+
 export class WorkspacePreparer {
   private readonly git: Git;
 
@@ -41,7 +48,7 @@ export class WorkspacePreparer {
       await this.inCheckout(checkout, "fetch", "--quiet", "origin");
       const base = target.base ?? (await this.defaultBranch(checkout));
       await mkdir(dirname(cwd), { recursive: true });
-      await this.inCheckout(checkout, "worktree", "add", "--quiet", "--no-track", "-b", `banto/${id}`, cwd, `refs/remotes/origin/${base}`);
+      await this.worktreeCommand(checkout, "add", "--quiet", "--no-track", "-b", `banto/${id}`, cwd, `refs/remotes/origin/${base}`);
       await this.copyWorktreeIncludes(checkout, cwd);
       return { ok: true, cwd };
     } catch (error) {
@@ -64,7 +71,7 @@ export class WorkspacePreparer {
       if ((await this.git(["status", "--porcelain", "--ignore-submodules=dirty"], { cwd, repo })).trim() !== "") return { kind: "kept", reason: "uncommitted-changes" };
       const unpushedCommits = Number((await this.git(["rev-list", "--count", "HEAD", "--not", "--remotes"], { cwd, repo })).trim());
       // --force を付けない理由: 確かめたあとに変更が入っても、git の側でもう一度止めてもらうため
-      await this.inCheckout(location.checkout, "worktree", "remove", cwd);
+      await this.worktreeCommand(location.checkout, "remove", cwd);
       return { kind: "removed", unpushedCommits };
     } catch (error) {
       return { kind: "failed", error: errorMessage(error) };
@@ -94,7 +101,7 @@ export class WorkspacePreparer {
       const hasBranch = await this.inCheckout(location.checkout, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`).then(() => true, () => false);
       if (!hasBranch) return { ok: false, error: `ブランチ ${branch} が見つからないので、作業場所を作り直せません` };
       await mkdir(dirname(cwd), { recursive: true });
-      await this.inCheckout(location.checkout, "worktree", "add", "--quiet", cwd, branch);
+      await this.worktreeCommand(location.checkout, "add", "--quiet", cwd, branch);
       await this.copyWorktreeIncludes(location.checkout, cwd);
       return { ok: true, recreated: true };
     } catch (error) {
@@ -126,6 +133,10 @@ export class WorkspacePreparer {
 
   private inCheckout(checkout: string, ...args: string[]): Promise<string> {
     return this.git(args, { cwd: checkout, repo: checkoutRepo(checkout) });
+  }
+
+  private worktreeCommand(checkout: string, ...args: string[]): Promise<string> {
+    return this.git(["worktree", ...args], { cwd: checkout, repo: checkoutRepo(checkout), timeout: WORKTREE_GIT_TIMEOUT_MS });
   }
 
   // origin/HEAD を見ない理由: clone の仕方によっては手元に設定されておらず、origin で既定のブランチを変えても追従しないため

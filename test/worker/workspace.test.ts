@@ -4,7 +4,8 @@ import { chmod, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { WorkspacePreparer } from "../../src/worker/workspace";
+import { createGit, type Git, type GitOptions } from "../../src/git";
+import { WORKTREE_GIT_TIMEOUT_MS, WorkspacePreparer } from "../../src/worker/workspace";
 
 const run = promisify(execFile);
 const git = async (cwd: string, ...args: string[]) => (await run("git", args, { cwd })).stdout.trim();
@@ -220,6 +221,30 @@ describe("WorkspacePreparer.restore", () => {
 
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error).toContain("banto/thread-1");
+  });
+});
+
+describe("WorkspacePreparer の git の期限", () => {
+  it("worktree の add・remove には、node_modules の多い worktree でも終わる長い期限を渡す", async () => {
+    const real = createGit();
+    const seen: { args: string[]; options: GitOptions }[] = [];
+    const recording: Git = (args, options) => {
+      seen.push({ args, options });
+      return real(args, options);
+    };
+    const recorded = new WorkspacePreparer({ reposRoot: join(root, "repos"), worktreesRoot: join(root, "worktrees"), git: recording });
+
+    const prepared = await recorded.prepare({ org: "some-org", repo: "some-repo" }, "thread-1");
+    if (!prepared.ok) throw new Error(prepared.error);
+    await rm(prepared.cwd, { recursive: true });
+    await recorded.restore(prepared.cwd);
+    await recorded.remove(prepared.cwd);
+
+    const worktreeCalls = seen.filter(({ args }) => args[0] === "worktree" && (args[1] === "add" || args[1] === "remove"));
+    expect(worktreeCalls.map(({ args }) => args[1])).toEqual(["add", "add", "remove"]);
+    for (const { options } of worktreeCalls) expect(options.timeout).toBe(WORKTREE_GIT_TIMEOUT_MS);
+    expect(WORKTREE_GIT_TIMEOUT_MS).toBeGreaterThanOrEqual(5 * 60 * 1000);
+    expect(WORKTREE_GIT_TIMEOUT_MS).toBeLessThanOrEqual(10 * 60 * 1000);
   });
 });
 
