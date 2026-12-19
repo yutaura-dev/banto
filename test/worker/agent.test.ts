@@ -31,13 +31,14 @@ function fakeQuery(script: Script) {
   return { query, calls };
 }
 
-function recordingHooks(outcome: ApprovalOutcome = { kind: "allow", by: "owner-1" }, answer?: QuestionOutcome) {
+function recordingHooks(outcome: ApprovalOutcome = { kind: "allow", by: "owner-1" }, answer?: QuestionOutcome, stopSignal = new AbortController().signal) {
   const events: WorkerEvent[] = [];
   const approvals: { toolName: string; input: unknown }[] = [];
   const questions: QuestionRequest[] = [];
   const hooks: RunHooks = {
     threadId: "thread-1",
     stage: "work",
+    stopSignal,
     onEvent: (event) => void events.push(event),
     askApproval: async (request) => {
       approvals.push({ toolName: request.toolName, input: request.input });
@@ -458,6 +459,63 @@ describe("createAgentRunner", () => {
       const run = createAgentRunner({ ...ACCESS, env: {}, query });
 
       expect((await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, owner("調べて"), recordingHooks().hooks)).ok).toBe(true);
+    });
+  });
+
+  describe("banto を止めるとき", () => {
+    // SDK の query は、中断されると AbortError で投げる
+    function waitsForAbort(started: () => void = () => {}): Script {
+      return async function* (options) {
+        yield INIT;
+        started();
+        await new Promise<void>((_, reject) =>
+          options.abortController.signal.addEventListener("abort", () => reject(Object.assign(new Error("Claude Code process aborted by user"), { name: "AbortError" })), {
+            once: true,
+          }),
+        );
+        yield SUCCESS;
+      };
+    }
+
+    it("止める合図が来たら、動いている query を中断して失敗で返す", async () => {
+      const stop = new AbortController();
+      let started: () => void = () => {};
+      const running = new Promise<void>((resolve) => (started = resolve));
+      const { query } = fakeQuery(waitsForAbort(() => started()));
+      const run = createAgentRunner({ ...ACCESS, env: {}, query });
+
+      const outcome = run({ kind: "start", sessionId: "s-1", cwd: "/work" }, owner("調べて"), recordingHooks(undefined, undefined, stop.signal).hooks);
+      await running;
+      stop.abort();
+
+      expect((await outcome).ok).toBe(false);
+    });
+
+    it("止める合図が run を始める前に来ていたら、すぐに中断する", async () => {
+      const stop = new AbortController();
+      stop.abort();
+      const { query } = fakeQuery(waitsForAbort());
+      const run = createAgentRunner({ ...ACCESS, env: {}, query });
+
+      const outcome = await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, owner("調べて"), recordingHooks(undefined, undefined, stop.signal).hooks);
+
+      expect(outcome.ok).toBe(false);
+    });
+
+    it("run を終えたあとに来た止める合図では、終えた run の query を中断しない", async () => {
+      const stop = new AbortController();
+      let aborted = false;
+      const { query } = fakeQuery(async function* (options) {
+        options.abortController.signal.addEventListener("abort", () => (aborted = true));
+        yield INIT;
+        yield SUCCESS;
+      });
+      const run = createAgentRunner({ ...ACCESS, env: {}, query });
+
+      await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, owner("調べて"), recordingHooks(undefined, undefined, stop.signal).hooks);
+      stop.abort();
+
+      expect(aborted).toBe(false);
     });
   });
 

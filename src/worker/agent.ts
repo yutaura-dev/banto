@@ -24,6 +24,11 @@ export type RunHooks = {
   /** 手代のスレッドと段。安全網などのログに載せ、どのスレッドのどの段で起きたかを追えるようにする。省けないようにして、ログから落ちないようにする */
   threadId: string;
   stage: WorkerStage;
+  /**
+   * banto を止めるときの合図（ADR-0032）。来たら query を中断する。
+   * 省けないようにする理由: 渡し忘れた run は、道具を実行中に止める合図が届かず、停止を何分も止めるため
+   */
+  stopSignal: AbortSignal;
   onEvent: (event: WorkerEvent) => void;
   askApproval: (request: ApprovalRequest, signal: AbortSignal) => Promise<ApprovalOutcome>;
   /** 相談を答える側に回す。回す先が無ければ undefined を返し、承認として尋ねる。 */
@@ -92,6 +97,8 @@ export type AgentRunnerOptions = {
   /** 安全網が働いたときの記録。プロンプトや報告の本文は渡さない */
   log?: (fields: Record<string, unknown>) => void;
 };
+
+const STOPPED_BEFORE_START = "banto を止めているため、担当を動かしませんでした";
 
 // claude.ai のログインで動いているときの apiKeySource の値
 const SUBSCRIPTION_KEY_SOURCE = "none";
@@ -179,6 +186,8 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       return { ok: false, error: `Bash の sandbox の設定を組み立てられませんでした: ${error instanceof Error ? error.message : String(error)}` };
     }
     const instructions = await workerInstructions(options.persona, log);
+    // CLI を起こす前に断る理由: 枠を待つあいだに止め始めた run を動かすと、すぐ中断するだけの claude を起こして停止を延ばすため
+    if (hooks.stopSignal.aborted) return { ok: false, error: STOPPED_BEFORE_START };
     const abortController = new AbortController();
     const tracker = new ProgressTracker();
     const messages = options.query({
@@ -211,6 +220,9 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       },
     });
 
+    // 承認や相談の取り消しだけで切らない理由: 道具を実行中や考え中の担当は承認を待っておらず、取り消しが届かないため（ADR-0032）
+    const stop = (): void => abortController.abort();
+    hooks.stopSignal.addEventListener("abort", stop, { once: true });
     const where = { threadId: hooks.threadId, stage: hooks.stage, sessionId: run.sessionId };
     // 安全網（ADR-0027）。SDK の、生きている背景の仕事の一覧。届くたびに置き換える
     let liveBackgroundTasks: string[] = [];
@@ -247,6 +259,8 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       return { ok: false, error: "担当が結果を返さずに終わりました" };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    } finally {
+      hooks.stopSignal.removeEventListener("abort", stop);
     }
   };
 }

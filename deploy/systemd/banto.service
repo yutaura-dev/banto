@@ -10,8 +10,9 @@ Environment=PATH=%h/.local/state/banto/tools/bun/bin:/etc/profiles/per-user/%u/b
 ExecStart=%h/.local/state/banto/tools/bun/bin/bun run src/app.ts
 Restart=always
 RestartSec=5
-# 動いている手代を待つ時間（app の SHUTDOWN_GRACE_MS）より長くする
-TimeoutStopSec=15min
+# banto が自分で担当を止め終える上限（app の SHUTDOWN_TIMINGS と CHILD_STOP_GRACE_MS で約 50 秒）より長くする（ADR-0032）。
+# それでも終わらなければ systemd が SIGKILL し、KillMode=mixed で残った子のプロセスも止める
+TimeoutStopSec=90s
 KillMode=mixed
 
 [Install]
