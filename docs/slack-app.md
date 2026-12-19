@@ -29,7 +29,7 @@ Slack CLI が開発用の app を作ってワークスペースに入れ、ト�
 
 ## チーフと担当の名前とアイコン
 
-チーフ（番頭）と担当（手代）の投稿の名前とアイコンは、banto の状態ディレクトリ（既定は `~/.local/state/banto`）の `agents/chief.md` と `agents/developer.md`（人格ファイル）の `display_name` と `icon_emoji` で決まる。ファイルが無いか壊れているときは、リポジトリの `agents/` の既定（王翦 / `:banto-ousen:`、蒙恬 / `:banto-moten:`）で出る。監督役（デプロイ）の投稿は app の名前（`banto`）のまま出る（[ADR-0014](decisions/0014-separate-names-for-main-and-worker.md)、[ADR-0029](decisions/0029-persona-files-and-new-role-names.md)）。
+チーフ（番頭）と担当（手代）の投稿の名前とアイコンは、banto の状態ディレクトリ（既定は `~/.local/state/banto`）の `agents/chief.md` と `agents/developer.md`（人格ファイル）の `display_name` と `icon_emoji` で決まる。ファイルが無いか壊れているときは、リポジトリの agent の定義（`agents/chief/agent.md`・`agents/developer/agent.md`。[ADR-0037](decisions/0037-agents-defined-outside-banto.md)）の既定（王翦 / `:banto-ousen:`、蒙恬 / `:banto-moten:`）で出る。監督役（デプロイ）の投稿は app の名前（`banto`）のまま出る（[ADR-0014](decisions/0014-separate-names-for-main-and-worker.md)、[ADR-0029](decisions/0029-persona-files-and-new-role-names.md)）。
 アイコンに使うカスタム絵文字は、Slack に登録しておく。env の `BANTO_*_SLACK_USERNAME` / `BANTO_*_SLACK_ICON_EMOJI` は読まなくなった。
 
 名前とアイコンを変えるには `chat:write.customize` の scope が要る。manifest には入っているが、入れてある app に無い場合（app 設定の **OAuth & Permissions → Bot Token Scopes** に無い場合）は、主人が scope を足して app を再インストールする。再インストールで Bot User OAuth Token が変わったら、`BANTO_SLACK_BOT_TOKEN` も書き換える。

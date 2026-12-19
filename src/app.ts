@@ -30,7 +30,9 @@ import { FilePendingSwitchStore, NixosSwitchWatcher, parseUnitState } from "./ma
 import { redactSecrets } from "./main/redact";
 import { MainInbox } from "./main/inbox";
 import { mainImagesDir, sweepOldImages } from "./main/images";
-import { MAIN_INSTRUCTIONS } from "./main/instructions";
+import { mainInstructions } from "./main/instructions";
+import { workerInstructions } from "./worker/instructions";
+import { loadAgentDefinitions } from "./agent-definition";
 import type { MainMessage } from "./main/message";
 import { MainSession, type MainQuery } from "./main/session";
 import { MainStatus } from "./main/status";
@@ -74,7 +76,7 @@ import { summarizeSweep, WorktreeSweeper, type SweepResult } from "./worker/work
 import { installProcessGuards } from "./process-guard";
 import { stopDescendants } from "./process-tree";
 import { stopWorkers } from "./shutdown";
-import { loadDefaultPersonas, personaChangeNotice, PersonaFiles, personaRejectNotice, withPersona, type Persona, type PersonaRejection, type PersonaRole } from "./persona";
+import { personaChangeNotice, PersonaFiles, personaRejectNotice, withPersona, type Persona, type PersonaRejection, type PersonaRole } from "./persona";
 import { createPersonaReviewer, type PersonaReviewQuery } from "./persona-review";
 
 // 承認待ちの手代は同時実行の枠を使い続けるので、主人が離れている間に枠が埋まりきらない長さにする
@@ -211,10 +213,14 @@ const reviewPersona = createPersonaReviewer({
   cwd: personaReviewDir,
   ...(config.claudeExecutable === undefined ? {} : { claudeExecutable: config.claudeExecutable }),
 });
+// 役割の文と既定の人格は、リポジトリの agents/<id>/ の定義から組み立てる（ADR-0037 の段 1）。
+// 道具の並びは、主人のカードで確かめる段 2 までコードが決め、定義の欄からは効かせない。
+// 壊れていれば投げて起動を止める（理由は loadAgentDefinitions）
+const agentDefinitions = await loadAgentDefinitions();
 const personaFiles = new PersonaFiles({
   dir: config.personasDir,
   seenPath: join(dirname(config.sessionStorePath), "persona-seen.json"),
-  defaults: await loadDefaultPersonas(),
+  defaults: { chief: agentDefinitions.chief.persona, developer: agentDefinitions.developer.persona },
   warn: (message, fields) => console.warn(message, fields),
   // チーフを通さず #main に出す理由: チーフが誘導されて書き換えたときに、チーフの判断を通さずに主人へ見せるため
   onChange: (role, persona) => {
@@ -431,6 +437,7 @@ const router = new WorkerRouter({
     claudeExecutable: config.claudeExecutable,
     fileAccess: { reposRoot: config.reposRoot, home: homedir() },
     tools: workerTools,
+    instructions: workerInstructions(agentDefinitions.developer),
     persona: () => personaFiles.get("developer"),
     ...(workerSandbox === undefined ? {} : { sandbox: workerSandbox }),
   }),
@@ -682,12 +689,12 @@ const mainSession = new MainSession({
   // continue で番頭ができることは、delegate で新しい手代に同じ文を渡すのと変わらない（ADR-0028）
   // answer を入れる理由: 相談への答えは手代の操作を許すものではないため（ADR-0007）。
   // 手代は auto で動き、分類器が通した操作は主人のカードを通らないので、答えの値と手代の役割の文で「主人の承認ではない」と示している
-  // （MAIN_ANSWER_MARK、WORKER_INSTRUCTIONS）
+  // （MAIN_ANSWER_MARK、WORKER_BASE_INSTRUCTIONS）
   // post_image を入れる理由: 上げられるのは番頭の画像の置き場の中の画像だけで、それ以外は道具の中で断るため（ADR-0023）
   // settings を入れる理由: 許可リストの鍵の値を読むだけで、何も書き換えないため。change_settings を入れる理由は deploy と同じ（道具の中で主人に尋ねる。ADR-0033）
   allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__post_image", "mcp__banto__settings", "mcp__banto__change_settings", "mcp__banto__deploy", "mcp__banto__nixos_switch", "mcp__banto__delegate", "mcp__banto__continue", "mcp__banto__answer"],
   // 起動のときに一度だけ読む理由: チーフは 1 つの長いセッションで、役割の文はセッションを始めるときにしか渡せないため
-  appendSystemPrompt: withPersona(MAIN_INSTRUCTIONS, chiefPersona, { editableDir: config.personasDir }),
+  appendSystemPrompt: withPersona(mainInstructions(agentDefinitions.chief), chiefPersona, { editableDir: config.personasDir }),
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),
   claudeExecutable: config.claudeExecutable,
   status: mainStatus,

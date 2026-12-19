@@ -3,7 +3,7 @@ import { createAgentRunner, KNOWN_WORKER_TOOLS, type AgentQueryOptions, type Age
 import type { ApprovalOutcome } from "../../src/worker/approval";
 import { workerSandboxSettings } from "../../src/worker/bash-sandbox";
 import { workerPermissionSettings } from "../../src/worker/file-access";
-import { WORKER_INSTRUCTIONS } from "../../src/worker/instructions";
+import { WORKER_INSTRUCTIONS } from "../support/agent-definitions";
 import { personaInstructions } from "../../src/persona";
 import type { WorkerRun } from "../../src/worker/plan";
 import type { WorkerEvent } from "../../src/worker/progress";
@@ -12,9 +12,10 @@ import { turnMessage, WORKER_TURN_ENVIRONMENT, type WorkerTurn } from "../../src
 
 const owner = (text: string): WorkerTurn => ({ from: "owner", text });
 
-const ACCESS: Pick<AgentRunnerOptions, "fileAccess" | "tools"> = {
+const ACCESS: Pick<AgentRunnerOptions, "fileAccess" | "tools" | "instructions"> = {
   fileAccess: { reposRoot: "/home/someone/work", home: "/home/someone" },
   tools: () => ({ mcpServers: {}, allowedTools: [] }),
+  instructions: WORKER_INSTRUCTIONS,
 };
 
 const INIT = { type: "system", subtype: "init", apiKeySource: "none", session_id: "s-1" };
@@ -135,6 +136,18 @@ describe("createAgentRunner", () => {
       ...workerPermissionSettings({ reposRoot: "/home/someone/work", home: "/home/someone", bashSandboxed: false }),
       autoMode: { environment: ["$defaults", ...WORKER_TURN_ENVIRONMENT] },
     });
+  });
+
+  it("定義から組み立てた役割の文を渡す", async () => {
+    const { query, calls } = fakeQuery(finishes);
+
+    await createAgentRunner({ ...ACCESS, instructions: "基盤の文と定義の文", env: {}, query })(
+      { kind: "start", sessionId: "s-1", cwd: "/work" },
+      owner("作って"),
+      recordingHooks().hooks,
+    );
+
+    expect(calls[0]?.options.systemPrompt.append).toBe("基盤の文と定義の文");
   });
 
   it("人格を渡すと、役割の文の後ろに人格の節を足して渡す", async () => {
