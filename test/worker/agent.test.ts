@@ -114,7 +114,7 @@ describe("createAgentRunner", () => {
 
     await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
 
-    expect(calls[0]?.options.settings).toEqual(workerPermissionSettings({ reposRoot: "/home/someone/work", home: "/home/someone" }));
+    expect(calls[0]?.options.settings).toEqual(workerPermissionSettings({ reposRoot: "/home/someone/work", home: "/home/someone", bashSandboxed: false }));
   });
 
   it("Bash の sandbox を使わないときは、settings に sandbox を入れない", async () => {
@@ -151,9 +151,31 @@ describe("createAgentRunner", () => {
 
     expect(seen).toEqual([{ kind: "start", sessionId: "s-1", cwd: "/work" }]);
     expect(calls[0]?.options.settings).toEqual({
-      ...workerPermissionSettings({ reposRoot: "/home/someone/work", home: "/home/someone" }),
+      ...workerPermissionSettings({ reposRoot: "/home/someone/work", home: "/home/someone", bashSandboxed: true }),
       sandbox,
     });
+  });
+
+  it("Bash の sandbox を使うときは、パスを読み解けない Bash を主人に回さないよう、シェルのコマンドの読み込みを縛らない", async () => {
+    const { query, calls } = fakeQuery(finishes);
+    const sandbox = workerSandboxSettings({
+      cwd: "/work",
+      reposRoot: "/home/someone/work",
+      home: "/home/someone",
+      pathDirs: [],
+      secretEnvFiles: [],
+      extraDomains: [],
+      extraReadPaths: [],
+    });
+
+    await createAgentRunner({ ...ACCESS, env: {}, query, sandbox: async () => sandbox })(
+      { kind: "start", sessionId: "s-1", cwd: "/work" },
+      "調べて",
+      recordingHooks().hooks,
+    );
+
+    expect(calls[0]?.options.settings.permissions.blockReadsOutsideWorkingDirectories).toBeUndefined();
+    expect(calls[0]?.options.settings.permissions.blockFileToolReadsOutsideWorkingDirectories).toBe(true);
   });
 
   it("sandbox の設定を組み立てられなければ、sandbox なしで動かさずに失敗として返す", async () => {

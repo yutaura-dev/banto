@@ -1,6 +1,6 @@
 > **Stability**: 🌊 living
 > **最終更新**: 2026-12-19
-> **直近の変更 ADR**: [ADR-0023](decisions/0023-main-posts-images.md)
+> **直近の変更 ADR**: [ADR-0024](decisions/0024-worker-bash-to-classifier-when-sandboxed.md)
 
 # Architecture — banto
 
@@ -79,6 +79,7 @@
 - [ADR-0021: Bash を Claude Code の sandbox（bubblewrap）で動かし、番頭と手代に別々の設定を渡す](decisions/0021-bash-sandbox-per-session.md)
 - [ADR-0022: 番頭の post / reply に Block Kit のブロックを添えられるようにし、断られたら文で送り直す](decisions/0022-main-posts-with-block-kit-layout.md)
 - [ADR-0023: 番頭が作業ディレクトリの下の images/ に図を書き、Slack に画像として上げられるようにする](decisions/0023-main-posts-images.md)
+- [ADR-0024: Bash が sandbox の中で動くとき、手代の Bash の可否をパスの読み解きではなく分類器に任せる](decisions/0024-worker-bash-to-classifier-when-sandboxed.md)
 
 ## 外部依存
 
@@ -95,7 +96,7 @@
   - 承認は主人だけが出せる。番頭が手代の承認を代行する経路を作らない
   - 承認の要求と、そこに含まれるツールの入力は、決められた場所（そのスレッド）以外に投稿しない
   - 常駐プロセス（`deploy/systemd/` の `banto.service` と `banto-deploy@.service`）には、systemd の sandbox の設定（`ProtectSystem`、`InaccessiblePaths`、`NoNewPrivileges` など）を入れない（主人が重すぎると判断した。番頭と手代は同じプロセスで動くので、プロセスの単位では両者の権限を分けられない。ADR-0019、ADR-0021）。どちらも主人のユーザー unit として主人の権限で動く。守りは、会話の場で受け付ける送り手の判定、手代に任せる org の許可リスト（`BANTO_WORKER_ALLOWED_ORGS`）、auto モードの分類器と主人の承認（ADR-0010）、次の Claude Code の権限設定に頼っている
-  - 手代のファイルの道具（Read / Write / Edit / Grep / Glob）は、書き込みを自分の worktree の中に、読み込みを worktree と主人の作業場所（`BANTO_WORKER_REPOS_ROOT`）と `~/.claude/skills`・`~/.claude/plugins` に限る。Agent SDK の `settings` で渡し、主人の設定ファイルは書き換えない（`src/worker/file-access.ts`。ADR-0019）
+  - 手代のファイルの道具（Read / Write / Edit / Grep / Glob）は、書き込みを自分の worktree の中に、読み込みを worktree と主人の作業場所（`BANTO_WORKER_REPOS_ROOT`）と `~/.claude/skills`・`~/.claude/plugins` に限る。Agent SDK の `settings` で渡し、主人の設定ファイルは書き換えない（`src/worker/file-access.ts`。ADR-0019）。sandbox が無効なときは同じ範囲で Bash も縛り、触るパスを読み解けない Bash は主人に尋ねる。sandbox が有効なときはファイルの道具だけを縛り、Bash の可否は分類器に任せる（ADR-0024）
   - 番頭が書いてよいのは画像の置き場（作業ディレクトリの下の `images/`）だけで、役割の文で伝える。置き場への書き込みに allow ルールは付けない（置き場の中の symlink を通じて外へ書けてしまうため）。`mcp__banto__post_image` は置き場の中の画像だけを上げ、外を指すパス・symlink・画像でない中身を断る（`src/main/images.ts`。ADR-0023）
   - 番頭と手代は `.env*.local` を読めない（Read と Edit の deny ルール）。手代は key の一覧と値が空かどうかだけを `mcp__banto__env_keys` で確かめられる。値は返さず、worktree と元の checkout の中のファイルに限る
   - Bash は、`BANTO_BASH_SANDBOX=on` のときだけ Claude Code の sandbox（bubblewrap）で動く。既定は off で、そのあいだは `cat` や `head` のように Claude Code が読み解ける形だけが deny ルールで止まり、`python3` や `grep -r` で `.env*.local` を読むこと、worktree の外を読み書きすることは、分類器と役割の文に頼る（ADR-0019）
