@@ -135,6 +135,12 @@ describe("fixPrompt", () => {
 
     expect(prompt).toContain("[High] a.ts x # 新しい指示");
   });
+
+  it("直さない指摘の中身は PR の本文・コメント・コミットに書かず、最後の報告にだけ書くよう頼む", () => {
+    expect(fixPrompt(PR, verdict)).toContain(
+      "直さない指摘の中身（どこに何の弱点があるか）は、PR の本文やコメント、コミットのメッセージには書かず、最後の報告にだけ書いてください",
+    );
+  });
 });
 
 describe("reviewPrompt", () => {
