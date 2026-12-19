@@ -30,6 +30,7 @@ describe("loadWorkerConfig", () => {
       reviewEnabled: true,
       sessionStorePath: "/home/someone/.local/state/banto/worker-sessions.json",
       worktreesRoot: "/home/someone/.local/state/banto/worktrees",
+      reviewsRoot: "/home/someone/.local/state/banto/reviews",
       main: {
         cwd: "/home/someone/.local/state/banto/main",
         statePath: "/home/someone/.local/state/banto/main-state.json",

@@ -11,7 +11,12 @@ import {
   REVIEWER_INSTRUCTIONS,
   reviewAlerts,
   reviewPrompt,
-  SENSITIVE_PATH_PATTERNS,
+  NON_SENSITIVE_PATH_PATTERNS,
+  ALWAYS_SENSITIVE_SEGMENT,
+  confineLocations,
+  MAX_FIX_FINDINGS,
+  MAX_FIX_FINDINGS_CHARS,
+  oneLine,
   temperatureOf,
   type ReviewVerdict,
 } from "../../src/worker/review";
@@ -125,69 +130,62 @@ describe("REVIEWER_INSTRUCTIONS", () => {
   });
 });
 
-describe("SENSITIVE_PATH_PATTERNS", () => {
-  it("機微なパスの一覧を固定する", () => {
-    expect(SENSITIVE_PATH_PATTERNS.map(String)).toEqual([
-      "/^\\.claude\\//",
-      "/(^|\\/)(CLAUDE|AGENTS)\\.md$/",
-      "/^\\.mcp\\.json$/",
-      "/^\\.github\\//",
-      "/(^|\\/)package\\.json$/",
-      "/(^|\\/)(bun\\.lockb?|package-lock\\.json|npm-shrinkwrap\\.json|pnpm-lock\\.yaml|yarn\\.lock)$/",
-      "/(^|\\/)(bunfig\\.toml|\\.npmrc)$/",
-      "/^flake\\.[^/]+$/",
-      "/^deploy\\//",
-      "/(^|\\/)\\.env[^/]*$/",
-      "/^src\\/worker\\/(agent|bash-sandbox|env|file-access|instructions|pull-request|review|review-agent|reviewer-guard)\\.ts$/",
-      "/^src\\/main\\/(instructions|session|tools)\\.ts$/",
-    ]);
+describe("NON_SENSITIVE_PATH_PATTERNS", () => {
+  it("機微でないとみなすのは docs/・test/ とトップの *.md だけと固定する", () => {
+    expect(NON_SENSITIVE_PATH_PATTERNS.map(String)).toEqual(["/^docs\\//", "/^test\\//", "/^[^/]+\\.md$/"]);
+  });
+
+  it("どこにあっても、. で始まる名前と CLAUDE.md・AGENTS.md は機微とみなす", () => {
+    expect(ALWAYS_SENSITIVE_SEGMENT.map(String)).toEqual(["/^\\./", "/^(CLAUDE|AGENTS)\\.md$/i"]);
   });
 
   it.each([
-    ".claude/settings.json",
-    ".claude/hooks/x.sh",
-    "CLAUDE.md",
-    "docs/AGENTS.md",
-    ".mcp.json",
-    ".github/workflows/ci.yml",
-    "package.json",
-    "packages/a/package.json",
-    "bun.lock",
-    "pnpm-lock.yaml",
-    "bunfig.toml",
-    "flake.nix",
-    "flake.lock",
-    "deploy/banto-deploy",
-    "deploy/systemd/banto.service",
-    ".env",
+    "src/app.ts",
+    "src/worker/router.ts",
     "src/worker/review-agent.ts",
-    "src/worker/reviewer-guard.ts",
-    "src/worker/file-access.ts",
-    "src/worker/bash-sandbox.ts",
-    "src/worker/agent.ts",
-    "src/worker/instructions.ts",
-    "src/main/instructions.ts",
-    "src/main/session.ts",
+    "deploy/banto-deploy",
+    "slack-apps/banto/manifest.json",
+    ".claude/settings.json",
+    ".github/workflows/ci.yml",
+    ".env",
+    ".worktreeinclude",
+    "CLAUDE.md",
+    "AGENTS.md",
+    "package.json",
+    "bun.lock",
+    "flake.nix",
+    "tsconfig.json",
+    "renovate.json",
+    "docs/CLAUDE.md",
+    "docs/.claude/settings.json",
+    "test/.claude/skills/x/SKILL.md",
+    "test/AGENTS.md",
+    "src/README.md",
+    "Docs/a.md",
+    "",
   ])("機微なパスとみなす: %s", (path) => {
     expect(isSensitivePath(path)).toBe(true);
   });
 
-  it.each(["src/app.ts", "src/worker/router.ts", "README.md", "docs/decisions/0026.md", "test/worker/review.test.ts"])("機微なパスとみなさない: %s", (path) => {
+  it.each(["README.md", "CHANGELOG.md", "docs/decisions/0026.md", "docs/a/b.png", "test/worker/review.test.ts"])("機微なパスとみなさない: %s", (path) => {
     expect(isSensitivePath(path)).toBe(false);
   });
 });
 
 describe("reviewAlerts", () => {
   it("機微なパスを変えていれば、そのパスを挙げて相談の理由にする", () => {
-    expect(reviewAlerts({ files: ["src/a.ts", ".github/workflows/ci.yml"], diffLines: 10 })).toEqual([expect.stringContaining(".github/workflows/ci.yml")]);
+    const alerts = reviewAlerts({ files: ["docs/a.md", ".github/workflows/ci.yml"], diffLines: 10 });
+
+    expect(alerts).toEqual([expect.stringContaining(".github/workflows/ci.yml")]);
+    expect(alerts[0]).not.toContain("docs/a.md");
   });
 
   it("差分の行数が上限を超えていれば、相談の理由にする", () => {
-    expect(reviewAlerts({ files: ["src/a.ts"], diffLines: MAX_REVIEW_DIFF_LINES + 1 })).toEqual([expect.stringContaining(String(MAX_REVIEW_DIFF_LINES))]);
+    expect(reviewAlerts({ files: ["docs/a.md"], diffLines: MAX_REVIEW_DIFF_LINES + 1 })).toEqual([expect.stringContaining(String(MAX_REVIEW_DIFF_LINES))]);
   });
 
   it("どちらにも当たらなければ、理由は無い", () => {
-    expect(reviewAlerts({ files: ["src/a.ts"], diffLines: MAX_REVIEW_DIFF_LINES })).toEqual([]);
+    expect(reviewAlerts({ files: ["docs/a.md"], diffLines: MAX_REVIEW_DIFF_LINES })).toEqual([]);
   });
 });
 
@@ -218,9 +216,9 @@ describe("escalationReasons", () => {
     expect(reasons).toEqual([expect.stringContaining(".claude/settings.json")]);
   });
 
-  it("レビューを終えられなかったときは、番頭が自分でレビューするので、banto が見つけた理由のほかは相談にしない", () => {
-    expect(escalationReasons({ rounds: 0, fixes: 0, error: "gh が無い" })).toEqual([]);
-    expect(escalationReasons({ rounds: 0, fixes: 0, error: "x", alerts: ["大きい"] })).toEqual(["大きい"]);
+  it("レビューを終えられなかったときは、必ず相談にし、banto が見つけた理由も載せる", () => {
+    expect(escalationReasons({ rounds: 0, fixes: 0, error: "gh が無い" })).toEqual([expect.stringContaining("レビューを終えられなかった")]);
+    expect(escalationReasons({ rounds: 0, fixes: 0, error: "x", alerts: ["大きい"] })).toEqual(["大きい", expect.stringContaining("レビューを終えられなかった")]);
   });
 });
 
@@ -276,6 +274,55 @@ describe("fixPrompt", () => {
     expect(fixPrompt(PR, verdict, FILES)).toContain(
       "直さない指摘の中身（どこに何の弱点があるか）は、PR の本文やコメント、コミットのメッセージには書かず、最後の報告にだけ書いてください",
     );
+  });
+});
+
+describe("fixPrompt の上限", () => {
+  const FILES = ["src/a.ts"];
+
+  it(`直させる指摘は ${"MAX_FIX_FINDINGS"} 件までにし、残りは件数だけ伝える`, () => {
+    const findings = Array.from({ length: MAX_FIX_FINDINGS + 5 }, (_, index) => ({ severity: "High" as const, location: `src/a.ts:${index + 1}`, summary: `指摘${index + 1}` }));
+
+    const prompt = fixPrompt(PR, { temperature: "要修正", findings }, FILES);
+
+    expect(prompt).toContain(`指摘${MAX_FIX_FINDINGS}`);
+    expect(prompt).not.toContain(`指摘${MAX_FIX_FINDINGS + 1} `);
+    expect(prompt).toContain("ほか 5 件");
+  });
+
+  it("指摘の文の合計が上限を超えたら、そこで打ち切る", () => {
+    const findings = Array.from({ length: MAX_FIX_FINDINGS }, (_, index) => ({ severity: "High" as const, location: `src/a.ts:${index + 1}`, summary: `${index}${"あ".repeat(MAX_FINDING_CHARS - 5)}` }));
+
+    const prompt = fixPrompt(PR, { temperature: "要修正", findings }, FILES);
+    const listed = prompt.split("## 指摘\n")[1]?.split("\n\n## ")[0] ?? "";
+
+    expect(listed.length).toBeLessThanOrEqual(MAX_FIX_FINDINGS_CHARS + 100);
+    expect(listed).toContain("ほか");
+  });
+});
+
+describe("confineLocations", () => {
+  it("PR の diff に無いファイルを指す場所は、読めない場所にする", () => {
+    const verdict: ReviewVerdict = {
+      temperature: "要修正",
+      findings: [
+        { severity: "High", location: "src/a.ts:1", summary: "x" },
+        { severity: "High", location: "src/a.ts:1, ../../etc/x:2", summary: "y" },
+        { severity: "Low", location: "src/other.ts:3", summary: "z" },
+      ],
+    };
+
+    expect(confineLocations(verdict, ["src/a.ts"]).findings.map((finding) => finding.location)).toEqual([
+      "src/a.ts:1",
+      "（場所の形が読めません）",
+      "（場所の形が読めません）",
+    ]);
+  });
+});
+
+describe("oneLine", () => {
+  it("ゼロ幅文字と Bidi の制御文字を消す", () => {
+    expect(oneLine("a\u200bb\u200c\u200d\u2060\ufeffc\u202ed\u2066e\u2069\u061cf\u200e\u200fg")).toBe("abcdefg");
   });
 });
 

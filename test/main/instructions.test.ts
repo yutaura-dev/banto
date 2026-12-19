@@ -158,6 +158,15 @@ describe("番頭の役割の文", () => {
     expect(MAIN_INSTRUCTIONS).toContain("機微なパス");
   });
 
+  it("docs/・test/・トップの *.md のほかを変えた PR は escalate が true になると伝える（ADR-0026）", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("PR が docs/・test/・トップの *.md（CLAUDE.md と AGENTS.md を除く）のほかを変えたとき");
+  });
+
+  it("failed のときは escalate が必ず true で、番頭が自分でレビューしたうえで主人に相談すると伝える（ADR-0026）", () => {
+    expect(MAIN_INSTRUCTIONS).toContain('outcome="failed" のときは、escalate が必ず true になります');
+    expect(MAIN_INSTRUCTIONS).not.toContain("あなたが自分でレビューしたとき（failed、review が無いとき）は、同じ基準で決めてください");
+  });
+
   it("どの SHA をレビューしたかを思い出せなければ、レビューからやり直すと伝える", () => {
     expect(MAIN_INSTRUCTIONS).toContain("どの SHA をレビューしたかを思い出せなければ、レビューからやり直してください");
   });

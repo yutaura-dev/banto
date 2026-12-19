@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -53,6 +53,8 @@ import { createEnvKeysHandler } from "./worker/env-keys";
 import type { WorkerRun } from "./worker/plan";
 import { fetchReviewMaterials, findPullRequest, type CommandRunner } from "./worker/pull-request";
 import { createReviewRunner, type ReviewQuery } from "./worker/review-agent";
+import { cleanupReviewLeftovers, createReviewWorkspace, installedPluginPath, removeReviewWorkspace } from "./worker/review-workspace";
+import { REVIEWER_PLUGIN_NAME } from "./worker/reviewer-guard";
 import { WorkerRouter, type RecoveredRun } from "./worker/router";
 import { FileRunJournal } from "./worker/run-journal";
 import { FileSessionStore } from "./worker/session-store";
@@ -217,8 +219,12 @@ const reviewPullRequest = createReviewRunner({
   env: process.env,
   query: query as unknown as ReviewQuery,
   claudeExecutable: config.claudeExecutable,
-  fileAccess: { reposRoot: config.reposRoot, home: homedir() },
-  materials: (cwd, pr) => fetchReviewMaterials(cwd, pr, runGh, readTextIfExists),
+  workspaces: {
+    create: (source, headSha) => createReviewWorkspace(config.reviewsRoot, source, headSha, runGh),
+    remove: (dir) => removeReviewWorkspace(dir, runGh),
+  },
+  materials: (checkout, pr) => fetchReviewMaterials(checkout, pr, runGh),
+  pluginSource: () => installedPluginPath(join(homedir(), ".claude", "plugins", "installed_plugins.json"), REVIEWER_PLUGIN_NAME),
 });
 const router = new WorkerRouter({
   trustedAuthorIds,
@@ -526,15 +532,6 @@ function logRecoveredRun(run: RecoveredRun): void {
   run.done.catch((error: unknown) => console.error("worker failed", { threadId: run.threadId, error }));
 }
 
-async function readTextIfExists(path: string): Promise<string | undefined> {
-  try {
-    return await readFile(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-}
-
 function sweepImages(): void {
   sweepOldImages(imagesDir, { now: Date.now(), maxAgeMs: MAIN_IMAGE_MAX_AGE_MS })
     .then((removed) => removed.length > 0 && console.log("old images removed", { count: removed.length }))
@@ -574,6 +571,10 @@ try {
 } catch (error) {
   console.warn("could not resolve the Slack team; worker progress cards are disabled", { error });
 }
+// 再開より先に片付ける理由: 前の banto がレビューの途中で止まると、使い捨ての checkout が残り、git の worktree の登録も残るため
+await cleanupReviewLeftovers(config.reviewsRoot, runGh)
+  .then((removed) => removed > 0 && console.log("review leftovers removed", { count: removed }))
+  .catch((error: unknown) => console.error("cleaning up review leftovers failed", { error }));
 // 番頭を動かす前に再開する理由: 番頭が動き出してすぐ、待っていた手代を再開したか止まったかを踏まえて主人と話せるようにするため
 await router
   .recover()

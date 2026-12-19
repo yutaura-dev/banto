@@ -6,8 +6,9 @@ import type { WorkerRun, WorkerSession } from "../../src/worker/plan";
 import type { RepoTarget } from "../../src/worker/target";
 import type { WorkerEvent } from "../../src/worker/progress";
 import type { RestoreResult } from "../../src/worker/workspace";
-import { WorkerRouter, type PullRequestReviewer } from "../../src/worker/router";
-import type { ReviewReport } from "../../src/worker/review";
+import { REVIEW_STAGE_TIMEOUT_MS, WorkerRouter, type PullRequestReviewer } from "../../src/worker/router";
+import { PullRequestMismatchError } from "../../src/worker/pull-request";
+import type { ReviewFailureReason, ReviewReport } from "../../src/worker/review";
 import { WorkQueue } from "../../src/worker/work-queue";
 import type { QuestionOutcome, QuestionRequest } from "../../src/worker/question";
 import type { RunRecord } from "../../src/worker/run-journal";
@@ -29,6 +30,7 @@ function setup(
   approvalTimeoutMs = 1_000,
   questionDesk: (call: QuestionDeskCall) => Promise<QuestionOutcome> | undefined = () => undefined,
   reviewer?: PullRequestReviewer,
+  extra: { now?: () => number; reviewStageTimeoutMs?: number } = {},
 ) {
   const questionCalls: QuestionDeskCall[] = [];
   const sessions = new Map<string, WorkerSession>();
@@ -98,6 +100,8 @@ function setup(
       stoppedInReview: (threadId, origin, outcome, review) => void observed.push({ event: "stopped-in-review", threadId, detail: { origin, outcome }, review }),
     },
     reviewLog: (event, fields) => void reviewLogs.push({ event, fields }),
+    now: extra.now ?? (() => 0),
+    ...(extra.reviewStageTimeoutMs === undefined ? {} : { reviewStageTimeoutMs: extra.reviewStageTimeoutMs }),
     ...(reviewer === undefined ? {} : { reviewer }),
     runs: {
       list: () => [...journal.values()],
@@ -798,32 +802,36 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
   const TARGET = { org: "some-org", repo: "some-repo" };
   const PR = { number: 12, url: "https://github.com/some-org/some-repo/pull/12", headSha: "abc123" };
   const CLEAN = { temperature: "問題なし" as const, findings: [] };
-  const MUST_FIX = { temperature: "要修正" as const, findings: [{ severity: "High" as const, location: "src/a.ts:10", summary: "未認証で読める" }] };
+  const MUST_FIX = { temperature: "要修正" as const, findings: [{ severity: "High" as const, location: "test/a.test.ts:10", summary: "未認証で読める" }] };
   const SESSION = { sessionId: "session-1", cwd: "/worktrees/x" };
-  const FILES = ["src/a.ts"];
+  const FILES = ["test/a.test.ts"];
 
   type ReviewCall = { cwd: string; pr: typeof PR };
   type Verdict = typeof CLEAN | typeof MUST_FIX | { temperature: "要修正"; findings: { severity: "High"; location: string; summary: string }[] };
-  type FakeOutcome = { ok: true; verdict: Verdict; alerts?: string[]; deniedTools?: string[] } | { ok: false; error: string };
+  type FakeOutcome =
+    | { ok: true; verdict: Verdict; alerts?: string[]; deniedTools?: string[] }
+    | { ok: false; reason: ReviewFailureReason; error: string; files?: string[]; alerts?: string[] };
 
-  function fakeReviewer(outcomes: FakeOutcome[], pr: typeof PR | "none" | Error = PR, during?: () => void) {
+  function fakeReviewer(outcomes: FakeOutcome[], pr: typeof PR | "none" | Error = PR, during?: (signal: AbortSignal) => void | Promise<void>) {
     const finds: { cwd: string; target: unknown }[] = [];
     const reviews: ReviewCall[] = [];
+    const signals: AbortSignal[] = [];
     const reviewer: PullRequestReviewer = {
       find: async (cwd, target) => {
         finds.push({ cwd, target });
         if (pr instanceof Error) throw pr;
         return pr === "none" ? undefined : pr;
       },
-      review: async (cwd, pr, onEvent) => {
+      review: async (cwd, pr, onEvent, signal) => {
         reviews.push({ cwd, pr });
+        signals.push(signal);
         onEvent({ kind: "text", text: "レビューしています" });
-        during?.();
-        const outcome = outcomes[reviews.length - 1] ?? { ok: false, error: "想定より多くレビューした" };
+        await during?.(signal);
+        const outcome = outcomes[reviews.length - 1] ?? { ok: false, reason: "reviewer-error", error: "想定より多くレビューした" };
         return outcome.ok ? { files: FILES, alerts: [], ...outcome } : outcome;
       },
     };
-    return { reviewer, finds, reviews };
+    return { reviewer, finds, reviews, signals };
   }
 
   async function delegate(router: WorkerRouter): Promise<void> {
@@ -887,8 +895,8 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
       { kind: "start", sessionId: "session-new", cwd: WORKTREE },
       { kind: "resume", sessionId: "session-new", cwd: WORKTREE },
     ]);
-    expect(runs[1]?.prompt).toContain("[High] src/a.ts:10 未認証で読める");
-    expect(runs[1]?.prompt).toContain("- `src/a.ts`");
+    expect(runs[1]?.prompt).toContain("[High] test/a.test.ts:10 未認証で読める");
+    expect(runs[1]?.prompt).toContain("- `test/a.test.ts`");
     expect(reviews).toHaveLength(2);
     expect(observed).toEqual([{ event: "finished", threadId: THREAD, detail: { ok: true, result: "済みました" }, review: { pr: PR, rounds: 2, fixes: 1, verdict: CLEAN } }]);
   });
@@ -944,7 +952,7 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
   });
 
   it("レビュー役が失敗したら、直させずに、失敗したことを付けて番頭に渡す", async () => {
-    const { reviewer } = fakeReviewer([{ ok: false, error: "結果を返さなかった" }]);
+    const { reviewer } = fakeReviewer([{ ok: false, reason: "not-structured", error: "結果を返さなかった" }]);
     const { router, observed, runs } = setup(async () => ({ ok: true, result: "済みました" }), 1_000, undefined, reviewer);
 
     await delegate(router);
@@ -1015,6 +1023,123 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
     ]);
   });
 
+  it("レビューの回と段が失敗したら、ログに決まった理由のコードを出す", async () => {
+    const { reviewer } = fakeReviewer([{ ok: false, reason: "materials-failed", error: "HTTP 502" }]);
+    const { router, reviewLogs } = setup(async () => ({ ok: true, result: "済みました" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+
+    expect(reviewLogs.map(({ event, fields }) => [event, fields.outcome, fields.reason])).toEqual([
+      ["round", "failed", "materials-failed"],
+      ["stage", "failed", "materials-failed"],
+    ]);
+  });
+
+  it.each([
+    ["pr-mismatch", new PullRequestMismatchError("PR の head が worktree の HEAD と違います")],
+    ["pr-lookup-failed", new Error("error connecting to api.github.com")],
+  ] as const)("PR を確かめられなかったときは、段のログに %s を出す", async (reason, error) => {
+    const { reviewer } = fakeReviewer([], error);
+    const { router, reviewLogs } = setup(async () => ({ ok: true, result: "済みました" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+
+    expect(reviewLogs).toEqual([{ event: "stage", fields: expect.objectContaining({ outcome: "failed", reason }) }]);
+  });
+
+  it("直す run が失敗したら、段のログに fix-failed を出す", async () => {
+    let calls = 0;
+    const { reviewer } = fakeReviewer([{ ok: true, verdict: MUST_FIX }]);
+    const { router, reviewLogs } = setup(async () => (++calls === 1 ? { ok: true, result: "済みました" } : { ok: false, error: "push できない" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+
+    expect(reviewLogs.at(-1)).toEqual({ event: "stage", fields: expect.objectContaining({ outcome: "failed", reason: "fix-failed" }) });
+  });
+
+  it("作業場所を戻せずにレビューを続けられなかったときも、段のログに restore-failed を出す", async () => {
+    const { reviewer } = fakeReviewer([{ ok: true, verdict: CLEAN }]);
+    const { router, sessions, journal, workspace, reviewLogs, observed } = setup(undefined, 1_000, undefined, reviewer);
+    workspace.restoreResult = { ok: false, error: "ブランチが無い" };
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 0, target: TARGET, review: { report: "PR を作りました", reviews: 0, fixes: 0, fixing: false } });
+
+    const [recovered] = await router.recover();
+    if (recovered?.kind === "resumed") await recovered.done;
+
+    expect(reviewLogs).toEqual([{ event: "stage", fields: expect.objectContaining({ outcome: "failed", reason: "restore-failed" }) }]);
+    expect(observed.at(-1)?.review).toEqual({ rounds: 0, fixes: 0, error: expect.stringContaining("ブランチが無い") });
+  });
+
+  it("レビュー役が差分を取れたあとに失敗したら、変えたファイルと相談の理由を番頭に渡す結果に載せる", async () => {
+    const { reviewer } = fakeReviewer([{ ok: false, reason: "timeout", error: "期限", files: ["deploy/x"], alerts: ["機微なパスを変えています: deploy/x"] }]);
+    const { router, observed } = setup(async () => ({ ok: true, result: "済みました" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+
+    expect(observed[0]?.review).toEqual({ pr: PR, rounds: 0, fixes: 0, alerts: ["機微なパスを変えています: deploy/x"], error: expect.stringContaining("期限") });
+  });
+
+  it("段全体の期限の既定は 90 分", () => {
+    expect(REVIEW_STAGE_TIMEOUT_MS).toBe(90 * 60 * 1000);
+  });
+
+  it("段全体の期限を過ぎたら、次のレビューや直しを始めずに、期限切れの失敗として番頭に渡す", async () => {
+    let clock = 0;
+    const { reviewer, reviews } = fakeReviewer([{ ok: true, verdict: MUST_FIX }], PR, () => void (clock = 100));
+    const { router, observed, runs, reviewLogs } = setup(async () => ({ ok: true, result: "済みました" }), 1_000, undefined, reviewer, { now: () => clock, reviewStageTimeoutMs: 50 });
+
+    await delegate(router);
+
+    expect(reviews).toHaveLength(1);
+    expect(runs).toHaveLength(1);
+    expect(observed[0]?.review).toEqual({ pr: PR, rounds: 1, fixes: 0, verdict: MUST_FIX, error: expect.stringContaining("期限") });
+    expect(reviewLogs.at(-1)?.fields.reason).toBe("stage-timeout");
+  });
+
+  it("段の始まりの時刻を記録に残し、立ち上がり直したあとも同じ期限で測る", async () => {
+    const { reviewer, reviews } = fakeReviewer([{ ok: true, verdict: CLEAN }]);
+    const { router, sessions, journal, observed } = setup(undefined, 1_000, undefined, reviewer, { now: () => 1_000, reviewStageTimeoutMs: 500 });
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 0, target: TARGET, review: { report: "PR を作りました", reviews: 0, fixes: 0, fixing: false, startedAt: 100 } });
+
+    const [recovered] = await router.recover();
+    if (recovered?.kind === "resumed") await recovered.done;
+
+    expect(reviews).toEqual([]);
+    expect(observed.at(-1)?.review).toEqual({ rounds: 0, fixes: 0, error: expect.stringContaining("期限") });
+  });
+
+  it("段全体の期限が来たら、走っているレビューを止める合図を送る", async () => {
+    let clock = 0;
+    const { reviewer } = fakeReviewer([{ ok: false, reason: "aborted", error: "止めました" }], PR, async (signal) => {
+      clock = 100;
+      await new Promise((resolve) => signal.addEventListener("abort", resolve));
+    });
+    const { router, observed, reviewLogs } = setup(async () => ({ ok: true, result: "済みました" }), 1_000, undefined, reviewer, { now: () => clock, reviewStageTimeoutMs: 20 });
+
+    await delegate(router);
+
+    expect(observed[0]?.review?.error).toContain("期限");
+    expect(reviewLogs.at(-1)?.fields.reason).toBe("stage-timeout");
+  });
+
+  it("shutdown したら走っているレビューを止め、そのレビューの前の進み具合を記録に残し、番頭には知らせない", async () => {
+    let routerRef: WorkerRouter | undefined;
+    const { reviewer, signals } = fakeReviewer([{ ok: false, reason: "aborted", error: "止めました" }], PR, async (signal) => {
+      void routerRef?.shutdown();
+      expect(signal.aborted).toBe(true);
+    });
+    const { router, journal, observed } = setup(async () => ({ ok: true, result: "済みました" }), 1_000, undefined, reviewer);
+    routerRef = router;
+
+    await delegate(router);
+
+    expect(signals).toHaveLength(1);
+    expect(observed.filter(({ event }) => event === "finished")).toEqual([]);
+    expect(journal.get(THREAD)?.review).toEqual({ report: "済みました", reviews: 0, fixes: 0, fixing: false, startedAt: 0 });
+  });
+
   it("レビューの段にいるあいだは、記録に進み具合を残し、終わったら記録から消す", async () => {
     const seen: unknown[] = [];
     const { reviewer } = fakeReviewer([
@@ -1031,9 +1156,9 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
       undefined,
       {
         find: reviewer.find,
-        review: async (cwd, pr, onEvent) => {
+        review: async (cwd, pr, onEvent, signal) => {
           seen.push(journalRef?.get(THREAD)?.review);
-          return reviewer.review(cwd, pr, onEvent);
+          return reviewer.review(cwd, pr, onEvent, signal);
         },
       },
     );
@@ -1043,9 +1168,9 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
 
     expect(seen).toEqual([
       undefined,
-      { report: "済みました", reviews: 0, fixes: 0, fixing: false },
-      { report: "済みました", reviews: 1, fixes: 0, fixing: true, pr: PR, verdict: MUST_FIX, files: FILES },
-      { report: "済みました", reviews: 1, fixes: 1, fixing: false, pr: PR, verdict: MUST_FIX, files: FILES },
+      { report: "済みました", reviews: 0, fixes: 0, fixing: false, startedAt: 0 },
+      { report: "済みました", reviews: 1, fixes: 0, fixing: true, startedAt: 0, pr: PR, verdict: MUST_FIX, files: FILES },
+      { report: "済みました", reviews: 1, fixes: 1, fixing: false, startedAt: 0, pr: PR, verdict: MUST_FIX, files: FILES },
     ]);
     expect([...journal.values()]).toEqual([]);
   });
@@ -1068,7 +1193,7 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
 
     expect(reviews).toEqual([]);
     expect(observed.filter(({ event }) => event === "finished")).toEqual([]);
-    expect(journal.get(THREAD)?.review).toEqual({ report: "済みました", reviews: 0, fixes: 0, fixing: false });
+    expect(journal.get(THREAD)?.review).toEqual({ report: "済みました", reviews: 0, fixes: 0, fixing: false, startedAt: 0 });
   });
 
   it("止めている最中にレビューが終わったら、直しを始めずに進み具合を記録に残す", async () => {
@@ -1081,7 +1206,7 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
 
     expect(runs).toHaveLength(1);
     expect(observed.filter(({ event }) => event === "finished")).toEqual([]);
-    expect(journal.get(THREAD)?.review).toEqual({ report: "済みました", reviews: 1, fixes: 0, fixing: true, pr: PR, verdict: MUST_FIX, files: FILES });
+    expect(journal.get(THREAD)?.review).toEqual({ report: "済みました", reviews: 1, fixes: 0, fixing: true, startedAt: 0, pr: PR, verdict: MUST_FIX, files: FILES });
   });
 
   it("直させている途中で止まった run は、起動したとき手代に続きをさせてからレビューし、最初の報告に結果を添えて番頭に渡す", async () => {
@@ -1147,10 +1272,21 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
         event: "stopped-in-review",
         threadId: THREAD,
         detail: { origin: "delegate", outcome: { ok: true, result: "PR を作りました" } },
-        review: { pr: PR, rounds: 1, fixes: 0, verdict: MUST_FIX, error: expect.stringContaining("再起動でレビューの段が止まった") },
+        review: { pr: PR, rounds: 1, fixes: 0, verdict: MUST_FIX, error: expect.stringContaining("直しの途中で止まった") },
       },
     ]);
     expect([...journal.values()]).toEqual([]);
+  });
+
+  it("レビューの段で再開の上限に達したとき、直しの途中でなければ、レビューの途中で止まったと伝える", async () => {
+    const { reviewer } = fakeReviewer([]);
+    const { router, sessions, journal, observed } = setup(undefined, 1_000, undefined, reviewer);
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 1, target: TARGET, review: { report: "PR を作りました", reviews: 0, fixes: 0, fixing: false } });
+
+    await router.recover();
+
+    expect(observed[0]?.review?.error).toContain("レビューの途中");
   });
 
   it("直す run が承認の取り消しで切れたら、記録を残して番頭には知らせない", async () => {
@@ -1173,6 +1309,6 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
     await delegate(router);
 
     expect(observed.filter(({ event }) => event === "finished")).toEqual([]);
-    expect(journal.get(THREAD)?.review).toEqual({ report: "済みました", reviews: 1, fixes: 0, fixing: true, pr: PR, verdict: MUST_FIX, files: FILES });
+    expect(journal.get(THREAD)?.review).toEqual({ report: "済みました", reviews: 1, fixes: 0, fixing: true, startedAt: 0, pr: PR, verdict: MUST_FIX, files: FILES });
   });
 });

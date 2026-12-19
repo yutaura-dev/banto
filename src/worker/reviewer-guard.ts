@@ -11,12 +11,36 @@ const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "Read",
   "Grep",
   "Glob",
-  // webapp-review が専門レビュワーを起動する道具。名前が版で変わったので両方
-  "Agent",
-  "Task",
   // outputFormat の結果を返す道具
   "StructuredOutput",
 ]);
+
+// webapp-review が専門レビュワーを起動する道具。名前が版で変わったので両方
+const SUBAGENT_TOOLS: ReadonlySet<string> = new Set(["Agent", "Task"]);
+
+/** webapp-review が頼める専門レビュワー（yutaura-toolkit の agents）。レビュー役の plugin にもこれだけを入れる */
+export const SPECIALIST_REVIEWERS: readonly string[] = [
+  "api-design-reviewer",
+  "audit-trail-reviewer",
+  "authn-reviewer",
+  "authz-reviewer",
+  "client-security-reviewer",
+  "concurrency-reviewer",
+  "db-design-reviewer",
+  "legal-reviewer",
+  "marketing-reviewer",
+  "payment-reviewer",
+  "performance-reviewer",
+  "security-reviewer",
+  "sre-reviewer",
+  "supply-chain-reviewer",
+];
+
+export const REVIEWER_PLUGIN_NAME = "yutaura-toolkit";
+
+// 断る理由: isolation は手代の worktree などを作らせ、run_in_background は期限と結果の確かめの外で動かし、
+// model は主人の決めたモデルの外で動かすため。どれも webapp-review の専門レビュワーには要らない
+const FORBIDDEN_SUBAGENT_OPTIONS = ["isolation", "run_in_background", "model"];
 
 const WEBAPP_REVIEW_SKILLS: ReadonlySet<string> = new Set(["yutaura-toolkit:webapp-review", "webapp-review"]);
 
@@ -26,7 +50,19 @@ export function isWebappReviewSkill(toolName: string, input: Record<string, unkn
 
 export function reviewerToolDecision(toolName: string, input: Record<string, unknown>): ToolDecision {
   if (READ_ONLY_TOOLS.has(toolName) || isWebappReviewSkill(toolName, input)) return { allow: true };
+  if (SUBAGENT_TOOLS.has(toolName)) return subagentDecision(input);
   if (toolName === "Bash") return { allow: false, reason: "レビュー役は Bash を使えません。差分と PR の情報は banto が置いたファイルを Read で読み、ほかのファイルは Read・Grep・Glob で読んでください" };
   if (toolName === "Skill") return { allow: false, reason: "レビュー役が使える Skill は webapp-review だけです" };
   return { allow: false, reason: `レビュー役は読むだけの役なので、${toolName} は使えません` };
+}
+
+function subagentDecision(input: Record<string, unknown>): ToolDecision {
+  const type = input.subagent_type;
+  const name = typeof type === "string" && type.startsWith(`${REVIEWER_PLUGIN_NAME}:`) ? type.slice(REVIEWER_PLUGIN_NAME.length + 1) : type;
+  if (typeof name !== "string" || !SPECIALIST_REVIEWERS.includes(name)) {
+    return { allow: false, reason: `レビュー役が頼めるのは専門レビュワー（${SPECIALIST_REVIEWERS.join(", ")}）だけです` };
+  }
+  const forbidden = FORBIDDEN_SUBAGENT_OPTIONS.filter((key) => input[key] !== undefined);
+  if (forbidden.length > 0) return { allow: false, reason: `専門レビュワーを頼むときに ${forbidden.join("・")} は指定できません` };
+  return { allow: true };
 }

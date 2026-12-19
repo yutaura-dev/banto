@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createReviewRunner, REVIEW_TIMEOUT_MS, type ReviewQueryOptions } from "../../src/worker/review-agent";
@@ -15,19 +15,44 @@ const SKILL = { skill: "yutaura-toolkit:webapp-review" };
 
 type Script = (options: ReviewQueryOptions, prompt: string) => AsyncGenerator<unknown>;
 
-let materialsRoot = "";
+let base = "";
+let reviewRoot = "";
+let pluginSource = "";
 beforeEach(async () => {
-  materialsRoot = await mkdtemp(join(tmpdir(), "review-agent-test-"));
+  base = await mkdtemp(join(tmpdir(), "review-agent-test-"));
+  reviewRoot = join(base, "reviews");
+  await mkdir(reviewRoot);
+  // 主人の入れた plugin の形。hook と MCP と、専門レビュワーでない agent も持つ
+  pluginSource = join(base, "plugin-source");
+  await mkdir(join(pluginSource, ".claude-plugin"), { recursive: true });
+  await writeFile(join(pluginSource, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "yutaura-toolkit", hooks: "./hooks/hooks.json" }));
+  await mkdir(join(pluginSource, "hooks"));
+  await writeFile(join(pluginSource, "hooks", "hooks.json"), "{}");
+  await writeFile(join(pluginSource, ".mcp.json"), "{}");
+  await mkdir(join(pluginSource, "skills", "webapp-review"), { recursive: true });
+  await writeFile(join(pluginSource, "skills", "webapp-review", "SKILL.md"), "---\nname: webapp-review\n---\n");
+  await mkdir(join(pluginSource, "skills", "other"), { recursive: true });
+  await writeFile(join(pluginSource, "skills", "other", "SKILL.md"), "x");
+  await mkdir(join(pluginSource, "agents"));
+  await writeFile(join(pluginSource, "agents", "security-reviewer.md"), "security");
+  await writeFile(join(pluginSource, "agents", "sre-reviewer.md"), "sre");
+  await writeFile(join(pluginSource, "agents", "general-helper.md"), "x");
 });
 afterEach(async () => {
-  await rm(materialsRoot, { recursive: true, force: true });
+  await rm(base, { recursive: true, force: true });
 });
 
-function runner(
-  script: Script,
-  extra: { materials?: (cwd: string, pr: typeof PR) => Promise<ReviewMaterials>; timeoutMs?: number } = {},
-) {
+type Extra = {
+  materials?: (checkout: string, pr: typeof PR) => Promise<ReviewMaterials>;
+  timeoutMs?: number;
+  createWorkspace?: () => Promise<never>;
+  pluginSource?: string | undefined;
+};
+
+function runner(script: Script, extra: Extra = {}) {
   const calls: { prompt: string; options: ReviewQueryOptions }[] = [];
+  const workspaces: { source: string; headSha: string; dir: string }[] = [];
+  const removed: string[] = [];
   const query = (params: { prompt: string; options: ReviewQueryOptions }) => {
     calls.push(params);
     return script(params.options, params.prompt);
@@ -35,13 +60,27 @@ function runner(
   const review = createReviewRunner({
     env: { HOME: "/home/someone", BANTO_SECRET: "x" },
     query,
-    fileAccess: { reposRoot: "/home/someone/work", home: "/home/someone" },
     newSessionId: () => "review-session",
     materials: extra.materials ?? (async () => MATERIALS),
-    materialsRoot,
+    pluginSource: async () => ("pluginSource" in extra ? extra.pluginSource : pluginSource),
+    workspaces: {
+      create:
+        extra.createWorkspace ??
+        (async (source, headSha) => {
+          const dir = await mkdtemp(join(reviewRoot, "review-"));
+          await mkdir(join(dir, "checkout"));
+          workspaces.push({ source, headSha, dir });
+          return { dir, checkout: join(dir, "checkout"), source };
+        }),
+      remove: async (dir) => {
+        removed.push(dir);
+        await chmod(join(dir, "materials"), 0o700).catch(() => {});
+        await rm(dir, { recursive: true, force: true });
+      },
+    },
     ...(extra.timeoutMs === undefined ? {} : { timeoutMs: extra.timeoutMs }),
   });
-  return { review, calls };
+  return { review, calls, workspaces, removed };
 }
 
 async function preToolUse(options: ReviewQueryOptions, toolName: string, toolInput: Record<string, unknown>) {
@@ -61,29 +100,31 @@ function reviews(result: Record<string, unknown>): Script {
 }
 
 describe("createReviewRunner", () => {
-  it("手代の worktree で、新しいセッションのレビュー役に、webapp-review でその PR をレビューするよう頼む", async () => {
-    const { review, calls } = runner(reviews({ structured_output: CLEAN }));
+  it("手代の worktree から head を切り出した使い捨ての checkout で、新しいセッションのレビュー役に、webapp-review でその PR をレビューするよう頼み、終わったら消す", async () => {
+    const { review, calls, workspaces, removed } = runner(reviews({ structured_output: CLEAN }));
 
     await review(CWD, PR, () => {});
 
+    expect(workspaces).toEqual([{ source: CWD, headSha: PR.headSha, dir: expect.any(String) }]);
+    expect(removed).toEqual([String(workspaces[0]?.dir)]);
     expect(calls[0]?.prompt).toContain(PR.url);
     expect(calls[0]?.prompt).toContain("yutaura-toolkit:webapp-review");
-    expect(calls[0]?.options.cwd).toBe(CWD);
+    expect(calls[0]?.options.cwd).toBe(join(String(workspaces[0]?.dir), "checkout"));
     expect(calls[0]?.options.sessionId).toBe("review-session");
     expect(calls[0]?.options.env).toEqual({ HOME: "/home/someone" });
   });
 
-  it("banto が取った差分と PR の情報を読むだけのファイルに置き、レビュー役に読める範囲として渡し、終わったら消す", async () => {
+  it("banto が取った差分と PR の情報を読むだけのファイルに置き、その置き場所だけをレビュー役に読める範囲として渡し、終わったら消す", async () => {
     const seen: { diff?: string; details?: string; instructions?: string; mode?: number } = {};
     const { review, calls } = runner(
       async function* (options, prompt) {
-        const dir = (await readdir(materialsRoot)).map((name) => join(materialsRoot, name))[0] ?? "";
+        const dir = join((await readdir(reviewRoot)).map((name) => join(reviewRoot, name))[0] ?? "", "materials");
         seen.diff = await readFile(join(dir, "diff.patch"), "utf8");
         seen.details = await readFile(join(dir, "pr.json"), "utf8");
         seen.instructions = await readFile(join(dir, "CLAUDE.md"), "utf8");
         seen.mode = (await stat(join(dir, "diff.patch"))).mode & 0o777;
         expect(prompt).toContain(join(dir, "diff.patch"));
-        expect(options.settings.permissions.blockReadsExemptPaths).toContain(dir);
+        expect(options.settings.permissions.blockReadsExemptPaths).toEqual([join(dir, "..")]);
         yield* reviews({ structured_output: CLEAN })(options, prompt);
       },
       { materials: async () => ({ ...MATERIALS, projectInstructions: "# 指示" }) },
@@ -93,7 +134,7 @@ describe("createReviewRunner", () => {
 
     expect(calls).toHaveLength(1);
     expect(seen).toEqual({ diff: MATERIALS.diff, details: MATERIALS.details, instructions: "# 指示", mode: 0o400 });
-    expect(await readdir(materialsRoot)).toEqual([]);
+    expect(await readdir(reviewRoot)).toEqual([]);
   });
 
   it("差分を取れなければ、レビュー役を起こさずに失敗として返す", async () => {
@@ -106,15 +147,92 @@ describe("createReviewRunner", () => {
     const outcome = await review(CWD, PR, () => {});
 
     expect(calls).toEqual([]);
-    expect(outcome).toEqual({ ok: false, error: expect.stringContaining("HTTP 502") });
+    expect(outcome).toEqual({ ok: false, reason: "materials-failed", error: expect.stringContaining("HTTP 502") });
   });
 
-  it("主人の設定だけを読み、PR のブランチにある .claude の設定や CLAUDE.md は読み込まない", async () => {
+  it("checkout を作れなければ、レビュー役を起こさずに失敗として返す", async () => {
+    const { review, calls } = runner(reviews({ structured_output: CLEAN }), {
+      createWorkspace: async () => {
+        throw new Error("fatal: invalid reference");
+      },
+    });
+
+    const outcome = await review(CWD, PR, () => {});
+
+    expect(calls).toEqual([]);
+    expect(outcome).toEqual({ ok: false, reason: "checkout-failed", error: expect.stringContaining("invalid reference") });
+  });
+
+  it("主人の入れた webapp-review が見つからなければ、レビュー役を起こさずに失敗として返す", async () => {
+    const { review, calls } = runner(reviews({ structured_output: CLEAN }), { pluginSource: undefined });
+
+    const outcome = await review(CWD, PR, () => {});
+
+    expect(calls).toEqual([]);
+    expect(outcome).toEqual({ ok: false, reason: "plugin-missing", error: expect.any(String), files: MATERIALS.files, alerts: expect.any(Array) });
+  });
+
+  it("差分を取れたあとに失敗したら、変えたファイルと banto が見つけた相談の理由を失敗に載せる", async () => {
+    const { review } = runner(reviews({ result: "見ました" }), { materials: async () => ({ ...MATERIALS, files: ["deploy/x"] }) });
+
+    const outcome = await review(CWD, PR, () => {});
+
+    expect(outcome).toEqual({ ok: false, reason: "not-structured", error: expect.any(String), files: ["deploy/x"], alerts: [expect.stringContaining("deploy/x")], deniedTools: [] });
+  });
+
+  it("ファイルの設定を一つも読まない（主人の hook と plugin、PR のブランチの .claude の設定と CLAUDE.md を読み込まない）", async () => {
     const { review, calls } = runner(reviews({ structured_output: CLEAN }));
 
     await review(CWD, PR, () => {});
 
-    expect(calls[0]?.options.settingSources).toEqual(["user"]);
+    expect(calls[0]?.options.settingSources).toEqual([]);
+  });
+
+  it("plugin は、主人の yutaura-toolkit から webapp-review と専門レビュワーだけを写したものを、MCP を読まずに渡す", async () => {
+    const seen: { plugins?: unknown; skills?: unknown; files?: string[]; manifest?: unknown; agents?: string[]; skill?: string } = {};
+    const { review } = runner(async function* (options, prompt) {
+      const [plugin] = options.plugins;
+      seen.plugins = options.plugins;
+      seen.skills = options.skills;
+      const path = plugin?.path ?? "";
+      seen.files = (await readdir(path, { recursive: true })).toSorted();
+      seen.manifest = JSON.parse(await readFile(join(path, ".claude-plugin", "plugin.json"), "utf8"));
+      seen.skill = await readFile(join(path, "skills", "webapp-review", "SKILL.md"), "utf8");
+      yield* reviews({ structured_output: CLEAN })(options, prompt);
+    });
+
+    await review(CWD, PR, () => {});
+
+    expect(seen.plugins).toEqual([{ type: "local", path: expect.any(String), skipMcpDiscovery: true }]);
+    expect(seen.skills).toEqual(["yutaura-toolkit:webapp-review"]);
+    expect(seen.manifest).toEqual({ name: "yutaura-toolkit", version: expect.any(String), description: expect.any(String) });
+    expect(seen.files).toEqual([
+      ".claude-plugin",
+      ".claude-plugin/plugin.json",
+      "agents",
+      "agents/security-reviewer.md",
+      "agents/sre-reviewer.md",
+      "skills",
+      "skills/webapp-review",
+      "skills/webapp-review/SKILL.md",
+    ]);
+    expect(seen.skill).toContain("name: webapp-review");
+  });
+
+  it("止める合図が来たら、レビュー役を止めて、止めたことを失敗として返す", async () => {
+    let aborted = false;
+    const stop = new AbortController();
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      options.abortController.signal.addEventListener("abort", () => (aborted = true));
+      stop.abort();
+      await new Promise(() => {});
+    });
+
+    const outcome = await review(CWD, PR, () => {}, stop.signal);
+
+    expect(aborted).toBe(true);
+    expect(outcome).toEqual({ ok: false, reason: "aborted", error: expect.any(String), files: MATERIALS.files, alerts: [expect.any(String)], deniedTools: [] });
   });
 
   it("Bash と書き換える道具を道具の一覧から外し、主人に尋ねるモードにもしない", async () => {
@@ -154,13 +272,15 @@ describe("createReviewRunner", () => {
       decisions.push(await preToolUse(options, "Bash", { command: "gh pr diff 12" }));
       decisions.push(await preToolUse(options, "Edit", { file_path: "a.ts" }));
       decisions.push(await preToolUse(options, "mcp__banto__delegate", {}));
+      decisions.push(await preToolUse(options, "Agent", { subagent_type: "security-reviewer", prompt: "x" }));
+      decisions.push(await preToolUse(options, "Agent", { subagent_type: "general-purpose", prompt: "x" }));
       yield { type: "result", subtype: "success", is_error: false, result: "", structured_output: CLEAN };
     });
 
     await review(CWD, PR, () => {});
 
     const deny = { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: expect.any(String) } };
-    expect(decisions).toEqual([{}, {}, deny, deny, deny]);
+    expect(decisions).toEqual([{}, {}, deny, deny, deny, {}, deny]);
   });
 
   it("断った道具を結果に載せる", async () => {
@@ -178,9 +298,18 @@ describe("createReviewRunner", () => {
     expect(outcome.deniedTools).toEqual(["Bash", "WebFetch"]);
   });
 
-  it("指摘を読み、temperature を指摘から決め、変えたファイルと banto が見つけた相談の理由を添えて返す", async () => {
+  it("指摘を読み、temperature を指摘から決め、PR に無いファイルを指す場所を読めなくし、変えたファイルと banto が見つけた相談の理由を添えて返す", async () => {
     const { review, calls } = runner(
-      reviews({ structured_output: { findings: [{ severity: "High", location: "a.ts:1", summary: "x" }], escalate: false, escalation_reason: "" } }),
+      reviews({
+        structured_output: {
+          findings: [
+            { severity: "High", location: "src/a.ts:1", summary: "x" },
+            { severity: "Medium", location: "src/elsewhere.ts:2", summary: "y" },
+          ],
+          escalate: false,
+          escalation_reason: "",
+        },
+      }),
       { materials: async () => ({ ...MATERIALS, files: ["src/a.ts", ".claude/settings.json"] }) },
     );
 
@@ -189,7 +318,13 @@ describe("createReviewRunner", () => {
     expect(calls[0]?.options.outputFormat.type).toBe("json_schema");
     expect(outcome).toEqual({
       ok: true,
-      verdict: { temperature: "要修正", findings: [{ severity: "High", location: "a.ts:1", summary: "x" }] },
+      verdict: {
+        temperature: "要修正",
+        findings: [
+          { severity: "High", location: "src/a.ts:1", summary: "x" },
+          { severity: "Medium", location: "（場所の形が読めません）", summary: "y" },
+        ],
+      },
       files: ["src/a.ts", ".claude/settings.json"],
       alerts: [expect.stringContaining(".claude/settings.json")],
       deniedTools: [],
@@ -202,7 +337,7 @@ describe("createReviewRunner", () => {
       yield { type: "result", subtype: "success", is_error: false, result: "", structured_output: CLEAN };
     });
 
-    expect(await review(CWD, PR, () => {})).toEqual({ ok: false, error: expect.stringContaining("webapp-review"), deniedTools: [] });
+    expect(await review(CWD, PR, () => {})).toMatchObject({ ok: false, reason: "skill-not-used", error: expect.stringContaining("webapp-review"), deniedTools: [] });
   });
 
   it("構造化の結果が無ければ、最後の文の中の JSON を読む", async () => {
@@ -216,13 +351,13 @@ describe("createReviewRunner", () => {
   it("結果が読めなければ失敗として返す", async () => {
     const { review } = runner(reviews({ result: "見ました" }));
 
-    expect(await review(CWD, PR, () => {})).toEqual({ ok: false, error: expect.stringContaining("決まった形"), deniedTools: [] });
+    expect(await review(CWD, PR, () => {})).toMatchObject({ ok: false, reason: "not-structured", error: expect.stringContaining("決まった形"), deniedTools: [] });
   });
 
   it("レビュー役がエラーで終わったら失敗として返す", async () => {
     const { review } = runner(reviews({ is_error: true, subtype: "error_max_structured_output_retries", result: undefined }));
 
-    expect(await review(CWD, PR, () => {})).toEqual({ ok: false, error: "error_max_structured_output_retries", deniedTools: [] });
+    expect(await review(CWD, PR, () => {})).toMatchObject({ ok: false, reason: "reviewer-error", error: "error_max_structured_output_retries", deniedTools: [] });
   });
 
   it("期限までに終わらなければ止めて、期限切れの失敗として返す", async () => {
@@ -239,7 +374,7 @@ describe("createReviewRunner", () => {
     const outcome = await review(CWD, PR, () => {});
 
     expect(aborted).toBe(true);
-    expect(outcome).toEqual({ ok: false, error: expect.stringContaining("期限"), deniedTools: [] });
+    expect(outcome).toMatchObject({ ok: false, reason: "timeout", error: expect.stringContaining("期限"), deniedTools: [] });
   });
 
   it("期限の既定は 30 分", () => {
@@ -252,7 +387,7 @@ describe("createReviewRunner", () => {
       expect(options.abortController.signal.aborted).toBe(true);
     });
 
-    expect(await review(CWD, PR, () => {})).toEqual({ ok: false, error: expect.stringContaining("サブスクリプション"), deniedTools: [] });
+    expect(await review(CWD, PR, () => {})).toMatchObject({ ok: false, reason: "api-key", error: expect.stringContaining("サブスクリプション"), deniedTools: [] });
   });
 
   it("hook で決まらずに尋ねられた操作は、主人に回さずに断る", async () => {

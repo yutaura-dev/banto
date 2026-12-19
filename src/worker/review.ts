@@ -19,12 +19,36 @@ export type ReviewVerdict = { temperature: Temperature; findings: ReviewFinding[
 export type PullRequestRef = { number: number; url: string; headSha: string };
 
 /**
+ * レビューの段を終えられなかった理由の決まったコード。journald で数えて、どこで止まりやすいかを追えるようにする。
+ * レビュー役の 1 回: checkout-failed・materials-failed・plugin-missing・timeout・aborted・skill-not-used・not-structured・reviewer-error・api-key。
+ * 段: no-target・pr-lookup-failed・pr-mismatch・pr-missing・fix-failed・restore-failed・stage-timeout
+ */
+export type ReviewFailureReason =
+  | "checkout-failed"
+  | "materials-failed"
+  | "plugin-missing"
+  | "timeout"
+  | "aborted"
+  | "skill-not-used"
+  | "not-structured"
+  | "reviewer-error"
+  | "api-key"
+  | "no-target"
+  | "pr-lookup-failed"
+  | "pr-mismatch"
+  | "pr-missing"
+  | "fix-failed"
+  | "restore-failed"
+  | "stage-timeout";
+
+/**
  * レビュー役の 1 回の結果。files は PR の diff にあるファイル、alerts は banto が差分から見つけた相談の理由、
  * deniedTools はレビュー役が使おうとして断られた道具（記録のため）。
+ * 失敗でも差分を取れていれば files と alerts を載せる。レビューを終えられなくても、機微なパスや差分の大きさを番頭に渡すため
  */
 export type ReviewOutcome =
   | { ok: true; verdict: ReviewVerdict; files: string[]; alerts: string[]; deniedTools?: string[] }
-  | { ok: false; error: string; deniedTools?: string[] };
+  | { ok: false; reason: ReviewFailureReason; error: string; files?: string[]; alerts?: string[]; deniedTools?: string[] };
 
 /**
  * レビューの段の結果。番頭への worker-report に付ける（ADR-0026）。
@@ -47,34 +71,36 @@ export const MAX_FIX_ROUNDS = 2;
 /** 指摘 1 件の文の長さの上限。長い文に別の指示を紛れ込ませにくくするため */
 export const MAX_FINDING_CHARS = 300;
 
+/** 直しの依頼に入れる指摘の件数の上限。超えた分は件数だけ伝える */
+export const MAX_FIX_FINDINGS = 20;
+
+/** 直しの依頼に入れる指摘の文の合計の上限。レビュー役の文で手代の文脈を埋めさせないため */
+export const MAX_FIX_FINDINGS_CHARS = 4000;
+
 /** これを超える差分は、レビュー役が読み切れないおそれがあるので主人に相談する */
 export const MAX_REVIEW_DIFF_LINES = 3000;
 
 const MAX_ERROR_CHARS = 500;
 
 /**
- * 変えたら、レビュー役の判断に関係なく主人に相談するパス（ADR-0026）。
- * エージェントの設定・CI・依存・デプロイ・レビュー役や手代の権限と役割の文は、
- * 読み違えると主人の承認の外で振る舞いが変わるため、番頭だけで判断させない
+ * 変えても、それだけでは主人に相談しないパス（ADR-0026）。これ以外の変更は、レビュー役の判断に関係なく主人に相談する。
+ * 機微な方を並べずにこちらを並べる理由: 機微なパスの一覧は、足し忘れたものが素通りになる。
+ * 役割の文・権限・デプロイ・依存・設定のどれに当たるかを、新しいファイルごとに漏れなく決め続けられないため、
+ * 振る舞いに効かないと言い切れる文書とテストだけを外す
  */
-export const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
-  /^\.claude\//,
-  /(^|\/)(CLAUDE|AGENTS)\.md$/,
-  /^\.mcp\.json$/,
-  /^\.github\//,
-  /(^|\/)package\.json$/,
-  /(^|\/)(bun\.lockb?|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock)$/,
-  /(^|\/)(bunfig\.toml|\.npmrc)$/,
-  /^flake\.[^/]+$/,
-  /^deploy\//,
-  /(^|\/)\.env[^/]*$/,
-  /^src\/worker\/(agent|bash-sandbox|env|file-access|instructions|pull-request|review|review-agent|reviewer-guard)\.ts$/,
-  /^src\/main\/(instructions|session|tools)\.ts$/,
-];
+export const NON_SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [/^docs\//, /^test\//, /^[^/]+\.md$/];
+
+/**
+ * 上の一覧に当たっても機微とみなす、パスの区切りごとの名前。
+ * . で始まる名前を入れる理由: .claude・.mcp.json・.npmrc のようなツールの設定は、docs/ や test/ の下に置いても読まれうるため。
+ * CLAUDE.md・AGENTS.md を入れる理由: エージェントがその場所で働くときに読む役割の文で、トップでも下の階層でも効くため
+ */
+export const ALWAYS_SENSITIVE_SEGMENT: readonly RegExp[] = [/^\./, /^(CLAUDE|AGENTS)\.md$/i];
 
 const FIX_SEVERITIES: ReadonlySet<Severity> = new Set(["Critical", "High", "Medium"]);
 const ESCALATE_SEVERITIES: ReadonlySet<Severity> = new Set(["Critical", "High"]);
 
+const REVIEW_FAILED_REASON = "banto のレビューを終えられなかったので、番頭だけで判断せず、主人に相談してください";
 const NO_ESCALATION_REASON = "（レビュー役は理由を書いていません）";
 const UNREADABLE_LOCATION = "（場所の形が読めません）";
 // 「ファイル:行」か「ファイル:行-行」。パスに空白とコロンを許さない理由: 場所の欄に文を紛れ込ませないため
@@ -82,7 +108,8 @@ const LOCATION_PART = /^[^\s:,、]+:\d+(?:-\d+)?$/;
 const MAX_LOCATION_CHARS = 200;
 
 export function isSensitivePath(path: string): boolean {
-  return SENSITIVE_PATH_PATTERNS.some((pattern) => pattern.test(path));
+  if (path.split("/").some((segment) => ALWAYS_SENSITIVE_SEGMENT.some((pattern) => pattern.test(segment)))) return true;
+  return !NON_SENSITIVE_PATH_PATTERNS.some((pattern) => pattern.test(path));
 }
 
 /**
@@ -124,7 +151,9 @@ export function escalationReasons(review: ReviewReport): string[] {
     reasons.push(`機微なパスへの指摘を手代に直させました: ${listed(review.sensitiveFixPaths)}`);
   }
   const { verdict } = review;
-  if (review.error !== undefined || verdict === undefined) return reasons;
+  // 失敗を必ず相談にする理由: レビューを終えられなかった PR を、番頭だけの判断でマージまで進めさせないため
+  if (review.error !== undefined) return [...reasons, REVIEW_FAILED_REASON];
+  if (verdict === undefined) return reasons;
   if (verdict.escalation !== undefined) reasons.unshift(verdict.escalation);
   if (needsFix(verdict)) reasons.push(`${MAX_FIX_ROUNDS} 回直させても、直すべき指摘が残っています`);
   else if (verdict.findings.some((finding) => ESCALATE_SEVERITIES.has(finding.severity))) reasons.push("Critical か High の指摘が直されずに残っています");
@@ -186,6 +215,19 @@ function locationPaths(location: string): string[] {
   return location.split(/[,、]\s*/).map((part) => part.replace(/:\d+(?:-\d+)?$/, ""));
 }
 
+/**
+ * PR の diff に無いファイルを指す場所を、読めない場所にする。
+ * 理由: 直しの依頼で手代に触らせるのは PR のファイルだけで、レビュー役の書いた場所で別のファイルへ誘わせないため
+ */
+export function confineLocations(verdict: ReviewVerdict, files: readonly string[]): ReviewVerdict {
+  const known = new Set(files);
+  const findings = verdict.findings.map((finding) => {
+    const paths = locationPaths(finding.location);
+    return paths.length > 0 && paths.every((path) => known.has(path)) ? finding : { ...finding, location: UNREADABLE_LOCATION };
+  });
+  return { ...verdict, findings };
+}
+
 function escalationReason(value: unknown): string {
   return typeof value === "string" && value.trim() !== "" ? clip(oneLine(value), MAX_FINDING_CHARS) : NO_ESCALATION_REASON;
 }
@@ -209,12 +251,27 @@ export function findingLine(finding: ReviewFinding): string {
 
 /** 改行を消す理由: レビュー役の文が、別の要素や指示を装えないようにするため */
 export function oneLine(text: string): string {
-  return visibleText(text).replace(/\s+/g, " ").trim();
+  return visibleText(text).replace(INVISIBLE_CHARACTERS, "").replace(/\s+/g, " ").trim();
 }
+
+// ゼロ幅文字と Bidi の制御文字。見た目と中身を食い違わせ、読む人と読むモデルで違う文に見せられるため消す
+const INVISIBLE_CHARACTERS = /[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
 
 /** 失敗の文を 1 行にして切り詰める。gh やレビュー役の出力を含むので、指摘と同じく扱う */
 export function errorLine(text: string): string {
   return clip(oneLine(text), MAX_ERROR_CHARS);
+}
+
+function boundedList(lines: readonly string[]): string {
+  const shown: string[] = [];
+  let chars = 0;
+  for (const line of lines.slice(0, MAX_FIX_FINDINGS)) {
+    if (chars + line.length > MAX_FIX_FINDINGS_CHARS) break;
+    shown.push(line);
+    chars += line.length + 1;
+  }
+  const rest = lines.length - shown.length;
+  return rest === 0 ? shown.join("\n") : `${shown.join("\n")}\n- ほか ${rest} 件（長さの上限で省きました。次のレビューで残っていればまた伝えます）`;
 }
 
 function clip(text: string, max: number): string {
@@ -237,7 +294,7 @@ export function reviewPrompt(pr: PullRequestRef, materials: ReviewMaterialPaths)
     `webapp-review スキル（yutaura-toolkit:webapp-review）で、PR #${pr.number}（${pr.url}、head ${pr.headSha}）をレビューしてください。\n` +
     `PR の差分は ${materials.diff} に、PR の情報（タイトル・本文・変えたファイル）は ${materials.details} に、banto が置きました。Read で読んでください。\n` +
     instructions +
-    "作業ディレクトリはその PR の head の worktree で、ファイルは Read・Grep・Glob で読めます。Bash は使えません。\n" +
+    "作業ディレクトリは、その PR の head を切り出した checkout です。ファイルは Read・Grep・Glob で読めます。Bash は使えません。\n" +
     "専門レビュワーに頼むときは、差分のファイルのパスを渡し、Read で読ませてください。\n" +
     "レビューが終わったら、指摘の一覧（severity、ファイル:行、要約）と、主人に相談すべきか（escalate とその理由）を、決まった形の結果として返してください。" +
     "修正するかの確認は要りません。"
@@ -264,7 +321,7 @@ export const REVIEWER_INSTRUCTIONS = `
 /** 手代に返す直しの依頼。Low は入れない理由: 直すべき指摘だけに絞り、繰り返しを軽微な指摘で回さないため */
 export function fixPrompt(pr: PullRequestRef, verdict: ReviewVerdict, files: readonly string[]): string {
   const findings = verdict.findings.filter((finding) => FIX_SEVERITIES.has(finding.severity));
-  const list = findings.length === 0 ? "- （直すべき指摘はありません）" : findings.map((finding) => `- ${findingLine(finding)}`).join("\n");
+  const list = findings.length === 0 ? "- （直すべき指摘はありません）" : boundedList(findings.map((finding) => `- ${findingLine(finding)}`));
   const fileList = files.length === 0 ? "- （ファイルの一覧を取れませんでした）" : files.map((file) => `- \`${oneLine(file).replaceAll("`", "")}\``).join("\n");
   return (
     `banto が、あなたの PR #${pr.number}（${pr.url}）を webapp-review でレビューしました。temperature は「${verdict.temperature}」です。\n` +

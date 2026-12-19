@@ -1,11 +1,11 @@
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { workerEnv } from "./env";
-import { workerPermissionSettings, type SessionSettings, type WorkerFileAccessOptions } from "./file-access";
+import { SECRET_ENV_FILE_DENY_RULES, type SessionSettings } from "./file-access";
 import { ProgressTracker, type WorkerEvent } from "./progress";
 import type { ReviewMaterials } from "./pull-request";
 import {
+  confineLocations,
   errorLine,
   parseVerdict,
   REVIEW_OUTPUT_SCHEMA,
@@ -13,10 +13,13 @@ import {
   reviewAlerts,
   reviewPrompt,
   type PullRequestRef,
+  type ReviewFailureReason,
   type ReviewMaterialPaths,
   type ReviewOutcome,
+  type ReviewVerdict,
 } from "./review";
-import { isWebappReviewSkill, reviewerToolDecision } from "./reviewer-guard";
+import { MATERIALS_DIR, type ReviewWorkspace } from "./review-workspace";
+import { isWebappReviewSkill, REVIEWER_PLUGIN_NAME, reviewerToolDecision, SPECIALIST_REVIEWERS } from "./reviewer-guard";
 
 type DenyDecision = { hookSpecificOutput: { hookEventName: "PreToolUse"; permissionDecision: "deny"; permissionDecisionReason: string } };
 type PreToolUseHook = (input: { tool_name?: unknown; tool_input?: unknown }, toolUseId: string | undefined, options: { signal: AbortSignal }) => Promise<DenyDecision | { hookSpecificOutput?: undefined }>;
@@ -26,8 +29,10 @@ export type ReviewQueryOptions = {
   cwd: string;
   env: Record<string, string>;
   permissionMode: "default";
-  settingSources: "user"[];
+  settingSources: [];
   settings: SessionSettings;
+  plugins: { type: "local"; path: string; skipMcpDiscovery: true }[];
+  skills: string[];
   allowedTools: string[];
   disallowedTools: string[];
   mcpServers: Record<string, never>;
@@ -46,11 +51,12 @@ export type ReviewQuery = (params: { prompt: string; options: ReviewQueryOptions
 export type ReviewRunnerOptions = {
   env: Record<string, string | undefined>;
   query: ReviewQuery;
-  fileAccess: WorkerFileAccessOptions;
-  /** レビュー役に読ませる差分と PR の情報を、banto の側で取る */
-  materials: (cwd: string, pr: PullRequestRef) => Promise<ReviewMaterials>;
-  /** 取ったものを置く一時ディレクトリを作る場所。既定は OS の一時ディレクトリ */
-  materialsRoot?: string;
+  /** レビュー 1 回分の置き場所（使い捨ての checkout を含む）を作り、消す */
+  workspaces: { create(source: string, headSha: string): Promise<ReviewWorkspace>; remove(dir: string): Promise<void> };
+  /** レビュー役に読ませる差分と PR の情報を、banto の側で使い捨ての checkout で取る */
+  materials: (checkout: string, pr: PullRequestRef) => Promise<ReviewMaterials>;
+  /** 主人の入れた yutaura-toolkit の plugin のディレクトリ。見つからなければ undefined */
+  pluginSource: () => Promise<string | undefined>;
   timeoutMs?: number;
   claudeExecutable?: string;
   newSessionId?: () => string;
@@ -59,37 +65,59 @@ export type ReviewRunnerOptions = {
 /** レビュー役の 1 回の期限。超えたら止めて失敗にする。webapp-review が専門レビュワーを並べて動かしても足りる長さ */
 export const REVIEW_TIMEOUT_MS = 30 * 60 * 1000;
 
+const WEBAPP_REVIEW_SKILL = `${REVIEWER_PLUGIN_NAME}:webapp-review`;
+
 // 書き換える道具と Bash を、道具の一覧から外しておく。hook でも断るので二重の守り。
-// mcp__banto はサーバーごと外すルール。mcpServers に渡さないので見えないはずだが、名前が同じ MCP を主人の設定から拾っても使えないようにする
+// mcp__banto はサーバーごと外すルール。mcpServers に渡さないので見えないはずだが、名前が同じ MCP をどこかから拾っても使えないようにする
 const UNAVAILABLE_TOOLS = ["Bash", "Edit", "Write", "NotebookEdit", "MultiEdit", "WebFetch", "WebSearch", "mcp__banto"];
-const READING_TOOLS = ["Read", "Grep", "Glob", "Skill", "Agent", "Task"];
+const READING_TOOLS = ["Read", "Grep", "Glob", "Agent", "Task"];
 
 const SUBSCRIPTION_KEY_SOURCE = "none";
 
 const NOT_ASKED = "レビュー役は読むだけの役なので、主人に尋ねる操作はできません。読むだけの道具で続けてください";
 
 const TIMED_OUT = Symbol("timed-out");
+const ABORTED = Symbol("aborted");
+
+type Failure = { ok: false; reason: ReviewFailureReason; error: string };
+type RunResult = { ok: true; verdict: ReviewVerdict } | Failure;
 
 /**
  * 手代が作った PR を、webapp-review スキルでレビューするレビュー役を動かす（ADR-0026）。
- * 手代とは別の新しいセッションにする理由: 作った本人の文脈に引きずられず、PR だけを見て判断させるため
+ * 手代とは別の新しいセッションにする理由: 作った本人の文脈に引きずられず、PR だけを見て判断させるため。
+ * signal は banto を止めるときの合図。来たらレビュー役を止めて aborted で返す
  */
 export function createReviewRunner(options: ReviewRunnerOptions) {
   const env = workerEnv(options.env);
   const newSessionId = options.newSessionId ?? (() => crypto.randomUUID());
   const timeoutMs = options.timeoutMs ?? REVIEW_TIMEOUT_MS;
 
-  return async (cwd: string, pr: PullRequestRef, onEvent: (event: WorkerEvent) => void): Promise<ReviewOutcome> => {
-    let materials: ReviewMaterials;
+  return async (cwd: string, pr: PullRequestRef, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal): Promise<ReviewOutcome> => {
+    let workspace: ReviewWorkspace;
     try {
-      materials = await options.materials(cwd, pr);
+      workspace = await options.workspaces.create(cwd, pr.headSha);
     } catch (error) {
-      // レビュー役を起こさない理由: 差分を読めないまま「問題なし」と返されるのを防ぐため
-      return { ok: false, error: `PR の差分を取れませんでした: ${errorLine(errorMessage(error))}` };
+      return { ok: false, reason: "checkout-failed", error: `PR の head を切り出せませんでした: ${errorLine(errorMessage(error))}` };
     }
-    const dir = await mkdtemp(join(options.materialsRoot ?? tmpdir(), "banto-review-"));
     try {
-      const paths = await placeMaterials(dir, materials);
+      let materials: ReviewMaterials;
+      try {
+        materials = await options.materials(workspace.checkout, pr);
+      } catch (error) {
+        // レビュー役を起こさない理由: 差分を読めないまま「問題なし」と返されるのを防ぐため
+        return { ok: false, reason: "materials-failed", error: `PR の差分を取れませんでした: ${errorLine(errorMessage(error))}` };
+      }
+      // 差分を取れた時点で決める理由: この先でレビューが失敗しても、機微なパスと差分の大きさは番頭に渡すため
+      const known = { files: materials.files, alerts: reviewAlerts(materials) };
+      const source = await options.pluginSource().catch(() => undefined);
+      if (source === undefined) return { ok: false, reason: "plugin-missing", error: "主人の入れた yutaura-toolkit の plugin が見つかりませんでした", ...known };
+      let pluginDir: string;
+      try {
+        pluginDir = await buildReviewerPlugin(source, join(workspace.dir, "plugin"));
+      } catch (error) {
+        return { ok: false, reason: "plugin-missing", error: `webapp-review を用意できませんでした: ${errorLine(errorMessage(error))}`, ...known };
+      }
+      const paths = await placeMaterials(join(workspace.dir, MATERIALS_DIR), materials);
       const deniedTools: string[] = [];
       let skillUsed = false;
       // 断るときだけ決定を返す理由: allow を返すと、設定の deny ルールや読む範囲の制限より先に通してしまうため
@@ -104,44 +132,48 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
         if (!deniedTools.includes(toolName)) deniedTools.push(toolName);
         return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: decision.reason } };
       };
-      const result = await runReviewer(cwd, reviewPrompt(pr, paths), dir, guard, onEvent);
-      if (!result.ok) return { ...result, deniedTools };
+      const result = await runReviewer(workspace, pluginDir, reviewPrompt(pr, paths), guard, onEvent, signal);
+      if (!result.ok) return { ...result, ...known, deniedTools };
       // webapp-review を通さずに返した結果を使わない理由: 専門レビュワーの観点を通さない見立てを、webapp-review の結果として番頭に渡さないため
-      if (!skillUsed) return { ok: false, error: "レビュー役が webapp-review スキルを呼ばずに終わりました", deniedTools };
-      return { ok: true, verdict: result.verdict, files: materials.files, alerts: reviewAlerts(materials), deniedTools };
+      if (!skillUsed) return { ok: false, reason: "skill-not-used", error: "レビュー役が webapp-review スキルを呼ばずに終わりました", ...known, deniedTools };
+      return { ok: true, verdict: confineLocations(result.verdict, materials.files), ...known, deniedTools };
     } finally {
-      // 読むだけにしたディレクトリは、書けるように戻してから消す
-      await chmod(dir, 0o700).catch(() => {});
-      await rm(dir, { recursive: true, force: true }).catch((error: unknown) => console.warn("removing review materials failed", { dir, error }));
+      await options.workspaces.remove(workspace.dir).catch((error: unknown) => console.warn("removing review workspace failed", { dir: workspace.dir, error }));
     }
   };
 
   async function runReviewer(
-    cwd: string,
+    workspace: ReviewWorkspace,
+    pluginDir: string,
     prompt: string,
-    materialsDir: string,
     guard: PreToolUseHook,
     onEvent: (event: WorkerEvent) => void,
-  ): Promise<{ ok: true; verdict: NonNullable<ReturnType<typeof parseVerdict>> } | { ok: false; error: string }> {
+    signal: AbortSignal | undefined,
+  ): Promise<RunResult> {
     const sessionId = newSessionId();
     const abortController = new AbortController();
     const tracker = new ProgressTracker();
     const messages = options.query({
       prompt,
       options: {
-        cwd,
+        cwd: workspace.checkout,
         env,
         // auto にしない理由: 分類器が決めきれない操作が主人のカードになる。読むだけの役に主人の判断は要らない。
         // default で尋ねる先の canUseTool は常に断るので、主人には届かない
         permissionMode: "default",
-        // project を読まない理由: PR のブランチに入った .claude の設定（hooks・skills・agents）や CLAUDE.md が、
-        // レビュー役の中で読まれて動くのを防ぐため。user を読むのは、webapp-review と専門レビュワーが主人の plugin にあるため
-        settingSources: ["user"],
-        settings: reviewerSettings(options.fileAccess, materialsDir),
+        // ファイルの設定を一つも読まない理由: user を読むと、主人の hook（PermissionRequest・Stop・SessionStart など）と、
+        // 入れてあるすべての plugin（その hook・MCP・skill）がレビュー役の中で動く。project を読むと、PR のブランチの
+        // .claude の設定や CLAUDE.md が動く。要る webapp-review と専門レビュワーは plugins で明示して渡す
+        settingSources: [],
+        settings: reviewerSettings(workspace.dir),
+        // 主人の plugin をそのまま渡さない理由: 同じ plugin に hook（PR の見張り・言語の言い直しなど）があり、
+        // 渡すとレビュー役の中で動くため。webapp-review と専門レビュワーだけを写した plugin を渡す
+        plugins: [{ type: "local", path: pluginDir, skipMcpDiscovery: true }],
+        skills: [WEBAPP_REVIEW_SKILL],
         allowedTools: READING_TOOLS,
         disallowedTools: UNAVAILABLE_TOOLS,
         // banto の道具（delegate・post・deploy など）を渡さない理由: 指示を装った diff で手代を頼んだり、#main に投稿したり、
-        // デプロイを尋ねたりさせないため。strictMcpConfig で主人の設定や plugin の MCP も読ませない
+        // デプロイを尋ねたりさせないため。strictMcpConfig でほかの MCP も読ませない
         mcpServers: {},
         strictMcpConfig: true,
         // hook にする理由: subagent の呼び出しも含めて必ず通るため
@@ -159,54 +191,91 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
     const timedOut = new Promise<typeof TIMED_OUT>((resolve) => {
       timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
     });
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<typeof ABORTED>((resolve) => {
+      onAbort = () => resolve(ABORTED);
+      if (signal?.aborted === true) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
+    });
     const iterator = messages[Symbol.asyncIterator]();
+    const stop = () => {
+      abortController.abort();
+      void iterator.return?.()?.catch(() => {});
+    };
     try {
       for (;;) {
-        // 期限と競わせる理由: abort しても次のメッセージを待ち続ける実装があり、そのときもレビューの段を先へ進めるため
-        const next = await Promise.race([iterator.next(), timedOut]);
+        // 期限と止める合図と競わせる理由: abort しても次のメッセージを待ち続ける実装があり、そのときもレビューの段を先へ進めるため
+        const next = await Promise.race([iterator.next(), timedOut, aborted]);
         if (next === TIMED_OUT) {
-          abortController.abort();
-          void iterator.return?.()?.catch(() => {});
-          return { ok: false, error: `期限（${Math.round(timeoutMs / 60_000)} 分）までにレビューが終わらなかったので止めました` };
+          stop();
+          return { ok: false, reason: "timeout", error: `期限（${Math.round(timeoutMs / 60_000)} 分）までにレビューが終わらなかったので止めました` };
         }
-        if (next.done === true) return { ok: false, error: "レビュー役が結果を返さずに終わりました" };
+        if (next === ABORTED) {
+          stop();
+          return { ok: false, reason: "aborted", error: "banto を止めるため、レビューを途中で止めました" };
+        }
+        if (next.done === true) return { ok: false, reason: "not-structured", error: "レビュー役が結果を返さずに終わりました" };
         const message = next.value;
         const { type, subtype, apiKeySource, is_error, result, structured_output } = message as Record<string, unknown>;
         if (type === "system" && subtype === "init" && apiKeySource !== SUBSCRIPTION_KEY_SOURCE) {
           abortController.abort();
-          return { ok: false, error: `サブスクリプションのログイン以外で動き始めたため止めました（apiKeySource: ${String(apiKeySource)}）` };
+          return { ok: false, reason: "api-key", error: `サブスクリプションのログイン以外で動き始めたため止めました（apiKeySource: ${String(apiKeySource)}）` };
         }
         if (type === "result") {
-          if (is_error === true) return { ok: false, error: typeof result === "string" ? result : String(subtype) };
+          if (is_error === true) return { ok: false, reason: "reviewer-error", error: typeof result === "string" ? result : String(subtype) };
           const verdict = parseVerdict(structured_output) ?? parseVerdict(typeof result === "string" ? result : undefined);
-          return verdict === undefined ? { ok: false, error: "レビュー役が結果を決まった形で返しませんでした" } : { ok: true, verdict };
+          return verdict === undefined ? { ok: false, reason: "not-structured", error: "レビュー役が結果を決まった形で返しませんでした" } : { ok: true, verdict };
         }
         for (const event of tracker.read(message)) onEvent(event);
       }
     } catch (error) {
-      return { ok: false, error: errorMessage(error) };
+      return { ok: false, reason: "reviewer-error", error: errorMessage(error) };
     } finally {
       clearTimeout(timer);
+      if (onAbort !== undefined) signal?.removeEventListener("abort", onAbort);
     }
   }
 }
 
-/** レビュー役の読む範囲。手代と同じ範囲に、banto が取ったものを置いたディレクトリを足す */
-function reviewerSettings(fileAccess: WorkerFileAccessOptions, materialsDir: string): SessionSettings {
-  const settings = workerPermissionSettings({ ...fileAccess, bashSandboxed: false });
-  const { permissions } = settings;
+/**
+ * レビュー役の読む範囲。レビュー 1 回分の置き場所（checkout・banto が取ったもの・plugin）の中だけにする。
+ * 主人の作業場所や ~/.claude を外す理由: 信頼できない diff を読む役に、PR の外のファイルを読ませないため
+ */
+function reviewerSettings(dir: string): SessionSettings {
   return {
-    ...settings,
     permissions: {
-      ...permissions,
-      allow: [...(permissions.allow ?? []), `Read(/${materialsDir}/**)`],
-      blockReadsExemptPaths: [...(permissions.blockReadsExemptPaths ?? []), materialsDir],
+      deny: SECRET_ENV_FILE_DENY_RULES,
+      allow: [`Read(/${dir}/**)`],
+      blockReadsOutsideWorkingDirectories: true,
+      blockWritesOutsideWorkingDirectories: true,
+      blockReadsExemptPaths: [dir],
     },
   };
 }
 
+/**
+ * 主人の yutaura-toolkit から、webapp-review の skill と専門レビュワーの agent だけを写した plugin を作る。
+ * plugin.json も写さずに作る理由: 元の plugin.json は hook や MCP を名指せるので、写すとそれも読まれるため
+ */
+async function buildReviewerPlugin(source: string, target: string): Promise<string> {
+  await mkdir(join(target, ".claude-plugin"), { recursive: true });
+  await writeFile(
+    join(target, ".claude-plugin", "plugin.json"),
+    JSON.stringify({ name: REVIEWER_PLUGIN_NAME, version: "0.0.0-banto-review", description: "banto のレビュー役に渡す webapp-review と専門レビュワーだけの写し" }),
+  );
+  await mkdir(join(target, "skills", "webapp-review"), { recursive: true });
+  await writeFile(join(target, "skills", "webapp-review", "SKILL.md"), await readFile(join(source, "skills", "webapp-review", "SKILL.md"), "utf8"));
+  await mkdir(join(target, "agents"));
+  for (const name of SPECIALIST_REVIEWERS) {
+    const agent = await readFile(join(source, "agents", `${name}.md`), "utf8").catch(() => undefined);
+    if (agent !== undefined) await writeFile(join(target, "agents", `${name}.md`), agent);
+  }
+  return target;
+}
+
 /** 取ったものを読むだけのファイルとして置く。レビュー役にも専門レビュワーにも、パスで渡せるようにするため */
 async function placeMaterials(dir: string, materials: ReviewMaterials): Promise<ReviewMaterialPaths> {
+  await mkdir(dir, { mode: 0o700 });
   const paths: ReviewMaterialPaths = {
     diff: join(dir, "diff.patch"),
     details: join(dir, "pr.json"),

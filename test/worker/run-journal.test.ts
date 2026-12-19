@@ -81,6 +81,7 @@ describe("FileRunJournal", () => {
       reviews: 1,
       fixes: 0,
       fixing: true,
+      startedAt: 1_700_000_000_000,
       pr: { number: 12, url: "https://github.com/o/r/pull/12", headSha: "abc123" },
       verdict: { temperature: "要修正" as const, findings: [{ severity: "High" as const, location: "a.ts:1", summary: "x" }] },
       files: ["a.ts"],

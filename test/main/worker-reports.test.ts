@@ -59,12 +59,12 @@ describe("DelegatedWorkers", () => {
       expect(pushed[0]).toContain("相談する理由: 2 回直させても、直すべき指摘が残っています\n");
     });
 
-    it("レビューを終えられなかったら failed にし、理由を書く", () => {
+    it("レビューを終えられなかったら failed にし、理由を書き、必ず escalate を true にする", () => {
       const { workers, pushed } = setup();
 
       workers.observer.finished(DELEGATED, { ok: true, result: "済み" }, { rounds: 0, fixes: 0, error: "PR を探せませんでした: gh" });
 
-      expect(pushed[0]).toContain('<review rounds="0" fixes="0" outcome="failed" escalate="false">\nレビューを終えられませんでした: PR を探せませんでした: gh\n</review>');
+      expect(pushed[0]).toContain('<review rounds="0" fixes="0" outcome="failed" escalate="true">\nレビューを終えられませんでした: PR を探せませんでした: gh\n相談する理由: banto のレビューを終えられなかった');
     });
 
     it("レビュー役が相談を求めたら escalate を true にし、理由をエスケープして添える", () => {

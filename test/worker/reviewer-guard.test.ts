@@ -1,12 +1,45 @@
 import { describe, expect, it } from "bun:test";
 import * as guard from "../../src/worker/reviewer-guard";
-import { isWebappReviewSkill, reviewerToolDecision } from "../../src/worker/reviewer-guard";
+import { isWebappReviewSkill, reviewerToolDecision, SPECIALIST_REVIEWERS } from "../../src/worker/reviewer-guard";
 
 describe("reviewerToolDecision", () => {
-  it("読む道具・専門レビュワー・構造化の結果を通す", () => {
-    for (const tool of ["Read", "Grep", "Glob", "Agent", "Task", "StructuredOutput"]) {
+  it("読む道具と構造化の結果を通す", () => {
+    for (const tool of ["Read", "Grep", "Glob", "StructuredOutput"]) {
       expect(reviewerToolDecision(tool, {})).toEqual({ allow: true });
     }
+  });
+
+  it("Agent と Task は、専門レビュワーを頼むときだけ通す", () => {
+    for (const tool of ["Agent", "Task"]) {
+      expect(reviewerToolDecision(tool, { subagent_type: "yutaura-toolkit:security-reviewer", prompt: "x" })).toEqual({ allow: true });
+      expect(reviewerToolDecision(tool, { subagent_type: "sre-reviewer", prompt: "x" })).toEqual({ allow: true });
+      expect(reviewerToolDecision(tool, { subagent_type: "general-purpose", prompt: "x" }).allow).toBe(false);
+      expect(reviewerToolDecision(tool, { subagent_type: "other-plugin:security-reviewer", prompt: "x" }).allow).toBe(false);
+      expect(reviewerToolDecision(tool, { prompt: "x" }).allow).toBe(false);
+    }
+  });
+
+  it("専門レビュワーの許可リストを固定する", () => {
+    expect([...SPECIALIST_REVIEWERS]).toEqual([
+      "api-design-reviewer",
+      "audit-trail-reviewer",
+      "authn-reviewer",
+      "authz-reviewer",
+      "client-security-reviewer",
+      "concurrency-reviewer",
+      "db-design-reviewer",
+      "legal-reviewer",
+      "marketing-reviewer",
+      "payment-reviewer",
+      "performance-reviewer",
+      "security-reviewer",
+      "sre-reviewer",
+      "supply-chain-reviewer",
+    ]);
+  });
+
+  it.each(["isolation", "run_in_background", "model"])("専門レビュワーでも %s が付いていたら断る", (key) => {
+    expect(reviewerToolDecision("Agent", { subagent_type: "security-reviewer", prompt: "x", [key]: key === "run_in_background" ? false : "x" }).allow).toBe(false);
   });
 
   it("Skill は webapp-review だけを通す", () => {
