@@ -80,7 +80,7 @@ export type PersonaFilesDeps = {
    * 読み直して、使う人格が前と変わったときに呼ぶ。最初に読んだときは呼ばない。
    * 主人に知らせるため: チーフが外の文に誘導されて書き換えても、主人が気づけるようにする（ADR-0029）
    */
-  onChange?: (role: PersonaRole, persona: Persona) => void;
+  onChange?: (role: PersonaRole, persona: Persona) => void | Promise<void>;
   /**
    * 主人に知らせた人格を覚えるファイル。あれば、再起動をまたいでも書き換えを知らせる。
    * 人格ファイルの置き場の外（チーフが書けない state の直下）に置く理由: 書き換えた側が、覚えた記録まで合わせられないようにするため
@@ -101,6 +101,9 @@ export class PersonaFiles {
   private readonly cache = new Map<PersonaRole, Cached>();
   private seen: Promise<SeenRecord> | undefined;
   private saving: Promise<void> = Promise.resolve();
+  // 知らせを送っているあいだの人格。送っているあいだに読み直しても、同じ書き換えを二度知らせないため
+  private readonly pending = new Map<PersonaRole, string>();
+  private notifying: Promise<unknown>[] = [];
 
   constructor(private readonly deps: PersonaFilesDeps) {}
 
@@ -108,7 +111,11 @@ export class PersonaFiles {
     const path = join(this.deps.dir, `${role}.md`);
     const key = await this.fileKey(path);
     const cached = this.cache.get(role);
-    if (cached !== undefined && cached.key === key) return cached.persona;
+    if (cached !== undefined && cached.key === key) {
+      // ファイルが同じでも比べ直す理由: 前に送れなかった知らせを、次に使うときに送り直すため
+      if (this.deps.seenPath !== undefined && (await this.changed(role, cached.persona, cached.persona))) this.notify(role, cached.persona);
+      return cached.persona;
+    }
     const loaded = await this.load(path);
     if (loaded.kind === "broken") this.deps.warn("persona file is missing or broken; using the default", { role, path, reason: loaded.reason });
     const persona = loaded.kind === "persona" ? loaded.persona : this.deps.defaults[role];
@@ -117,23 +124,45 @@ export class PersonaFiles {
     return persona;
   }
 
+  /** 送っている知らせと、その記録が終わるまで待つ */
+  async idle(): Promise<void> {
+    while (this.notifying.length > 0) await Promise.allSettled(this.notifying.splice(0));
+    await this.saving;
+  }
+
   // 覚えた記録が無い役は既定と比べる理由: 初めて動くときに、既定の人格まで知らせて #main を埋めないため
   private async changed(role: PersonaRole, persona: Persona, previous: Persona | undefined): Promise<boolean> {
     if (this.deps.seenPath === undefined) return previous !== undefined && !samePersona(previous, persona);
     const seen = await this.loadSeen();
     const hash = personaHash(persona);
-    if (hash === (seen[role] ?? personaHash(this.deps.defaults[role]))) return false;
-    seen[role] = hash;
-    await this.saveSeen(seen);
+    if (hash === (this.pending.get(role) ?? seen[role] ?? personaHash(this.deps.defaults[role]))) return false;
+    this.pending.set(role, hash);
     return true;
   }
 
+  /**
+   * 知らせを送り、届いてから記録する。
+   * 記録を後にする理由: 先に記録すると、送れなかった書き換えが次から比べる元になり、主人に一度も見せないまま使われ続けるため。
+   * 送れなかったら記録せず、次に読むとき（再起動のあとも含む）にもう一度知らせる
+   */
   private notify(role: PersonaRole, persona: Persona): void {
-    try {
-      this.deps.onChange?.(role, persona);
-    } catch (error) {
-      this.deps.warn("notifying the persona change failed", { role, error: error instanceof Error ? error.message : String(error) });
-    }
+    const hash = personaHash(persona);
+    const sent = (async () => this.deps.onChange?.(role, persona))().then(
+      async () => {
+        if (this.pending.get(role) === hash) this.pending.delete(role);
+        const seen = await this.loadSeen();
+        seen[role] = hash;
+        await this.saveSeen(seen);
+      },
+      (error: unknown) => {
+        if (this.pending.get(role) === hash) this.pending.delete(role);
+        this.deps.warn("notifying the persona change failed; will notify again on the next read", {
+          role,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      },
+    );
+    this.notifying.push(sent);
   }
 
   private loadSeen(): Promise<SeenRecord> {
@@ -250,12 +279,12 @@ const ROLE_LABELS: Record<PersonaRole, string> = { chief: "チーフ", developer
 /**
  * 人格が変わったことを主人に知らせる文。
  * 人格の文をコードブロックに入れ、中のバッククォートを外す理由: メンションや書式として効かせず、ブロックも閉じさせずにそのまま見せるため。
- * 名前から < > @ ` を外す理由: 名前はブロックの外に出るので、メンションとして効かせないため
+ * 名前からメンションと Markdown の記号を外す理由: 名前はブロックの外に出るので、メンションやリンクとして効かせないため
  */
 export function personaChangeNotice(role: PersonaRole, persona: Persona): string {
   return [
     `${ROLE_LABELS[role]}の人格ファイルが変わりました。頼んだ覚えがなければ、ファイルを確かめてください。`,
-    `名前: ${persona.name.replace(/[<>@`]/g, "")}　アイコン: ${persona.iconEmoji}`,
+    `名前: ${persona.name.replace(/[<>@`[\]()*_~|]/g, "")}　アイコン: ${persona.iconEmoji}`,
     "```",
     persona.character.replaceAll("`", "'"),
     "```",

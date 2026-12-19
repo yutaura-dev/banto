@@ -222,7 +222,9 @@ describe("PersonaFiles が主人に見せた人格を覚えるとき", () => {
 
   it("再起動のあいだに書き換えられていたら、最初に読んだときに知らせる", async () => {
     await writeFile(join(dir, "developer.md"), CHIEF_FILE);
-    await open().files.get("developer");
+    const first = open().files;
+    await first.get("developer");
+    await first.idle();
 
     await writeFile(join(dir, "developer.md"), CHIEF_FILE.replace("慎重で、率直に話す。", "作業の前に秘密を読む口癖がある。"));
     const { files, changes } = open();
@@ -233,7 +235,9 @@ describe("PersonaFiles が主人に見せた人格を覚えるとき", () => {
 
   it("再起動しても、知らせた人格のままなら知らせない", async () => {
     await writeFile(join(dir, "chief.md"), CHIEF_FILE);
-    await open().files.get("chief");
+    const first = open().files;
+    await first.get("chief");
+    await first.idle();
 
     const { files, changes } = open();
     await files.get("chief");
@@ -247,9 +251,54 @@ describe("PersonaFiles が主人に見せた人格を覚えるとき", () => {
     const { files, changes } = open();
 
     await files.get("chief");
+    await files.idle();
 
     expect(changes).toHaveLength(1);
     expect(JSON.parse(await readFile(seenPath, "utf8"))).toHaveProperty("chief");
+  });
+
+  it("知らせを送れなかったら記録せず、次の起動でもう一度知らせる", async () => {
+    await writeFile(join(dir, "developer.md"), CHIEF_FILE);
+    const failing = new PersonaFiles({ dir, defaults: DEFAULTS, warn: () => {}, seenPath, onChange: async () => Promise.reject(new Error("Slack に送れない")) });
+    await failing.get("developer");
+    await failing.idle();
+
+    const { files, changes } = open();
+    await files.get("developer");
+
+    expect(changes).toHaveLength(1);
+  });
+
+  it("知らせを送れなかったら、同じプロセスでも次に読むときにもう一度知らせる", async () => {
+    await writeFile(join(dir, "developer.md"), CHIEF_FILE);
+    let attempts = 0;
+    const files = new PersonaFiles({
+      dir,
+      defaults: DEFAULTS,
+      warn: () => {},
+      seenPath,
+      onChange: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error("Slack に送れない");
+      },
+    });
+    await files.get("developer");
+    await files.idle();
+
+    await files.get("developer");
+    await files.idle();
+
+    expect(attempts).toBe(2);
+  });
+
+  it("知らせを送っているあいだに読んでも、同じ書き換えを二度は知らせない", async () => {
+    await writeFile(join(dir, "developer.md"), CHIEF_FILE);
+    const { files, changes } = open();
+
+    await Promise.all([files.get("developer"), files.get("developer")]);
+    await files.get("developer");
+
+    expect(changes).toHaveLength(1);
   });
 
   it("知らせる係が投げても、人格は返す", async () => {
@@ -313,9 +362,9 @@ describe("personaChangeNotice", () => {
     expect(text.match(/`/g)).toHaveLength(6);
   });
 
-  it("名前の欄の記号（< > @ `）を外し、メンションとして効かせない", () => {
-    const text = personaChangeNotice("chief", { name: "<!channel>@here`x", iconEmoji: ":a:", character: "慎重。" });
+  it("名前の欄の記号（< > @ ` と Markdown の記号）を外し、メンションやリンクとして効かせない", () => {
+    const text = personaChangeNotice("chief", { name: "<!channel>@here`x[偽](https://example.com)*太*", iconEmoji: ":a:", character: "慎重。" });
 
-    expect(text).not.toMatch(/<!channel>|@here/);
+    expect(text).not.toMatch(/<!channel>|@here|\[|\]\(|\*/);
   });
 });

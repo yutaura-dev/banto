@@ -156,7 +156,8 @@ const personaFiles = new PersonaFiles({
   // チーフを通さず #main に出す理由: チーフが誘導されて書き換えたときに、チーフの判断を通さずに主人へ見せるため
   onChange: (role, persona) => {
     console.warn("persona file changed", { role, name: persona.name, iconEmoji: persona.iconEmoji });
-    postPersonaChange(role, persona).catch((error: unknown) => console.error("posting the persona change failed", { error }));
+    // 失敗を返す理由: 送れなかった知らせを記録せず、次に読むときに送り直させるため
+    return postPersonaChange(role, persona);
   },
 });
 if (config.retiredEnvKeys.length > 0) {
