@@ -22,6 +22,32 @@ systemctl --user enable banto.service
 
 以後のデプロイは #main で番頭に頼む（主人のボタンで承認する）。
 
+## Bash の sandbox を有効にする
+
+番頭と手代の Bash を Claude Code の sandbox（bubblewrap）で動かすには、ホストに bubblewrap と socat を入れてから、env で有効にする（[ADR-0021](../docs/decisions/0021-bash-sandbox-per-session.md)）。既定は off で、入れる前に有効にすると起動をやめて理由をログに出す。
+
+主人の NixOS 設定（別リポジトリ）に足すもの:
+
+```nix
+{ pkgs, ... }:
+{
+  # banto.service の PATH（/run/current-system/sw/bin）から見えるようにする
+  environment.systemPackages = [ pkgs.bubblewrap pkgs.socat ];
+  # user namespace を止めていないこと。既定で true なので、false にしていなければ書かなくてよい
+  security.allowUserNamespaces = true;
+}
+```
+
+`nixos-rebuild switch` のあと:
+
+```sh
+echo 'BANTO_BASH_SANDBOX=on' >> ~/.config/banto/env
+systemctl --user restart banto.service
+journalctl --user -u banto -n 20     # 「Bash の sandbox に要るコマンドが PATH にありません」が出ていないか
+```
+
+足りないホストがあれば `BANTO_MAIN_BASH_SANDBOX_DOMAINS` / `BANTO_WORKER_BASH_SANDBOX_DOMAINS` に、手代に読ませたい場所があれば `BANTO_WORKER_BASH_SANDBOX_READ_PATHS` に足す（`.env` の説明を参照）。止めるときは `BANTO_BASH_SANDBOX=off` にして再起動する。
+
 ## 監督役の入れ替え
 
 監督役（`deploy/banto-deploy` と `deploy/systemd/` の unit）は、デプロイのときに番頭の `deploy` の道具が入れ替える（[ADR-0017](../docs/decisions/0017-replace-supervisor-on-owner-approval.md)）。

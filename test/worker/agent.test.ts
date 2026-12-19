@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { createAgentRunner, type AgentQueryOptions, type AgentRunnerOptions, type RunHooks } from "../../src/worker/agent";
 import type { ApprovalOutcome } from "../../src/worker/approval";
+import { workerSandboxSettings } from "../../src/worker/bash-sandbox";
 import { workerPermissionSettings } from "../../src/worker/file-access";
 import type { WorkerRun } from "../../src/worker/plan";
 import type { WorkerEvent } from "../../src/worker/progress";
@@ -114,6 +115,62 @@ describe("createAgentRunner", () => {
     await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
 
     expect(calls[0]?.options.settings).toEqual(workerPermissionSettings({ reposRoot: "/home/someone/work", home: "/home/someone" }));
+  });
+
+  it("Bash の sandbox を使わないときは、settings に sandbox を入れない", async () => {
+    const { query, calls } = fakeQuery(finishes);
+
+    await createAgentRunner({ ...ACCESS, env: {}, query })({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
+
+    expect(calls[0]?.options.settings.sandbox).toBeUndefined();
+  });
+
+  it("Bash の sandbox を使うときは、その run のために組み立てた sandbox の設定を権限の設定に添えて渡す", async () => {
+    const { query, calls } = fakeQuery(finishes);
+    const seen: WorkerRun[] = [];
+    const sandbox = workerSandboxSettings({
+      cwd: "/work",
+      reposRoot: "/home/someone/work",
+      home: "/home/someone",
+      pathDirs: [],
+      secretEnvFiles: ["/work/.env.local"],
+      extraDomains: [],
+      extraReadPaths: [],
+    });
+    const run = createAgentRunner({
+      ...ACCESS,
+      env: {},
+      query,
+      sandbox: async (target) => {
+        seen.push(target);
+        return sandbox;
+      },
+    });
+
+    await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
+
+    expect(seen).toEqual([{ kind: "start", sessionId: "s-1", cwd: "/work" }]);
+    expect(calls[0]?.options.settings).toEqual({
+      ...workerPermissionSettings({ reposRoot: "/home/someone/work", home: "/home/someone" }),
+      sandbox,
+    });
+  });
+
+  it("sandbox の設定を組み立てられなければ、sandbox なしで動かさずに失敗として返す", async () => {
+    const { query, calls } = fakeQuery(finishes);
+    const run = createAgentRunner({
+      ...ACCESS,
+      env: {},
+      query,
+      sandbox: async () => {
+        throw new Error("走査できません");
+      },
+    });
+
+    const outcome = await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
+
+    expect(calls).toEqual([]);
+    expect(outcome).toEqual({ ok: false, error: expect.stringContaining("走査できません") });
   });
 
   it("その run のための banto の道具を、主人に尋ねずに使えるようにして渡す", async () => {

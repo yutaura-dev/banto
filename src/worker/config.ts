@@ -30,6 +30,14 @@ export type WorkerConfig = {
   /** 主人の NixOS 設定のリポジトリ（ADR-0020）。無ければ番頭に nixos_switch の道具を出さない */
   nixosRepo?: string;
   claudeExecutable?: string;
+  /** Bash の sandbox（ADR-0021）。BANTO_BASH_SANDBOX=on のときだけある */
+  bashSandbox?: BashSandboxConfig;
+};
+
+/** 主人が env で足す、番頭と手代それぞれの sandbox の許可。既定の許可は bash-sandbox.ts が持つ。 */
+export type BashSandboxConfig = {
+  main: { extraDomains: string[] };
+  worker: { extraDomains: string[]; extraReadPaths: string[] };
 };
 
 export type SlackPersona = { username: string; iconEmoji: string };
@@ -89,7 +97,30 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
     ...(env.BANTO_DEPLOY_REPO ? { deployRepo: env.BANTO_DEPLOY_REPO } : {}),
     ...(env.BANTO_NIXOS_REPO ? { nixosRepo: env.BANTO_NIXOS_REPO } : {}),
     ...(env.BANTO_CLAUDE_EXECUTABLE ? { claudeExecutable: env.BANTO_CLAUDE_EXECUTABLE } : {}),
+    ...(parseBashSandboxSwitch(env.BANTO_BASH_SANDBOX) ? { bashSandbox: bashSandboxConfig(env) } : {}),
   };
+}
+
+// 既定を off にする理由: ホストに bubblewrap と socat が入るまで、番頭も手代も動かなくなるため（ADR-0021）
+function parseBashSandboxSwitch(value: string | undefined): boolean {
+  if (!value || value === "off") return false;
+  if (value === "on") return true;
+  throw new Error(`BANTO_BASH_SANDBOX must be on or off: ${value}`);
+}
+
+function bashSandboxConfig(env: Env): BashSandboxConfig {
+  const readPaths = commaList(env.BANTO_WORKER_BASH_SANDBOX_READ_PATHS);
+  // ~ や相対パスを断る理由: sandbox の設定では ~ や相対の意味が設定の層ごとに変わり、思った場所を指さないことがあるため
+  const relative = readPaths.filter((path) => !path.startsWith("/"));
+  if (relative.length > 0) throw new Error(`BANTO_WORKER_BASH_SANDBOX_READ_PATHS must list absolute paths: ${relative.join(", ")}`);
+  return {
+    main: { extraDomains: commaList(env.BANTO_MAIN_BASH_SANDBOX_DOMAINS) },
+    worker: { extraDomains: commaList(env.BANTO_WORKER_BASH_SANDBOX_DOMAINS), extraReadPaths: readPaths },
+  };
+}
+
+function commaList(value: string | undefined): string[] {
+  return (value ?? "").split(",").map((item) => item.trim()).filter((item) => item !== "");
 }
 
 function parseAllowedOrgs(value: string): ReadonlySet<string> {

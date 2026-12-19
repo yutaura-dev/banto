@@ -1,7 +1,8 @@
 import type { ApprovalRequest } from "../worker/agent";
 import { denialMessage, type ApprovalOutcome } from "../worker/approval";
 import { workerEnv } from "../worker/env";
-import { mainPermissionSettings, type PermissionSettings } from "../worker/file-access";
+import type { BashSandboxSettings } from "../worker/bash-sandbox";
+import { mainPermissionSettings, type SessionSettings } from "../worker/file-access";
 
 type PermissionDecision = { behavior: "allow" } | { behavior: "deny"; message: string };
 
@@ -17,7 +18,7 @@ export type MainQueryOptions = {
   env: Record<string, string>;
   permissionMode: "auto";
   settingSources: ("user" | "project")[];
-  settings: PermissionSettings;
+  settings: SessionSettings;
   sessionId?: string;
   resume?: string;
   pathToClaudeCodeExecutable?: string;
@@ -28,7 +29,10 @@ export type MainQueryOptions = {
   canUseTool: (toolName: string, input: Record<string, unknown>, options: { signal: AbortSignal }) => Promise<PermissionDecision>;
 };
 
-export type MainQuery = (params: { prompt: AsyncIterable<MainUserMessage>; options: MainQueryOptions }) => AsyncIterable<unknown>;
+/** 番頭のセッション。動いているあいだに Bash の sandbox の設定を差し替えられる（Agent SDK の Query.applyFlagSettings）。 */
+export type MainQueryHandle = AsyncIterable<unknown> & { applyFlagSettings?(settings: { sandbox: BashSandboxSettings }): Promise<void> };
+
+export type MainQuery = (params: { prompt: AsyncIterable<MainUserMessage>; options: MainQueryOptions }) => MainQueryHandle;
 
 export type MainSessionDeps = {
   query: MainQuery;
@@ -44,6 +48,8 @@ export type MainSessionDeps = {
   claudeExecutable?: string;
   /** 番頭が動いている様子を会話の場に出す係。入力を渡したことと、セッションから届いたメッセージを知らせる。 */
   status?: MainActivityObserver;
+  /** Bash の sandbox を使うとき、その時点の設定を組み立てる（ADR-0021） */
+  sandbox?: () => Promise<BashSandboxSettings>;
 };
 
 export type MainActivityObserver = {
@@ -58,13 +64,15 @@ const SUBSCRIPTION_KEY_SOURCE = "none";
 
 type QueuedInput = { text: string; threadId: string };
 
+type CurrentRun = { closed: boolean; abortController: AbortController; messages?: MainQueryHandle; failure?: string };
+
 /** 番頭の 1 つの長いセッション。開いたまま、届いた投稿を user メッセージとして押し込み続ける。 */
 export class MainSession {
   private readonly queue: QueuedInput[] = [];
   private wake: (() => void) | undefined;
   private sessionId: string | undefined;
   private currentThreadId: string | undefined;
-  private current: { closed: boolean; abortController: AbortController } | undefined;
+  private current: CurrentRun | undefined;
   private running = false;
 
   constructor(private readonly deps: MainSessionDeps) {
@@ -89,10 +97,18 @@ export class MainSession {
 
   /** セッションが終わるまで動かす。終わったら、呼び手が続けて動かせば同じセッションを再開する。 */
   async run(): Promise<MainRunOutcome> {
-    const run = { closed: false, abortController: new AbortController() };
+    let sandbox: BashSandboxSettings | undefined;
+    try {
+      sandbox = await this.deps.sandbox?.();
+    } catch (error) {
+      // sandbox なしで始めない理由: 主人が sandbox を有効にしたのに、黙って Bash の守りを外すことになるため
+      return { kind: "failed", error: sandboxFailure(error) };
+    }
+    const run: CurrentRun = { closed: false, abortController: new AbortController() };
     this.current = run;
     const resuming = this.sessionId;
-    const messages = this.deps.query({ prompt: this.inputs(run), options: this.options(run.abortController, resuming) });
+    const messages = this.deps.query({ prompt: this.inputs(run), options: this.options(run.abortController, resuming, sandbox) });
+    run.messages = messages;
     try {
       for await (const message of messages) {
         this.deps.status?.observe(message);
@@ -108,8 +124,10 @@ export class MainSession {
           await this.deps.state.saveSessionId(session_id);
         }
       }
+      if (run.failure !== undefined) return { kind: "failed", error: run.failure };
       return run.closed ? { kind: "stopped" } : { kind: "failed", error: "番頭のセッションが終わりました" };
     } catch (error) {
+      if (run.failure !== undefined) return { kind: "failed", error: run.failure };
       return { kind: "failed", error: error instanceof Error ? error.message : String(error) };
     } finally {
       this.deps.status?.ended();
@@ -120,7 +138,7 @@ export class MainSession {
     }
   }
 
-  private options(abortController: AbortController, resuming: string | undefined): MainQueryOptions {
+  private options(abortController: AbortController, resuming: string | undefined, sandbox: BashSandboxSettings | undefined): MainQueryOptions {
     return {
       cwd: this.deps.cwd,
       env: workerEnv(this.deps.env),
@@ -130,7 +148,7 @@ export class MainSession {
       permissionMode: "auto",
       settingSources: ["user", "project"],
       // 番頭も .env*.local を読まない理由: 番頭は手代の報告など外から届く文も読むので、値を読めると誘導されて漏らす経路になるため（ADR-0019）
-      settings: mainPermissionSettings(),
+      settings: sandbox === undefined ? mainPermissionSettings() : { ...mainPermissionSettings(), sandbox },
       ...(resuming === undefined ? { sessionId: this.deps.newSessionId() } : { resume: resuming }),
       ...(this.deps.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: this.deps.claudeExecutable }),
       mcpServers: this.deps.mcpServers,
@@ -146,16 +164,39 @@ export class MainSession {
     };
   }
 
-  private async *inputs(run: { closed: boolean }): AsyncGenerator<MainUserMessage> {
+  private async *inputs(run: CurrentRun): AsyncGenerator<MainUserMessage> {
     while (!run.closed) {
-      const next = this.queue.shift();
-      if (next === undefined) {
+      if (this.queue.length === 0) {
         await new Promise<void>((resolve) => (this.wake = resolve));
         continue;
       }
+      if (!(await this.refreshSandbox(run))) return;
+      const next = this.queue.shift();
+      if (next === undefined || run.closed) continue;
       this.currentThreadId = next.threadId;
       this.deps.status?.inputSent();
       yield { type: "user", message: { role: "user", content: next.text }, parent_tool_use_id: null };
     }
   }
+
+  /**
+   * 投稿を渡す前に、sandbox の設定を組み立て直して差し替える。
+   * 番頭のセッションは長く続き、そのあいだに手代の worktree が増えて .env*.local が写されるため（ADR-0021）。
+   * 組み立てられなければ、投稿を渡さずにセッションを終える。古い設定のまま新しい .env*.local を見せないため
+   */
+  private async refreshSandbox(run: CurrentRun): Promise<boolean> {
+    if (this.deps.sandbox === undefined || run.messages?.applyFlagSettings === undefined) return true;
+    try {
+      await run.messages.applyFlagSettings({ sandbox: await this.deps.sandbox() });
+      return true;
+    } catch (error) {
+      run.failure = sandboxFailure(error);
+      run.abortController.abort();
+      return false;
+    }
+  }
+}
+
+function sandboxFailure(error: unknown): string {
+  return `Bash の sandbox の設定を組み立てられませんでした: ${error instanceof Error ? error.message : String(error)}`;
 }

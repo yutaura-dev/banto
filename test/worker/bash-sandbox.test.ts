@@ -1,0 +1,241 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  DEFAULT_ALLOWED_DOMAINS,
+  commandDirsToReveal,
+  findCheckoutGitDirs,
+  findSecretEnvFiles,
+  mainSandboxSettings,
+  missingSandboxCommands,
+  sandboxUnavailableMessage,
+  workerSandboxSettings,
+} from "../../src/worker/bash-sandbox";
+
+describe("workerSandboxSettings", () => {
+  const base = {
+    cwd: "/home/someone/.local/state/banto/worktrees/org/repo/t1",
+    checkout: "/home/someone/work/org/repo",
+    reposRoot: "/home/someone/work",
+    home: "/home/someone",
+    pathDirs: ["/home/someone/.local/state/banto/tools/bun/bin", "/run/current-system/sw/bin"],
+    secretEnvFiles: ["/home/someone/work/org/repo/.env.local"],
+    extraDomains: [],
+    extraReadPaths: [],
+  };
+  const settings = workerSandboxSettings(base);
+
+  it("sandbox を有効にし、使えなければ動き出さず、sandbox の外での実行も許さない", () => {
+    expect(settings.enabled).toBe(true);
+    expect(settings.failIfUnavailable).toBe(true);
+    expect(settings.allowUnsandboxedCommands).toBe(false);
+  });
+
+  it("書き込みは、作業ディレクトリのほかに元の checkout の .git と bun のキャッシュだけを足す", () => {
+    expect(settings.filesystem.allowWrite).toEqual(["/home/someone/work/org/repo/.git", "/home/someone/.bun/install/cache"]);
+  });
+
+  it("元の checkout が分からなければ、.git への書き込みは足さない", () => {
+    const { checkout, ...rest } = base;
+    expect(workerSandboxSettings(rest).filesystem.allowWrite).toEqual(["/home/someone/.bun/install/cache"]);
+  });
+
+  it("ホームの下は隠し、見つけた .env*.local も隠す", () => {
+    expect(settings.filesystem.denyRead).toEqual(["/home/someone", "/home/someone/work/org/repo/.env.local"]);
+  });
+
+  it("ホームの下で読めるのは、作業場所・worktree・skill と plugin・git と gh の設定・bun・PATH のうちホームの下の場所だけ", () => {
+    expect(settings.filesystem.allowRead).toEqual([
+      "/home/someone/work",
+      "/home/someone/.local/state/banto/worktrees/org/repo/t1",
+      "/home/someone/.claude/skills",
+      "/home/someone/.claude/plugins",
+      "/home/someone/.gitconfig",
+      "/home/someone/.config/git",
+      "/home/someone/.config/gh",
+      "/home/someone/.bun",
+      "/home/someone/.local/state/banto/tools/bun/bin",
+    ]);
+  });
+
+  it("同じ場所は 1 度だけ並べる", () => {
+    const duplicated = workerSandboxSettings({ ...base, pathDirs: ["/home/someone/bin", "/home/someone/bin/", "/home/someone/.bun"] });
+    const allowRead = duplicated.filesystem.allowRead ?? [];
+    expect(allowRead.filter((path) => path === "/home/someone/bin")).toHaveLength(1);
+    expect(allowRead.filter((path) => path === "/home/someone/.bun")).toHaveLength(1);
+  });
+
+  it("主人が足した読み込み先とドメインを、既定のものに加える", () => {
+    const extended = workerSandboxSettings({ ...base, extraDomains: ["pypi.org"], extraReadPaths: ["/home/someone/.cargo"] });
+    expect(extended.filesystem.allowRead).toContain("/home/someone/.cargo");
+    expect(extended.network.allowedDomains).toEqual([...DEFAULT_ALLOWED_DOMAINS, "pypi.org"]);
+  });
+
+  it("ネットワークは既定の許可ドメインだけ", () => {
+    expect(settings.network.allowedDomains).toEqual([...DEFAULT_ALLOWED_DOMAINS]);
+  });
+});
+
+describe("mainSandboxSettings", () => {
+  const base = {
+    home: "/home/someone",
+    gitDirs: ["/home/someone/work/org/repo/.git"],
+    secretEnvFiles: ["/home/someone/work/org/repo/.env.local"],
+    extraDomains: [],
+  };
+  const settings = mainSandboxSettings(base);
+
+  it("sandbox を有効にし、使えなければ動き出さず、sandbox の外での実行も許さない", () => {
+    expect(settings.enabled).toBe(true);
+    expect(settings.failIfUnavailable).toBe(true);
+    expect(settings.allowUnsandboxedCommands).toBe(false);
+  });
+
+  it("書き込みは、作業ディレクトリと一時の場所のほかに、checkout の .git（fetch と worktree のため）と bun のキャッシュだけを足す", () => {
+    expect(settings.filesystem.allowWrite).toEqual(["/home/someone/work/org/repo/.git", "/home/someone/.bun/install/cache"]);
+  });
+
+  it("読み込みは広いまま、.env*.local と banto の env ファイルの置き場所だけを隠す", () => {
+    expect(settings.filesystem.denyRead).toEqual(["/home/someone/.config/banto", "/home/someone/work/org/repo/.env.local"]);
+    expect(settings.filesystem.allowRead).toBeUndefined();
+  });
+
+  it("主人が足したドメインを、既定のものに加える", () => {
+    expect(mainSandboxSettings({ ...base, extraDomains: ["example.com"] }).network.allowedDomains).toEqual([...DEFAULT_ALLOWED_DOMAINS, "example.com"]);
+  });
+});
+
+describe("DEFAULT_ALLOWED_DOMAINS", () => {
+  it("GitHub（git、gh、ダウンロード）と npm のレジストリに届く", () => {
+    expect(DEFAULT_ALLOWED_DOMAINS).toEqual(["github.com", "api.github.com", "codeload.github.com", "*.githubusercontent.com", "registry.npmjs.org"]);
+  });
+});
+
+describe("findSecretEnvFiles", () => {
+  let root: string;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "banto-sandbox-"));
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("見つけた .env*.local と、まだ無いがよく作られる名前を、根と .env のあるディレクトリについて並べる", async () => {
+    await mkdir(join(root, "apps", "web"), { recursive: true });
+    await writeFile(join(root, ".env.local"), "A=1");
+    await writeFile(join(root, "apps", "web", ".env"), "B=");
+    await writeFile(join(root, "apps", "web", ".env.staging.local"), "C=1");
+    await mkdir(join(root, "docs"));
+    await writeFile(join(root, "docs", "README.md"), "");
+
+    const found = await findSecretEnvFiles([root]);
+
+    expect(found).toEqual(
+      [
+        join(root, ".env.local"),
+        join(root, ".env.development.local"),
+        join(root, ".env.test.local"),
+        join(root, ".env.production.local"),
+        join(root, "apps", "web", ".env.local"),
+        join(root, "apps", "web", ".env.development.local"),
+        join(root, "apps", "web", ".env.test.local"),
+        join(root, "apps", "web", ".env.production.local"),
+        join(root, "apps", "web", ".env.staging.local"),
+      ].sort(),
+    );
+  });
+
+  it("node_modules と . で始まるディレクトリの中は探さない", async () => {
+    await mkdir(join(root, "node_modules", "pkg"), { recursive: true });
+    await writeFile(join(root, "node_modules", "pkg", ".env.local"), "A=1");
+    await mkdir(join(root, ".git"));
+    await writeFile(join(root, ".git", ".env.local"), "A=1");
+
+    const found = await findSecretEnvFiles([root]);
+
+    expect(found.some((path) => path.includes("node_modules") || path.includes(".git"))).toBe(false);
+  });
+
+  it("無い根は飛ばす", async () => {
+    expect(await findSecretEnvFiles([join(root, "missing")])).toEqual([]);
+  });
+});
+
+describe("commandDirsToReveal", () => {
+  let home: string;
+
+  beforeEach(async () => {
+    home = await mkdtemp(join(tmpdir(), "banto-sandbox-home-"));
+  });
+
+  afterEach(async () => {
+    await rm(home, { recursive: true, force: true });
+  });
+
+  it("ホームの下の PATH の場所を返し、ホームの外は返さない", async () => {
+    await mkdir(join(home, ".local", "bin"), { recursive: true });
+
+    expect(await commandDirsToReveal([join(home, ".local", "bin"), "/run/current-system/sw/bin"], home)).toEqual([join(home, ".local", "bin")]);
+  });
+
+  it("途中に symlink があれば、その symlink を置いたディレクトリを返す。ホームを隠すと symlink ごと見えなくなるため", async () => {
+    const store = await mkdtemp(join(tmpdir(), "banto-sandbox-store-"));
+    await mkdir(join(store, "bin"));
+    await mkdir(join(home, "tools"));
+    await symlink(store, join(home, "tools", "bun"));
+
+    expect(await commandDirsToReveal([join(home, "tools", "bun", "bin")], home)).toEqual([join(home, "tools")]);
+    await rm(store, { recursive: true, force: true });
+  });
+
+  it("無い場所はそのまま返す", async () => {
+    expect(await commandDirsToReveal([join(home, "missing", "bin")], home)).toEqual([join(home, "missing", "bin")]);
+  });
+});
+
+describe("findCheckoutGitDirs", () => {
+  let root: string;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "banto-sandbox-"));
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("<作業場所>/<org>/<repo>/.git のディレクトリを並べ、.git がファイル（worktree）のものは含めない", async () => {
+    await mkdir(join(root, "org", "repo", ".git"), { recursive: true });
+    await mkdir(join(root, "org", "plain"), { recursive: true });
+    await mkdir(join(root, "other", "wt"), { recursive: true });
+    await writeFile(join(root, "other", "wt", ".git"), "gitdir: /x");
+
+    expect(await findCheckoutGitDirs(root)).toEqual([join(root, "org", "repo", ".git")]);
+  });
+
+  it("作業場所が無ければ空", async () => {
+    expect(await findCheckoutGitDirs(join(root, "missing"))).toEqual([]);
+  });
+});
+
+describe("missingSandboxCommands", () => {
+  it("bubblewrap と socat のうち、PATH に無いものを返す", () => {
+    const which = (name: string) => (name === "socat" ? "/usr/bin/socat" : null);
+    expect(missingSandboxCommands(which)).toEqual(["bwrap"]);
+  });
+
+  it("どちらもあれば空", () => {
+    expect(missingSandboxCommands((name) => `/usr/bin/${name}`)).toEqual([]);
+  });
+});
+
+describe("sandboxUnavailableMessage", () => {
+  it("足りないコマンドと、止める方法を書く", () => {
+    const message = sandboxUnavailableMessage(["bwrap", "socat"]);
+    expect(message).toContain("bwrap, socat");
+    expect(message).toContain("BANTO_BASH_SANDBOX");
+  });
+});

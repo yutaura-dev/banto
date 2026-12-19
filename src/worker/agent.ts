@@ -1,7 +1,8 @@
 import type { McpServerConfig } from "@anthropic-ai/claude-agent-sdk";
 import { denialMessage, type ApprovalOutcome } from "./approval";
 import { workerEnv } from "./env";
-import { workerPermissionSettings, type PermissionSettings, type WorkerFileAccessOptions } from "./file-access";
+import type { BashSandboxSettings } from "./bash-sandbox";
+import { workerPermissionSettings, type SessionSettings, type WorkerFileAccessOptions } from "./file-access";
 import type { WorkerRun } from "./plan";
 import { WORKER_INSTRUCTIONS } from "./instructions";
 import { ProgressTracker, type WorkerEvent } from "./progress";
@@ -26,7 +27,7 @@ export type AgentQueryOptions = {
   env: Record<string, string>;
   permissionMode: "auto";
   settingSources: ("user" | "project")[];
-  settings: PermissionSettings;
+  settings: SessionSettings;
   mcpServers: Record<string, McpServerConfig>;
   allowedTools: string[];
   sessionId?: string;
@@ -49,6 +50,11 @@ export type AgentRunnerOptions = {
   fileAccess: WorkerFileAccessOptions;
   /** run ごとに作る理由: env_keys のように、その run の worktree に範囲を絞る道具があるため */
   tools: (run: WorkerRun) => WorkerTools;
+  /**
+   * Bash の sandbox を使うとき、その run のための設定を組み立てる（ADR-0021）。
+   * run ごとにする理由: 隠す .env*.local を、run を始めるときの worktree と checkout から探すため
+   */
+  sandbox?: (run: WorkerRun) => Promise<BashSandboxSettings>;
   claudeExecutable?: string;
 };
 
@@ -60,6 +66,13 @@ export function createAgentRunner(options: AgentRunnerOptions) {
   const settings = workerPermissionSettings(options.fileAccess);
 
   return async (run: WorkerRun, prompt: string, hooks: RunHooks): Promise<WorkerOutcome> => {
+    let sandbox: BashSandboxSettings | undefined;
+    try {
+      sandbox = await options.sandbox?.(run);
+    } catch (error) {
+      // sandbox なしで続けない理由: 主人が sandbox を有効にしたのに、黙って Bash の守りを外すことになるため
+      return { ok: false, error: `Bash の sandbox の設定を組み立てられませんでした: ${error instanceof Error ? error.message : String(error)}` };
+    }
     const abortController = new AbortController();
     const tracker = new ProgressTracker();
     const messages = options.query({
@@ -71,7 +84,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
         permissionMode: "auto",
         // local を読まない理由: worktree には主人の手元の .claude/settings.local.json が無く、読んでも効かないため。
         settingSources: ["user", "project"],
-        settings,
+        settings: sandbox === undefined ? settings : { ...settings, sandbox },
         ...options.tools(run),
         ...(run.kind === "start" ? { sessionId: run.sessionId } : { resume: run.sessionId }),
         ...(options.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: options.claudeExecutable }),
