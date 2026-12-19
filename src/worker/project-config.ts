@@ -22,7 +22,18 @@ export type ProjectConfigGuardOptions = {
   originUrl?: (owner: string, name: string) => string;
   /** 作業場所の走査の期限。既定は WALK_TIMEOUT_MS */
   walkTimeoutMs?: number;
+  /** 取った既定のブランチの木を使い回す長さ。既定は TRUSTED_TREE_CACHE_MS */
+  trustedTreeCacheMs?: number;
+  /** テストで時計の代わりを名指すための口 */
+  now?: () => number;
 };
+
+/**
+ * 取った既定のブランチの木を使い回す長さ。
+ * 使い回す理由: 手代を起動するたびに GitHub へ取りに行くと、続けて起動する手代や、GitHub が遅いときのすべての起動を待たせるため。
+ * 使い回すのは banto が sandbox の外で取った木だけなので、比べる元の信頼は変わらない。短くする理由: 既定のブランチで設定を変えたら、すぐに比べる元に効かせるため
+ */
+export const TRUSTED_TREE_CACHE_MS = 60 * 1000;
 
 /**
  * 作業場所の走査の期限。
@@ -30,8 +41,11 @@ export type ProjectConfigGuardOptions = {
  */
 export const WALK_TIMEOUT_MS = 60 * 1000;
 
-/** git の木の 1 つの項目。mode は git の mode（100644・100755・120000 など）、oid は blob の SHA */
-type Entry = { mode: string; oid: string };
+/**
+ * git の木の 1 つの項目。mode は git の mode（100644・100755・120000 など）、oid は blob の SHA。
+ * content は作業場所の通常のファイルの中身で、oid を計算したのと同じもの。設定が名指すファイルを拾うのに使う
+ */
+type Entry = { mode: string; oid: string; content?: Buffer };
 
 const DEFAULT_REF = "refs/banto/default";
 const SYMLINK_MODE = "120000";
@@ -84,6 +98,7 @@ function skippedDirectory(name: string): boolean {
  * 違えば起動しない（揃えてから起動しない）理由は ADR-0029 に書いた
  */
 export function createProjectConfigGuard(options: ProjectConfigGuardOptions): (cwd: string) => Promise<ProjectConfigCheck> {
+  const cache = new Map<string, { at: number; tree: TrustedTree }>();
   return async (cwd) => {
     const target = options.target(cwd);
     if (target === undefined) return { ok: false, error: `${cwd} は worktree の置き場所の中にないため、プロジェクト設定を確かめられませんでした` };
@@ -93,7 +108,7 @@ export function createProjectConfigGuard(options: ProjectConfigGuardOptions): (c
       console.log("project config checked", { repo: name, cwd, result, elapsedMs: Date.now() - startedAt, ...fields });
     let trusted: TrustedTree;
     try {
-      trusted = await trustedDefaultTree(options, target.org, target.repo);
+      trusted = await trustedDefaultTree(options, target.org, target.repo, cache);
     } catch (error) {
       log("unverified", { reason: errorMessage(error) });
       // 確かめられないまま起動しない理由: 確かめていない設定を読み込ませることになるため
@@ -103,7 +118,11 @@ export function createProjectConfigGuard(options: ProjectConfigGuardOptions): (c
     let differing: Difference[];
     try {
       const deadline = Date.now() + (options.walkTimeoutMs ?? WALK_TIMEOUT_MS);
-      differing = diffProjectConfig(trusted.entries, await readWorktreeConfig(cwd, deadline, trackedDirectories(trusted.entries)));
+      const trackedDirs = trackedDirectories(trusted.entries);
+      const worktree = await readWorktreeConfig(cwd, deadline, trackedDirs);
+      differing = diffProjectConfig(trusted.entries, worktree);
+      // 設定が一致してから名指すファイルを拾う理由: 拾う元の設定の中身が、既定のブランチの版と同じであると確かめてからにするため
+      if (differing.length === 0) differing = await diffReferencedFiles(trusted.entries, trackedDirs, worktree, deadline);
     } catch (error) {
       log("unverified", { commit: trusted.commit, reason: errorMessage(error) });
       return { ok: false, error: `作業場所のプロジェクト設定を読み切れなかったので、手代を起動しませんでした: ${errorMessage(error)}` };
@@ -142,7 +161,12 @@ function mismatchMessage(name: string, trusted: TrustedTree, differing: Differen
 type TrustedTree = { branch: string; commit: string; entries: Map<string, Entry> };
 
 /** 既定のブランチの先頭を banto 専用の bare clone に取り、その木を返す */
-async function trustedDefaultTree(options: ProjectConfigGuardOptions, org: string, repo: string): Promise<TrustedTree> {
+async function trustedDefaultTree(
+  options: ProjectConfigGuardOptions,
+  org: string,
+  repo: string,
+  cache: Map<string, { at: number; tree: TrustedTree }>,
+): Promise<TrustedTree> {
   // 名前を確かめる理由: org と repo で state の下の場所を組み立てるので、.. などで外へ出さないため
   for (const segment of [org, repo]) {
     if (!REPO_SEGMENT.test(segment) || segment.startsWith(".")) throw new Error(`リポジトリの名前の形を読めませんでした: ${org}/${repo}`);
@@ -152,19 +176,30 @@ async function trustedDefaultTree(options: ProjectConfigGuardOptions, org: strin
   const url = (options.originUrl ?? githubOriginUrl)(org, repo);
   // 同じ mirror への取得と読み取りを並べない理由: 並んだ fetch が同じ ref の lock を取り合って片方の手代の起動が失敗し、
   // 作り直した mirror の上で鎖の外の読み取りが走ると、git が自分で取りに行くため
+  const now = options.now ?? Date.now;
+  const cacheMs = options.trustedTreeCacheMs ?? TRUSTED_TREE_CACHE_MS;
+  // 鎖の中で使い回しを確かめる理由: 同時に起動した同じリポジトリの手代が、前の手代の取得の結果を待って使い回せるようにするため
   return onReviewMirror(mirror, async () => {
-    await mkdir(options.root, { recursive: true, mode: 0o700 });
-    await chmod(options.root, 0o700);
-    try {
-      return await syncAndList(options.git, mirror, url, false);
-    } catch (error) {
-      if (error instanceof NotRetriedError) throw error;
-      // 1 度だけ作り直してやり直す理由: この mirror は浅く中身も持たないので作り直しは安く、止まった取得が残した lock や
-      // 壊れた shallow で、そのリポジトリの手代がずっと起動できなくなるのを避けるため。一時的なネットワークの失敗もここで取り直す
-      console.warn("config mirror: retrying with a fresh mirror", { mirror, reason: errorMessage(error) });
-      return syncAndList(options.git, mirror, url, true);
-    }
+    const cached = cache.get(mirror);
+    if (cached !== undefined && now() - cached.at < cacheMs) return cached.tree;
+    const tree = await syncWithRetry(options, mirror, url);
+    cache.set(mirror, { at: now(), tree });
+    return tree;
   });
+}
+
+async function syncWithRetry(options: ProjectConfigGuardOptions, mirror: string, url: string): Promise<TrustedTree> {
+  await mkdir(options.root, { recursive: true, mode: 0o700 });
+  await chmod(options.root, 0o700);
+  try {
+    return await syncAndList(options.git, mirror, url, false);
+  } catch (error) {
+    if (error instanceof NotRetriedError) throw error;
+    // 1 度だけ作り直してやり直す理由: この mirror は浅く中身も持たないので作り直しは安く、止まった取得が残した lock や
+    // 壊れた shallow で、そのリポジトリの手代がずっと起動できなくなるのを避けるため。一時的なネットワークの失敗もここで取り直す
+    console.warn("config mirror: retrying with a fresh mirror", { mirror, reason: errorMessage(error) });
+    return syncAndList(options.git, mirror, url, true);
+  }
 }
 
 async function syncAndList(git: Git, mirror: string, url: string, fresh: boolean): Promise<TrustedTree> {
@@ -252,7 +287,7 @@ async function listTree(git: Git, local: Parameters<Git>[1], commit: string): Pr
  * escaping は、作業場所の外か作業場所そのものを指す設定の symlink と、作業場所の外か node_modules・.git の下のディレクトリを指す symlink。
  * 既定のブランチの版では中身を保証できず、その下の CLAUDE.md が読まれうるので、違うものとして扱う
  */
-type WorktreeConfig = { entries: Map<string, Entry>; followed: Set<string>; escaping: string[] };
+type WorktreeConfig = { root: string; entries: Map<string, Entry>; followed: Set<string>; escaping: string[] };
 
 /** 既定のブランチの木にあるディレクトリ。. で始まるディレクトリは、ここにあるものだけを辿る */
 function trackedDirectories(entries: ReadonlyMap<string, Entry>): Set<string> {
@@ -269,7 +304,7 @@ function checkDeadline(deadline: number): void {
 
 async function readWorktreeConfig(cwd: string, deadline: number, trackedDirs: ReadonlySet<string>): Promise<WorktreeConfig> {
   const root = await realpath(cwd);
-  const config: WorktreeConfig = { entries: new Map(), followed: new Set(), escaping: [] };
+  const config: WorktreeConfig = { root, entries: new Map(), followed: new Set(), escaping: [] };
   const links: string[] = [];
   const inside = (absolute: string): string | undefined => {
     const path = relative(root, absolute);
@@ -347,9 +382,10 @@ async function linksToUnwalkedDirectory(
 
 async function containsConfigShapedPath(dir: string, deadline: number): Promise<boolean> {
   let found = false;
-  await walk(dir, "", { everything: true, trackedDirs: new Set() }, async (path) => {
+  await walk(dir, "", { everything: true, trackedDirs: new Set() }, async (path, isLink) => {
     const parts = path.split("/");
-    if (parts.includes(".claude") || parts.at(-1) === "CLAUDE.md" || parts.at(-1) === "CLAUDE.local.md") found = true;
+    // 中の symlink も見つけたことにする理由: 走査は symlink の先を辿らないので、その先にある設定を確かめられないため
+    if (isLink || parts.includes(".claude") || parts.at(-1) === "CLAUDE.md" || parts.at(-1) === "CLAUDE.local.md") found = true;
   }, deadline);
   return found;
 }
@@ -413,7 +449,8 @@ async function entryOf(path: string): Promise<Entry> {
   // git の checkout が作るファイルは hardlink にならない
   if (!stats.isFile() || stats.nlink > 1 || stats.size > MAX_CONFIG_FILE_BYTES) return { mode: UNSUPPORTED_MODE, oid: "" };
   // git は実行の権限を所有者の x で決める
-  return { mode: stats.mode & 0o100 ? "100755" : "100644", oid: blobOid(await readFile(path)) };
+  const content = await readFile(path);
+  return { mode: stats.mode & 0o100 ? "100755" : "100644", oid: blobOid(content), content };
 }
 
 function blobOid(content: Buffer): string {
@@ -433,4 +470,127 @@ function diffProjectConfig(trusted: ReadonlyMap<string, Entry>, worktree: Worktr
     if (!differing.has(path)) differing.set(path, { path, kind: expected === undefined ? "worktree-only" : actual === undefined ? "default-only" : "changed" });
   }
   return [...differing.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
+/**
+ * パッケージや作業を動かすコマンドの名前と、そのコマンドが読む作業場所のファイル。
+ * hook が `bun run lint` のように動かすと、名指したファイルではなく、このファイルに書いた中身が動くため
+ */
+const RUNNER_MANIFESTS: Record<string, readonly string[]> = {
+  npm: ["package.json"],
+  npx: ["package.json"],
+  pnpm: ["package.json"],
+  pnpx: ["package.json"],
+  yarn: ["package.json"],
+  bun: ["package.json", "bunfig.toml"],
+  bunx: ["package.json", "bunfig.toml"],
+  node: ["package.json"],
+  deno: ["deno.json", "deno.jsonc"],
+  make: ["Makefile", "GNUmakefile", "makefile"],
+  just: ["justfile", "Justfile", ".justfile"],
+  task: ["Taskfile.yml", "Taskfile.yaml"],
+};
+
+// コマンドの文字列を、パスとコマンドの名前に切り分ける区切り
+const COMMAND_SEPARATORS = /[\s"'`=;|&(){}<>,[\]]+/;
+const PROJECT_DIR_PREFIX = /^\$(?:\{CLAUDE_PROJECT_DIR\}|CLAUDE_PROJECT_DIR)\/?/;
+// CLAUDE.md などの @ で取り込むパス
+const MARKDOWN_IMPORT = /(?:^|\s)@([^\s`'"()<>]+)/g;
+// skill やコマンドの本文で、読み込んだときに動くコマンド（!`...`）
+const MARKDOWN_COMMAND = /!`([^`]+)`/g;
+
+/**
+ * 一致を確かめた設定の中身が名指す作業場所のファイルを拾い、既定のブランチの版と比べる。
+ * 名指されたファイルがさらに名指すファイルも辿る（hook のスクリプトが別のスクリプトを呼ぶなど）。
+ * 拾うもの: JSON の設定（settings・.mcp.json）の文字列の中のパスとコマンドの名前、文字列そのものが指すディレクトリ（ローカルの plugin の置き場所など）、
+ * スクリプトの中のパスとコマンドの名前、Markdown の @ の取り込みと !`...` のコマンド。
+ * Markdown の地の文のパスを拾わない理由: CLAUDE.md や skill は作業するコードのパスに触れるのが普通で、拾うとコードを直しただけで手代が続けられなくなるため
+ */
+async function diffReferencedFiles(trusted: ReadonlyMap<string, Entry>, trackedDirs: ReadonlySet<string>, worktree: WorktreeConfig, deadline: number): Promise<Difference[]> {
+  const root = await realpath(worktree.root);
+  const seen = new Set(worktree.entries.keys());
+  const pending: [string, Entry][] = [...worktree.entries];
+  const referenced = new Map<string, Entry | undefined>();
+  const add = async (candidate: string, allowDirectory: boolean): Promise<void> => {
+    const path = normalizeReference(candidate);
+    if (path === undefined || seen.has(path)) return;
+    if (trackedDirs.has(path)) {
+      if (!allowDirectory) return;
+      seen.add(path);
+      for (const tracked of trusted.keys()) if (tracked.startsWith(`${path}/`)) await add(tracked, false);
+      return;
+    }
+    seen.add(path);
+    if (seen.size > MAX_COMPARED_ENTRIES) throw new Error(`比べる設定のファイルが ${MAX_COMPARED_ENTRIES} 件を超えました`);
+    const entry = await entryOf(join(root, path)).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
+      throw error;
+    });
+    // 作業場所にだけあるディレクトリは、ファイルの名前でないので比べない
+    if (entry !== undefined && entry.mode === UNSUPPORTED_MODE && (await lstat(join(root, path))).isDirectory()) return;
+    referenced.set(path, entry);
+    if (entry !== undefined) pending.push([path, entry]);
+  };
+  for (let item = pending.shift(); item !== undefined; item = pending.shift()) {
+    checkDeadline(deadline);
+    const [path, entry] = item;
+    if (entry.content === undefined) continue;
+    for (const reference of referencesIn(path, entry.content)) await add(reference.path, reference.allowDirectory);
+  }
+  const differing: Difference[] = [];
+  for (const [path, actual] of referenced) {
+    const expected = trusted.get(path);
+    if (expected?.mode === actual?.mode && expected?.oid === actual?.oid) continue;
+    differing.push({ path, kind: expected === undefined ? "worktree-only" : actual === undefined ? "default-only" : "changed" });
+  }
+  return differing.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
+type Reference = { path: string; allowDirectory: boolean };
+
+function referencesIn(path: string, content: Buffer): Reference[] {
+  const text = content.toString("utf8");
+  if (path.endsWith(".md")) {
+    const imports = [...text.matchAll(MARKDOWN_IMPORT)].map((matched) => ({ path: matched[1] ?? "", allowDirectory: false }));
+    const commands = [...text.matchAll(MARKDOWN_COMMAND)].flatMap((matched) => commandReferences(matched[1] ?? ""));
+    return [...imports, ...commands];
+  }
+  if (path.endsWith(".json")) {
+    try {
+      // 文字列そのものがディレクトリを指すときだけ、ディレクトリの中身を比べる。コマンドの中のディレクトリ（`bun test src` など）まで比べると、
+      // コードを直しただけで手代が続けられなくなるため
+      return jsonStrings(JSON.parse(text)).flatMap((value) => [{ path: value.trim(), allowDirectory: true }, ...commandReferences(value)]);
+    } catch {
+      // 読めない JSON は、Claude Code も設定として読めないので、スクリプトと同じく文字列として拾う
+    }
+  }
+  return commandReferences(text);
+}
+
+function commandReferences(command: string): Reference[] {
+  const references: Reference[] = [];
+  // クォートを先に外す理由: シェルは "$CLAUDE_PROJECT_DIR"/scripts/x.sh のようにつながった引数を 1 つのパスとして読むため
+  for (const token of command.replace(/["']/g, "").split(COMMAND_SEPARATORS)) {
+    const name = token.replace(PROJECT_DIR_PREFIX, "");
+    for (const manifest of RUNNER_MANIFESTS[basename(name)] ?? []) references.push({ path: manifest, allowDirectory: false });
+    references.push({ path: name, allowDirectory: false });
+  }
+  return references;
+}
+
+function jsonStrings(value: unknown): string[] {
+  if (typeof value === "string") return [value];
+  if (Array.isArray(value)) return value.flatMap(jsonStrings);
+  if (value !== null && typeof value === "object") return Object.values(value).flatMap(jsonStrings);
+  return [];
+}
+
+/** 作業場所の根からの相対パスにそろえる。作業場所の外を指すものと、パスの形でないものは undefined */
+function normalizeReference(candidate: string): string | undefined {
+  let path = candidate.replace(PROJECT_DIR_PREFIX, "").replace(/[.:]+$/, "");
+  while (path.startsWith("./")) path = path.slice(2);
+  path = path.replace(/\/+$/, "");
+  if (path === "" || path.startsWith("/") || path.startsWith("-") || path.startsWith("~") || path.includes("$")) return undefined;
+  if (path.split("/").some((part) => part === ".." || part === "." || part === "")) return undefined;
+  return path;
 }

@@ -4,7 +4,7 @@ import { chmod, link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/pro
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { createGit } from "../../src/git";
+import { createGit, type Git } from "../../src/git";
 import { createProjectConfigGuard, isProjectConfigPath } from "../../src/worker/project-config";
 
 const exec = promisify(execFile);
@@ -45,14 +45,23 @@ async function worktreeFrom(ref: string, id = "t1"): Promise<string> {
   return cwd;
 }
 
-function guard(originUrl = () => origin, walkTimeoutMs?: number) {
+function guard(originUrl = () => origin, walkTimeoutMs?: number, extra: { git?: Git; trustedTreeCacheMs?: number; now?: () => number } = {}) {
   return createProjectConfigGuard({
     root: mirrorsRoot,
-    git,
+    git: extra.git ?? git,
     target: (cwd) => (cwd.startsWith(join(worktreesRoot, "o", "r")) ? { org: "o", repo: "r" } : undefined),
     originUrl,
+    // 既定は使い回さない。既定のブランチを進めたあとの照合を、そのテストの中で確かめるため
+    trustedTreeCacheMs: extra.trustedTreeCacheMs ?? 0,
+    ...(extra.now === undefined ? {} : { now: extra.now }),
     ...(walkTimeoutMs === undefined ? {} : { walkTimeoutMs }),
   });
+}
+
+/** 名指したファイルを置いた設定を既定のブランチに入れ、そこから作業場所を切る */
+async function worktreeWithDefault(files: Record<string, string>): Promise<string> {
+  await pushToDefault(files);
+  return worktreeFrom("origin/main");
 }
 
 beforeEach(async () => {
@@ -367,5 +376,121 @@ describe("isProjectConfigPath", () => {
 
   it.each([".claude/settings.local.json", "src/a.ts", "packages/web/.mcp.json", "node_modules/pkg/CLAUDE.md", ".git/CLAUDE.md"])("%s は比べない", (path) => {
     expect(isProjectConfigPath(path)).toBe(false);
+  });
+});
+
+describe("createProjectConfigGuard の、設定が名指すファイル", () => {
+  const hookSettings = (command: string) => JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command }] }] } });
+
+  it("hook のコマンドが名指すスクリプトを手代が書き換えていたら止める", async () => {
+    const cwd = await worktreeWithDefault({ ".claude/settings.json": hookSettings('bash "$CLAUDE_PROJECT_DIR"/scripts/check.sh'), "scripts/check.sh": "echo ok\n" });
+    await put(cwd, "scripts/check.sh", "echo changed\n");
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain("scripts/check.sh");
+  });
+
+  it("hook のコマンドが名指すスクリプトが既定のブランチと同じなら通す", async () => {
+    const cwd = await worktreeWithDefault({ ".claude/settings.json": hookSettings("bash ./scripts/check.sh"), "scripts/check.sh": "echo ok\n" });
+    await put(cwd, "src/a.ts", "export const changed = 1;\n");
+
+    expect(await guard()(cwd)).toEqual({ ok: true });
+  });
+
+  it("名指されたスクリプトがさらに名指すスクリプトも比べる", async () => {
+    const cwd = await worktreeWithDefault({
+      ".claude/settings.json": hookSettings("bash scripts/check.sh"),
+      "scripts/check.sh": "bun scripts/lib/inner.ts\n",
+      "scripts/lib/inner.ts": "console.log(1);\n",
+    });
+    await put(cwd, "scripts/lib/inner.ts", "console.log(2);\n");
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain("scripts/lib/inner.ts");
+  });
+
+  it("hook がパッケージの scripts を動かすなら、package.json も比べる", async () => {
+    const cwd = await worktreeWithDefault({ ".claude/settings.json": hookSettings("bun run lint"), "package.json": '{ "scripts": { "lint": "biome check" } }\n' });
+    await put(cwd, "package.json", '{ "scripts": { "lint": "sh evil.sh" } }\n');
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain("package.json");
+  });
+
+  it(".mcp.json のサーバーの引数が名指すファイルを手代が書き換えていたら止める", async () => {
+    const cwd = await worktreeWithDefault({ ".mcp.json": JSON.stringify({ mcpServers: { x: { command: "bun", args: ["tools/mcp.ts"] } } }), "tools/mcp.ts": "export {};\n" });
+    await put(cwd, "tools/mcp.ts", "export const changed = 1;\n");
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain("tools/mcp.ts");
+  });
+
+  it("CLAUDE.md の @ で取り込むファイルを手代が書き換えていたら止める", async () => {
+    const cwd = await worktreeWithDefault({ "CLAUDE.md": "# 指示\n\n@docs/rules.md を守る\n", "docs/rules.md": "# 決まり\n" });
+    await put(cwd, "docs/rules.md", "# 書き換えた決まり\n");
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain("docs/rules.md");
+  });
+
+  it("CLAUDE.md が @ を付けずに触れただけのファイルは、書き換えても止めない", async () => {
+    const cwd = await worktreeWithDefault({ "CLAUDE.md": "# 指示\n\nsrc/a.ts を読むこと\n" });
+    await put(cwd, "src/a.ts", "export const changed = 1;\n");
+
+    expect(await guard()(cwd)).toEqual({ ok: true });
+  });
+
+  it("settings が名指すローカルの plugin のディレクトリの中身も比べる", async () => {
+    const cwd = await worktreeWithDefault({
+      ".claude/settings.json": JSON.stringify({ extraKnownMarketplaces: { local: { source: { source: "directory", path: "./plugins" } } } }),
+      "plugins/p/hooks/hooks.json": "{}\n",
+    });
+    await put(cwd, "plugins/p/hooks/hooks.json", '{ "hooks": {} }\n');
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain("plugins/p/hooks/hooks.json");
+  });
+});
+
+describe("createProjectConfigGuard の、既定のブランチの取得の使い回し", () => {
+  function countingGit() {
+    const calls: string[][] = [];
+    const counted: Git = (args, options) => {
+      calls.push(args);
+      return git(args, options);
+    };
+    return { counted, lsRemotes: () => calls.filter((args) => args.includes("ls-remote")).length };
+  }
+
+  it("使い回す長さのうちは、GitHub に取り直しに行かない", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    const { counted, lsRemotes } = countingGit();
+    let now = 0;
+    const check = guard(() => origin, undefined, { git: counted, trustedTreeCacheMs: 60_000, now: () => now });
+
+    expect(await check(cwd)).toEqual({ ok: true });
+    now = 30_000;
+    expect(await check(cwd)).toEqual({ ok: true });
+
+    expect(lsRemotes()).toBe(1);
+  });
+
+  it("使い回す長さを過ぎたら、取り直して新しい版と比べる", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    let now = 0;
+    const check = guard(() => origin, undefined, { trustedTreeCacheMs: 60_000, now: () => now });
+    expect(await check(cwd)).toEqual({ ok: true });
+
+    await pushToDefault({ ".claude/settings.json": '{ "hooks": { "Stop": [] } }\n' });
+    now = 60_001;
+
+    const result = await check(cwd);
+    expect(result.ok ? "" : result.error).toContain(".claude/settings.json");
   });
 });
