@@ -77,7 +77,8 @@ import { summarizeSweep, WorktreeSweeper, type SweepResult } from "./worker/work
 import { installProcessGuards } from "./process-guard";
 import { stopDescendants } from "./process-tree";
 import { stopWorkers } from "./shutdown";
-import { personaChangeNotice, PersonaFiles, personaRejectNotice, withPersona, type Persona, type PersonaRejection, type PersonaRole } from "./persona";
+import { identityCardInput, personaChangeNotice, PersonaFiles, personaRejectNotice, withPersona, type Persona, type PersonaRejection, type PersonaRole } from "./persona";
+import { slackReservedNames } from "./adapters/slack/reserved-names";
 import { createPersonaReviewer, type PersonaReviewQuery } from "./persona-review";
 
 // 承認待ちの手代は同時実行の枠を使い続けるので、主人が離れている間に枠が埋まりきらない長さにする
@@ -234,6 +235,29 @@ const personaFiles = new PersonaFiles({
   onReject: (role, rejection) => {
     console.warn("persona file not used", { role, kind: rejection.kind });
     return postPersonaRejection(role, rejection);
+  },
+  // 名前とアイコンは見分けに使う線なので、変えるときは効かせる前に主人のカードに出す（ADR-0037 の段 1）
+  identity: {
+    ask: async (role, { before, after }) => {
+      await slackConnected;
+      return askOwner(
+        mainChannelConversation,
+        mainChannelId,
+        { id: crypto.randomUUID(), toolName: "人格の名前とアイコンの変更", input: identityCardInput(role, before, after) },
+        new AbortController().signal,
+      );
+    },
+    reservedNames: async () => {
+      await slackConnected;
+      return slackReservedNames(
+        {
+          auth: { test: () => slack.client.auth.test({ token: config.slack.botToken }) },
+          users: { info: (args) => slack.client.users.info({ ...args, token: config.slack.botToken }) },
+          bots: { info: (args) => slack.client.bots.info({ ...args, token: config.slack.botToken }) },
+        },
+        config.ownerId,
+      );
+    },
   },
 });
 if (config.retiredEnvKeys.length > 0) {
