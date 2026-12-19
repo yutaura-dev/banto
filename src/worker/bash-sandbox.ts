@@ -89,6 +89,20 @@ export function workerSandboxSettings(options: WorkerSandboxOptions): BashSandbo
   };
 }
 
+/**
+ * 手代の sandbox で隠す .env*.local を探す根。読めるようにする場所のうち、リポジトリや主人の足した場所を並べる。
+ * 自分の checkout だけでなく作業場所ごと探す理由: 手代は作業場所（reposRoot）ごと読めるので、ほかのリポジトリの checkout の
+ * .env*.local も読める範囲に入るため。読める範囲を自分の checkout まで狭めない理由: 作業場所ごと読ませるのは主人の要望で
+ * 決めたこと（ADR-0019、ADR-0021）で、手代がほかのリポジトリを参照する仕事を断つことになるため。
+ * skill・plugin・git と gh の設定・bun・PATH の場所を探さない理由: .env*.local を置く場所ではなく、~/.bun のように数の多い場所もあるため
+ */
+export function workerSecretEnvRoots(options: Pick<WorkerSandboxOptions, "cwd" | "checkout" | "reposRoot" | "extraReadPaths">): string[] {
+  // checkout も根に並べる理由: 根にはまだ無い .env*.local の名前も並べるので、自分の checkout にあとからできたものも隠せるため
+  return unique(
+    [options.cwd, ...(options.checkout === undefined ? [] : [options.checkout]), options.reposRoot, ...options.extraReadPaths].map((path) => resolve(path)),
+  );
+}
+
 export type MainSandboxOptions = {
   home: string;
   /** 主人の作業場所の checkout の .git。レビューで fetch し、一時の worktree を切るため */

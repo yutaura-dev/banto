@@ -45,7 +45,7 @@ Claude Code（Agent SDK 0.3.347 に同梱の版）の bash sandbox を、この�
   - `~/.gitconfig`、`~/.config/git`、`~/.config/gh`（commit の名前と、push や gh の認証のため）、`~/.bun`
   - banto の PATH のうちホームの下の場所。途中に symlink があれば、その symlink を置いたディレクトリ（banto の bun は `~/.local/state/banto/tools/bun` から `/nix/store` へのリンク）
   - 主人が `BANTO_WORKER_BASH_SANDBOX_READ_PATHS`（絶対パスのカンマ区切り）で足した場所
-- `.env*.local` は worktree と元の checkout から探す。Slack の返信で run が始まるたびに探し直す
+- `.env*.local` は worktree、元の checkout、主人の作業場所（`BANTO_WORKER_REPOS_ROOT`）全体、主人が足した読み込み先から探す。作業場所ごと読めるので、ほかのリポジトリの checkout の `.env*.local` も隠すため。Slack の返信で run が始まるたびに探し直す
 
 **番頭**（セッションを始めるときに組み立て、投稿を渡すたびに組み立て直して `applyFlagSettings` で差し替える）
 

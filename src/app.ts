@@ -50,6 +50,7 @@ import {
   missingSandboxCommands,
   sandboxUnavailableMessage,
   workerSandboxSettings,
+  workerSecretEnvRoots,
 } from "./worker/bash-sandbox";
 import { loadWorkerConfig, stateDir } from "./worker/config";
 import { createEnvKeysHandler } from "./worker/env-keys";
@@ -370,7 +371,7 @@ const workerSandbox =
           reposRoot: config.reposRoot,
           home: homedir(),
           pathDirs,
-          secretEnvFiles: await findSecretEnvFiles(checkout === undefined ? [run.cwd] : [run.cwd, checkout]),
+          secretEnvFiles: await findSecretEnvFiles(workerSecretEnvRoots({ cwd: run.cwd, checkout, reposRoot: config.reposRoot, extraReadPaths })),
           ...bashSandbox.worker,
           extraReadPaths,
         });
