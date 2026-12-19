@@ -3,9 +3,10 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFINITION_INSTRUCTIONS_HEADING, loadAgentDefinitions, parseAgentDefinition, renderInstructions } from "../src/agent-definition";
-import { mainInstructions } from "../src/main/instructions";
+import { MAIN_IMAGES_DIR_NAME } from "../src/main/images";
+import { MAIN_BASE_INSTRUCTIONS, mainInstructions } from "../src/main/instructions";
 import { parsePersonaFile } from "../src/persona";
-import { workerInstructions } from "../src/worker/instructions";
+import { WORKER_BASE_INSTRUCTIONS, workerInstructions } from "../src/worker/instructions";
 
 const FIXTURES = new URL("./fixtures/agent-definition/", import.meta.url);
 
@@ -137,6 +138,32 @@ questions_to: owner`;
 function chiefAgentMd(frontmatter = CHIEF_FRONTMATTER, body = "落ち着いて話す。"): string {
   return `---\n${frontmatter}\n---\n${body}\n`;
 }
+
+// 「X」の節 / 「X」に書いた の形で、文の中のほかの節を指しているところ
+function sectionReferences(text: string): string[] {
+  return [...text.matchAll(/「([^」]+)」(?:の節|に書いた)/g)].map((match) => match[1] ?? "");
+}
+
+function headings(text: string): string[] {
+  return [...text.matchAll(/^#+ (.+)$/gm)].map((match) => match[1] ?? "");
+}
+
+describe("基盤の決まりの文", () => {
+  it.each([
+    ["チーフ", MAIN_BASE_INSTRUCTIONS],
+    ["担当", WORKER_BASE_INSTRUCTIONS],
+  ])("%sの基盤の文が指す節は、基盤の文の中にある", (_role, base) => {
+    const own = headings(base);
+
+    const missing = sectionReferences(base).filter((name) => !own.includes(name));
+
+    expect(missing).toEqual([]);
+  });
+
+  it("チーフが書き換えてよい画像の置き場を、定義の文に頼らず基盤の文だけで決める", () => {
+    expect(MAIN_BASE_INSTRUCTIONS).toContain(`作業ディレクトリの下の \`${MAIN_IMAGES_DIR_NAME}/\` への画像の書き込み`);
+  });
+});
 
 describe("parseAgentDefinition", () => {
   it("frontmatter の欄と本文と役割の文を読む", () => {

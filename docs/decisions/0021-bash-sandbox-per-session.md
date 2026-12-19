@@ -34,7 +34,7 @@ Claude Code（Agent SDK 0.3.347 に同梱の版）の bash sandbox を、この�
 - ネットワークの許可ドメインの既定は `github.com`、`api.github.com`、`codeload.github.com`、`*.githubusercontent.com`、`registry.npmjs.org`。主人は `BANTO_MAIN_BASH_SANDBOX_DOMAINS` と `BANTO_WORKER_BASH_SANDBOX_DOMAINS`（カンマ区切り）で足せる
   - Anthropic の API は入れない。Claude Code 本体は sandbox の外で動き、Bash から API を呼ぶ用事は無い
   - nix のキャッシュは入れない。sandbox の中では nix が動かない
-- `.env*.local` は、実際のパスを `denyRead` に並べる。走査では `node_modules` と `.` で始まるディレクトリの中を飛ばす。見つけたファイルに加えて、走査の根と `.env` で始まるファイルのあるディレクトリに、よく作られる名前（`.env.local`、`.env.development.local`、`.env.test.local`、`.env.production.local`）を、まだ無くても並べる。あとでできたファイルも次のコマンドから隠すため
+- `.env*.local` は、実際のパスを `denyRead` に並べる。走査では `node_modules` と `.git` の中を飛ばす（数が多く、`.env*.local` を置く場所ではないため）。そのほかの `.` で始まるディレクトリ（`.devcontainer` など）は、担当が読めるので探す。見つけたファイルに加えて、走査の根と `.env` で始まるファイルのあるディレクトリに、よく作られる名前（`.env.local`、`.env.development.local`、`.env.test.local`、`.env.production.local`）を、まだ無くても並べる。あとでできたファイルも次のコマンドから隠すため
 - 起動時に `bwrap` と `socat` が PATH にあるかを確かめる。無ければ、足りないコマンドと、off に戻す方法を書いたエラーで起動をやめる。設定を組み立てられないとき（走査の失敗など）も、sandbox なしでは動かさず、番頭のセッションや手代の run を失敗にする
 
 **手代**（run を始めるたびに組み立てる）

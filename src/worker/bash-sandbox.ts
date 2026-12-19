@@ -32,8 +32,11 @@ export const DEFAULT_ALLOWED_DOMAINS: readonly string[] = [
 // 並べておけば効く理由: sandbox はコマンドのたびに作り直され、そのときあるファイルを隠すため
 const LIKELY_SECRET_ENV_FILES = [".env.local", ".env.development.local", ".env.test.local", ".env.production.local"];
 
-// これらの下を探さない理由: 依存や git の中身で数が多く、主人や手代が .env*.local を置く場所ではないため
-const SKIPPED_DIRECTORY = (name: string) => name === "node_modules" || name.startsWith(".");
+// これらの下を探さない理由: 依存や git の中身で数が多く、主人や手代が .env*.local を置く場所ではないため。
+// ほかの . で始まるディレクトリ（.devcontainer、.claude の下の worktree など）を飛ばさない理由: 手代はその下も読め、
+// 実際に .env*.local が置かれていることがあるため。探しても、手元の作業場所で数十 ms で済む
+const SKIPPED_DIRECTORIES = new Set(["node_modules", ".git"]);
+const SKIPPED_DIRECTORY = (name: string) => SKIPPED_DIRECTORIES.has(name);
 
 const SANDBOX_COMMANDS = ["bwrap", "socat"] as const;
 

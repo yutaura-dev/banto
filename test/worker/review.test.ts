@@ -225,6 +225,11 @@ describe("isSensitivePath", () => {
     "agents/chief/agent.md",
     "agents/developer/instructions.md",
     "src/agent-definition.ts",
+    // 人格の文の検査とエスケープ、人格のレビュー役（ADR-0029）
+    "src/persona.ts",
+    "src/persona-review.ts",
+    // 定義と突き合わせる道具の並びと、尋ねずに使わせる道具（allowedTools）の組み立て
+    "src/banto-tools.ts",
   ])("機微なパスとみなす: %s", (path) => {
     expect(isSensitivePath(path)).toBe(true);
   });
@@ -235,6 +240,8 @@ describe("isSensitivePath", () => {
     "src/main/status.ts",
     "src/main/images.ts",
     "src/worker/progress.ts",
+    // 投稿に表示名とアイコンを付けるだけで、名前の中身は src/persona.ts が確かめる
+    "src/adapters/slack/persona.ts",
     "README.md",
     "docs/decisions/0026.md",
     "test/worker/review.test.ts",
