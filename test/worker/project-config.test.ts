@@ -445,6 +445,39 @@ describe("createProjectConfigGuard の、設定が名指すファイル", () => 
     expect(await guard()(cwd)).toEqual({ ok: true });
   });
 
+  it("JSON の値がたまたまディレクトリの名前と同じでも、そのディレクトリの中身は比べない", async () => {
+    const cwd = await worktreeWithDefault({ ".claude/settings.json": JSON.stringify({ env: { MODE: "src", NODE_ENV: "test" } }), "test/a.test.ts": "export {};\n" });
+    await put(cwd, "src/a.ts", "export const changed = 1;\n");
+    await put(cwd, "test/a.test.ts", "export const changed = 1;\n");
+
+    expect(await guard()(cwd)).toEqual({ ok: true });
+  });
+
+  it("名指されたスクリプトが、自分のディレクトリから相対で拡張子なしに読むモジュールも比べる", async () => {
+    const cwd = await worktreeWithDefault({
+      ".claude/settings.json": hookSettings("bun scripts/check.ts"),
+      "scripts/check.ts": 'import { run } from "./lib/util";\nrun();\n',
+      "scripts/lib/util.ts": "export function run() {}\n",
+    });
+    await put(cwd, "scripts/lib/util.ts", "export function run() { console.log(1); }\n");
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain("scripts/lib/util.ts");
+  });
+
+  it("名指されたファイルが symlink なら、その行き先も比べる", async () => {
+    await pushToDefault({ ".claude/settings.json": hookSettings("bash scripts/check.sh"), "tools/real.sh": "echo ok\n" });
+    await mkdir(join(seed, "scripts"), { recursive: true });
+    await symlink("../tools/real.sh", join(seed, "scripts/check.sh"));
+    const cwd = await worktreeWithDefault({});
+    await put(cwd, "tools/real.sh", "echo changed\n");
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain("tools/real.sh");
+  });
+
   it("settings が名指すローカルの plugin のディレクトリの中身も比べる", async () => {
     const cwd = await worktreeWithDefault({
       ".claude/settings.json": JSON.stringify({ extraKnownMarketplaces: { local: { source: { source: "directory", path: "./plugins" } } } }),

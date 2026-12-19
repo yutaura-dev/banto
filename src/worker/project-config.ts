@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { chmod, lstat, mkdir, readdir, readFile, readlink, realpath, rename, writeFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
 import { bareRepo, LOCAL_GIT_TIMEOUT_MS, NETWORK_GIT_TIMEOUT_MS, type Git } from "../git";
 import { errorMessage } from "./error-message";
 import { GH_TIMEOUT_MS } from "./pull-request";
@@ -534,8 +534,16 @@ async function diffReferencedFiles(trusted: ReadonlyMap<string, Entry>, trackedD
   for (let item = pending.shift(); item !== undefined; item = pending.shift()) {
     checkDeadline(deadline);
     const [path, entry] = item;
-    if (entry.content === undefined) continue;
-    for (const reference of referencesIn(path, entry.content)) await add(reference.path, reference.allowDirectory);
+    // symlink は行き先も比べる理由: symlink そのものが既定のブランチと同じでも、行き先のファイルを手代が書き換えうるため
+    const references =
+      entry.mode === SYMLINK_MODE
+        ? linkReference(path, await readlink(join(root, path)))
+        : entry.content === undefined
+          ? []
+          : referencesIn(path, entry.content);
+    for (const reference of references) {
+      for (const candidate of resolveReference(path, reference)) await add(candidate, reference.allowDirectory);
+    }
   }
   const differing: Difference[] = [];
   for (const [path, actual] of referenced) {
@@ -546,12 +554,48 @@ async function diffReferencedFiles(trusted: ReadonlyMap<string, Entry>, trackedD
   return differing.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
 
-type Reference = { path: string; allowDirectory: boolean };
+/**
+ * 設定やスクリプトの中で見つけた参照。allowDirectory は、ディレクトリを指すならその中身を比べるか。
+ * module は、./ や ../ で始まり、参照する側のファイルのディレクトリから解決されうるもの（import や require の形）
+ */
+type Reference = { path: string; allowDirectory: boolean; module: boolean };
+
+// 拡張子なしの module の参照を、実際に読まれうるファイルに広げるときの候補
+const MODULE_SUFFIXES = [".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json", ".sh", ".py", "/index.ts", "/index.js", "/index.mjs"];
+// JSON の値そのものをディレクトリの参照とみなす形。名前だけ（"src"・"test"）を外す理由: env などの値がたまたま同じ名前でも、
+// そのディレクトリをまるごと比べ、コードを直しただけで手代が続けられなくなるため
+const DIRECTORY_REFERENCE = /^(?:\.\/|\$\{?CLAUDE_PROJECT_DIR)|\//;
+
+/** symlink の行き先を、リンクのあるディレクトリから解決した参照にする。作業場所の外を指す絶対パスは参照にしない */
+function linkReference(link: string, target: string): Reference[] {
+  if (target.startsWith("/")) return [];
+  return [{ path: posix.join(posix.dirname(link), target), allowDirectory: true, module: false }];
+}
+
+/**
+ * 参照を、作業場所の根からの相対パスの候補にする。
+ * 根から解決するほかに、module の形なら参照する側のファイルのディレクトリからも解決し、拡張子が無ければ拡張子を付けた候補も足す。
+ * 作業場所の外を指すものは捨てる
+ */
+function resolveReference(source: string, reference: Reference): string[] {
+  const raw = reference.path;
+  const fromProjectDir = PROJECT_DIR_PREFIX.test(raw);
+  const bases = reference.module && !fromProjectDir ? ["", posix.dirname(source)] : [""];
+  const candidates = new Set<string>();
+  for (const base of bases) {
+    const joined = posix.normalize(posix.join(base, raw.replace(PROJECT_DIR_PREFIX, "")));
+    const path = normalizeReference(joined);
+    if (path === undefined) continue;
+    candidates.add(path);
+    if (reference.module && !posix.basename(path).includes(".")) for (const suffix of MODULE_SUFFIXES) candidates.add(`${path}${suffix}`);
+  }
+  return [...candidates];
+}
 
 function referencesIn(path: string, content: Buffer): Reference[] {
   const text = content.toString("utf8");
   if (path.endsWith(".md")) {
-    const imports = [...text.matchAll(MARKDOWN_IMPORT)].map((matched) => ({ path: matched[1] ?? "", allowDirectory: false }));
+    const imports = [...text.matchAll(MARKDOWN_IMPORT)].map((matched) => ({ path: matched[1] ?? "", allowDirectory: false, module: true }));
     const commands = [...text.matchAll(MARKDOWN_COMMAND)].flatMap((matched) => commandReferences(matched[1] ?? ""));
     return [...imports, ...commands];
   }
@@ -559,7 +603,10 @@ function referencesIn(path: string, content: Buffer): Reference[] {
     try {
       // 文字列そのものがディレクトリを指すときだけ、ディレクトリの中身を比べる。コマンドの中のディレクトリ（`bun test src` など）まで比べると、
       // コードを直しただけで手代が続けられなくなるため
-      return jsonStrings(JSON.parse(text)).flatMap((value) => [{ path: value.trim(), allowDirectory: true }, ...commandReferences(value)]);
+      return jsonStrings(JSON.parse(text)).flatMap((value) => [
+        ...(DIRECTORY_REFERENCE.test(value.trim()) ? [{ path: value.trim(), allowDirectory: true, module: false }] : []),
+        ...commandReferences(value),
+      ]);
     } catch {
       // 読めない JSON は、Claude Code も設定として読めないので、スクリプトと同じく文字列として拾う
     }
@@ -572,8 +619,8 @@ function commandReferences(command: string): Reference[] {
   // クォートを先に外す理由: シェルは "$CLAUDE_PROJECT_DIR"/scripts/x.sh のようにつながった引数を 1 つのパスとして読むため
   for (const token of command.replace(/["']/g, "").split(COMMAND_SEPARATORS)) {
     const name = token.replace(PROJECT_DIR_PREFIX, "");
-    for (const manifest of RUNNER_MANIFESTS[basename(name)] ?? []) references.push({ path: manifest, allowDirectory: false });
-    references.push({ path: name, allowDirectory: false });
+    for (const manifest of RUNNER_MANIFESTS[basename(name)] ?? []) references.push({ path: manifest, allowDirectory: false, module: false });
+    references.push({ path: name, allowDirectory: false, module: name.startsWith("./") || name.startsWith("../") });
   }
   return references;
 }
