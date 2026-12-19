@@ -93,7 +93,7 @@ journalctl --user -u banto -n 20     # 起動をやめていないか、上書�
 | `agent-definitions-applied.json` | 最後に効いた定義（欄ごとの値と出どころ）、拒んだ中身と知らせた中身の hash |
 | `agent-definitions-written.json` | 一度でも記録を書いた印。記録より先に書く |
 
-- 印があるのに記録が無いとき、記録の形が誤っているときは、壊れた扱いにする。記録の無い欄は最低限の値（チーフは話す・答えるだけ、担当は道具もリポジトリも無し）と定義の狭いほうで動き、再開を待つ担当の run は保留する。壊れた記録は `agent-definitions-applied.json.corrupt-<時刻>` に写し（新しいものから 3 つ残す）、カードで許されたら記録し直す。直すまで、立ち上がるたびに #main に知らせる。記録し直したあとも、まだ許していない欄は最低限の値のまま動く（段 1 の値には戻らない）
+- 印があるのに記録が無いとき、記録の形が誤っているときは、壊れた扱いにする。記録の無い欄は最低限の値（チーフは話す・答えるだけ、担当は道具もリポジトリも無し）と定義の狭いほうで動き、再開を待つ担当の run は保留する。壊れた記録は `agent-definitions-applied.json.corrupt-<時刻>` に写し（新しいものから 3 つ残す）、カードで許されたら記録し直す。直すまで、24 時間ごとに #main に知らせる（知らせた時刻は `$XDG_RUNTIME_DIR/banto/` に置き、置けないときは立ち上がるたびに知らせる）。記録し直したあとも、まだ許していない欄は最低限の値のまま動く（段 1 の値には戻らない）
 - 読めないとき（権限など、ファイルが無い以外の失敗）は、記録を上書きせず、最低限の値で動き、カードも出さない。banto は書かずに読み直し続け（間隔は倍々、上限 5 分）、読めるようになったら自分で立ち上げ直す。印も記録も無くなったときと、30 分以内にまた立ち上げ直しが要るとき（読めたり読めなかったりしている）は、立ち上げ直さずに #main に知らせる
   - 確かめること: `journalctl --user -u banto.service` の `agent definitions record` の行と、2 つのファイルの権限（`ls -l`。banto を動かすユーザーが読めるか）
 - 新しい版の記録（ロールバックしたあと）は、読み取り専用で読む。形の読めない欄は最低限の値と定義の狭いほうで動き、写しを `.corrupt-<時刻>` に残す
@@ -103,7 +103,7 @@ journalctl --user -u banto -n 20     # 起動をやめていないか、上書�
 1. デプロイが動いていないことを確かめる。次が何も出さなければよい
 
    ```sh
-   systemctl --user list-units 'banto-deploy@*'
+   systemctl --user list-units --state=active,activating,deactivating --no-legend --plain 'banto-deploy@*'
    ```
 
 2. 保留している担当の run を確かめる（`~/.local/state/banto/worker-runs.json` の `"held": true` の行）。初期化すると、段 1 の値（担当の repos は `*`）で再開される
@@ -117,7 +117,8 @@ journalctl --user -u banto -n 20     # 起動をやめていないか、上書�
 
    ```sh
    rm ~/.local/state/banto/agent-definitions-applied.json ~/.local/state/banto/agent-definitions-written.json
-   mkdir -p ~/banto-corrupt-records && mv ~/.local/state/banto/agent-definitions-applied.json.corrupt-* ~/banto-corrupt-records/ 2>/dev/null
+   mkdir -p ~/banto-corrupt-records
+   find ~/.local/state/banto -maxdepth 1 -name 'agent-definitions-applied.json.corrupt-*' -exec mv -t ~/banto-corrupt-records/ {} +
    ```
 
 5. banto を始める
