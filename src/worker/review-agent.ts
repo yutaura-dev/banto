@@ -187,21 +187,21 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
         // banto の PR のときだけ通す理由: ほかの PR のレビュー役には、banto の決まりの skill を渡していないため
         if (bantoRules && isBantoReviewSkill(toolName, input)) return {};
         const decision = reviewerToolDecision(toolName, input);
-        if (decision.allow) {
-          if (isWebappReviewSkill(toolName, input)) skillUsed = true;
-          return {};
-        }
+        if (decision.allow) return {};
         if (!deniedTools.includes(toolName)) deniedTools.push(toolName);
         return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: decision.reason } };
       };
       // 呼んだかを PreToolUse でなく PostToolUse で数える理由: PostToolUse は呼び出しが成功したときだけ来る。
       // 読み込めていない skill を呼ぶと入力の検査で失敗し、決まりの中身がレビュー役に渡らないまま「呼んだ」ことになるため
-      const confirmBantoSkill: PostToolUseHook = async ({ tool_name, tool_input }) => {
+      // webapp-review も同じく数える。写した plugin が読み込まれなかったときに、呼び出しの失敗を「呼んだ」と数えないため
+      const confirmSkills: PostToolUseHook = async ({ tool_name, tool_input }) => {
+        const toolName = typeof tool_name === "string" ? tool_name : "";
         const input = typeof tool_input === "object" && tool_input !== null ? (tool_input as Record<string, unknown>) : {};
-        if (bantoRules && typeof tool_name === "string" && isBantoReviewSkill(tool_name, input)) bantoSkillUsed = true;
+        if (isWebappReviewSkill(toolName, input)) skillUsed = true;
+        if (bantoRules && isBantoReviewSkill(toolName, input)) bantoSkillUsed = true;
         return {};
       };
-      const hooks: ReviewerHooks = { PreToolUse: [{ hooks: [guard] }], PostToolUse: [{ hooks: [confirmBantoSkill] }] };
+      const hooks: ReviewerHooks = { PreToolUse: [{ hooks: [guard] }], PostToolUse: [{ hooks: [confirmSkills] }] };
       const result = await runReviewer(workspace, plugins, bantoRules, reviewPrompt(pr, paths, bantoRules ? BANTO_REVIEW_SKILL : undefined), hooks, onEvent, signal);
       if (!result.ok) return { ...result, ...known, deniedTools };
       // webapp-review を通さずに返した結果を使わない理由: 専門レビュワーの観点を通さない見立てを、webapp-review の結果として番頭に渡さないため
@@ -296,8 +296,12 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
           abortController.abort();
           return { ok: false, reason: "api-key", error: `サブスクリプションのログイン以外で動き始めたため止めました（apiKeySource: ${String(apiKeySource)}）` };
         }
-        // 最初に確かめる理由: 決まりの skill が読み込まれていないまま進めると、webapp-review だけの見立てになるのに、
+        // 最初に確かめる理由: 頼む skill が読み込まれていないまま進めると、その skill を通さない見立てになるのに、
         // レビュー役の時間を使い切ってから失敗に気づくため（ADR-0030）
+        if (type === "system" && subtype === "init" && !(Array.isArray(skills) && skills.includes(WEBAPP_REVIEW_SKILL))) {
+          stop();
+          return { ok: false, reason: "plugin-missing", error: `レビュー役が webapp-review の skill（${WEBAPP_REVIEW_SKILL}）を読み込めませんでした` };
+        }
         if (type === "system" && subtype === "init" && bantoRules && !(Array.isArray(skills) && skills.includes(BANTO_REVIEW_SKILL))) {
           stop();
           return { ok: false, reason: "banto-rules-missing", error: `レビュー役が banto の決まりの skill（${BANTO_REVIEW_SKILL}）を読み込めませんでした` };

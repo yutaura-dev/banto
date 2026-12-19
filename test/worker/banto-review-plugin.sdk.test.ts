@@ -96,7 +96,7 @@ describe("banto が作った決まりの plugin を、同梱の Claude Code に 
   it("読み込まれた skill の一覧に banto:banto-review が載り、呼ぶと成功し、中身がモデルに届く", async () => {
     const { init, events, requests: sent } = await run("banto:banto-review");
 
-    expect(init.skills).toContain("banto:banto-review");
+    expect(init.skills).toEqual(expect.arrayContaining(["yutaura-toolkit:webapp-review", "banto:banto-review"]));
     expect(init.plugins?.map((plugin) => plugin.name)).toEqual(expect.arrayContaining(["yutaura-toolkit", "banto"]));
     expect(events.post).toContain("Skill");
     expect(events.failed).toEqual([]);

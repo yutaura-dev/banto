@@ -8,7 +8,8 @@ import type { WorkerEvent } from "../../src/worker/progress";
 
 const PR = { number: 12, url: "https://github.com/some-org/some-repo/pull/12", headSha: "abc123" };
 const MIRROR = "/state/review-mirrors/some-org/some-repo.git";
-const INIT = { type: "system", subtype: "init", apiKeySource: "none", session_id: "r-1" };
+// レビュー役が webapp-review を読み込んだときの最初のメッセージ
+const INIT = { type: "system", subtype: "init", apiKeySource: "none", session_id: "r-1", skills: ["yutaura-toolkit:webapp-review"] };
 const CLEAN = { findings: [], escalate: false, escalation_reason: "" };
 const MATERIALS: ReviewMaterials = { diff: "diff --git a/src/a.ts b/src/a.ts\n+x\n", details: '{"title":"t"}', files: ["src/a.ts"], diffLines: 3 };
 const SKILL = { skill: "yutaura-toolkit:webapp-review" };
@@ -103,7 +104,7 @@ async function preToolUse(options: ReviewQueryOptions, toolName: string, toolInp
 function reviews(result: Record<string, unknown>): Script {
   return async function* (options) {
     yield INIT;
-    await preToolUse(options, "Skill", SKILL);
+    await useSkill(options, SKILL);
     yield { type: "result", subtype: "success", is_error: false, result: "", ...result };
   };
 }
@@ -399,7 +400,7 @@ describe("createReviewRunner", () => {
   it("断った道具を結果に載せる", async () => {
     const { review } = runner(async function* (options) {
       yield INIT;
-      await preToolUse(options, "Skill", SKILL);
+      await useSkill(options, SKILL);
       await preToolUse(options, "Bash", { command: "ls" });
       await preToolUse(options, "Bash", { command: "pwd" });
       await preToolUse(options, "WebFetch", {});
@@ -520,7 +521,7 @@ describe("createReviewRunner", () => {
     const events: WorkerEvent[] = [];
     const { review } = runner(async function* (options) {
       yield INIT;
-      await preToolUse(options, "Skill", SKILL);
+      await useSkill(options, SKILL);
       yield { type: "assistant", message: { content: [{ type: "text", text: "差分を読みます" }] } };
       yield { type: "result", subtype: "success", is_error: false, result: "", structured_output: CLEAN };
     });
@@ -530,6 +531,12 @@ describe("createReviewRunner", () => {
     expect(events).toContainEqual({ kind: "text", text: "差分を読みます" });
   });
 });
+
+/** skill を呼び、成功で終わる（PreToolUse と PostToolUse の両方が来る） */
+async function useSkill(options: ReviewQueryOptions, input: Record<string, unknown>) {
+  await preToolUse(options, "Skill", input);
+  await postToolUse(options, "Skill", input);
+}
 
 async function postToolUse(options: ReviewQueryOptions, toolName: string, toolInput: Record<string, unknown>) {
   const [matcher] = options.hooks.PostToolUse ?? [];
@@ -542,7 +549,7 @@ async function postToolUse(options: ReviewQueryOptions, toolName: string, toolIn
 function reviewsWithBantoRules(result: Record<string, unknown>): Script {
   return async function* (options) {
     yield BANTO_INIT;
-    await preToolUse(options, "Skill", SKILL);
+    await useSkill(options, SKILL);
     await preToolUse(options, "Skill", BANTO_SKILL);
     await postToolUse(options, "Skill", BANTO_SKILL);
     yield { type: "result", subtype: "success", is_error: false, result: "", ...result };
@@ -634,7 +641,7 @@ describe("banto の決まりのレビュー（ADR-0030）", () => {
   it("banto の PR で、決まりの skill を呼ばずに終わったら、webapp-review を通っていても失敗にする", async () => {
     const { review } = runner(async function* (options) {
       yield BANTO_INIT;
-      await preToolUse(options, "Skill", SKILL);
+      await useSkill(options, SKILL);
       yield { type: "result", subtype: "success", is_error: false, result: "", structured_output: CLEAN };
     });
 
@@ -688,7 +695,7 @@ describe("banto の決まりのレビュー（ADR-0030）", () => {
     const { review } = runner(
       async function* (options) {
         yield BANTO_INIT;
-        await preToolUse(options, "Skill", SKILL);
+        await useSkill(options, SKILL);
         await new Promise(() => {});
       },
       { timeoutMs: 10 },
@@ -734,7 +741,7 @@ describe("banto の決まりのレビュー（ADR-0030）", () => {
   it("banto の PR で、決まりの skill の呼び出しが成功で終わらなければ（PreToolUse だけで PostToolUse が来なければ）、呼んだものと数えずに失敗にする", async () => {
     const { review } = runner(async function* (options) {
       yield BANTO_INIT;
-      await preToolUse(options, "Skill", SKILL);
+      await useSkill(options, SKILL);
       await preToolUse(options, "Skill", BANTO_SKILL);
       yield { type: "result", subtype: "success", is_error: false, result: "", structured_output: CLEAN };
     });
@@ -751,6 +758,41 @@ describe("banto の決まりのレビュー（ADR-0030）", () => {
 
     expect((await review(PR, () => {})).ok).toBe(true);
     expect(decision).toEqual({});
+  });
+});
+
+describe("webapp-review が読み込まれ、成功したことの確かめ", () => {
+  it("レビュー役の読み込んだ skill の一覧に webapp-review が無ければ、すぐ止めて plugin-missing にする", async () => {
+    let continued = false;
+    const { review } = runner(async function* (options, prompt) {
+      yield { ...INIT, skills: [] };
+      continued = true;
+      yield* reviews({ structured_output: CLEAN })(options, prompt);
+    });
+
+    const outcome = await review(PR, () => {});
+
+    expect(outcome).toMatchObject({ ok: false, reason: "plugin-missing", error: expect.stringContaining("yutaura-toolkit:webapp-review"), files: MATERIALS.files });
+    expect(continued).toBe(false);
+  });
+
+  it("最初のメッセージに skill の一覧が無ければ、plugin-missing にする", async () => {
+    const { review } = runner(async function* (options, prompt) {
+      yield { type: "system", subtype: "init", apiKeySource: "none", session_id: "r-1" };
+      yield* reviews({ structured_output: CLEAN })(options, prompt);
+    });
+
+    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "plugin-missing" });
+  });
+
+  it("webapp-review の呼び出しが成功で終わらなければ（PreToolUse だけで PostToolUse が来なければ）、呼んだものと数えずに失敗にする", async () => {
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await preToolUse(options, "Skill", SKILL);
+      yield { type: "result", subtype: "success", is_error: false, result: "", structured_output: CLEAN };
+    });
+
+    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "skill-not-used", error: expect.stringContaining("webapp-review") });
   });
 });
 
