@@ -41,7 +41,8 @@ type FixedFields = Pick<AgentDefinition, "tools" | "channels" | "checkin" | "rep
  * 段 1 では効かせていない欄の、今の振る舞い。定義の値がこれと違えば断る。
  * 断る理由: 効かない欄を書き換えた PR が、効いたように見えたまま入らないようにするため。
  * tools も効かせない理由: 定義の欄で道具と権限を決めるのは、主人のカードで確かめる段 2 からにするため。
- * それまで道具の並びはコード（src/app.ts）が決め、リポジトリの定義の欄からも権限に効かせない。
+ * それまで道具の並びはコード（src/banto-tools.ts で組み立て、src/app.ts で渡す）が決め、リポジトリの定義の欄からも権限に効かせない。
+ * 組み立てた並びが定義の tools とずれたら、test/banto-tools.test.ts が落ちる。
  * 効かせるのは段 2 以降（関係は段 5、チャンネルは段 6 など）で、そのときこの決め打ちを外す
  */
 const FIXED_FIELDS: Record<AgentId, FixedFields> = {

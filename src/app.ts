@@ -33,6 +33,7 @@ import { mainImagesDir, sweepOldImages } from "./main/images";
 import { mainInstructions } from "./main/instructions";
 import { workerInstructions } from "./worker/instructions";
 import { loadAgentDefinitions } from "./agent-definition";
+import { bantoAllowedTools, chiefBantoTools, developerBantoTools } from "./banto-tools";
 import type { MainMessage } from "./main/message";
 import { MainSession, type MainQuery } from "./main/session";
 import { MainStatus } from "./main/status";
@@ -331,19 +332,10 @@ const workQueue = new WorkQueue(config.maxConcurrency);
 function workerTools(run: WorkerRun): WorkerTools {
   const checkout = workspaces.checkoutOf(run.cwd);
   const envKeys = createEnvKeysHandler({ cwd: run.cwd, roots: checkout === undefined ? [run.cwd] : [run.cwd, checkout] });
-  const server = createSdkMcpServer({
-    name: "banto",
-    tools: [
-      tool(
-        "env_keys",
-        ".env*.local（.env.local、.env.development.local など）に書かれた key の一覧と、それぞれの値が空かどうかを返す。値は返さない。path は作業ディレクトリからの相対パスか、worktree か元の checkout の中の絶対パス",
-        { path: z.string() },
-        envKeys,
-      ),
-    ],
-  });
+  const tools = developerBantoTools({ envKeys });
+  const server = createSdkMcpServer({ name: "banto", tools });
   // env_keys を尋ねずに使わせる理由: 値を返さず、読める範囲も worktree と元の checkout に限っているため
-  return { mcpServers: { banto: server }, allowedTools: ["mcp__banto__env_keys"] };
+  return { mcpServers: { banto: server }, allowedTools: bantoAllowedTools(tools) };
 }
 const bashSandbox = config.bashSandbox;
 // banto の PATH にあるコマンド（bun など）を、ホームを隠した手代の sandbox でも動かせるようにする
@@ -599,72 +591,20 @@ const continueWorker = createContinueHandler({
   continueThread: (threadId, prompt) => router.continueDelegated(threadId, prompt),
   track: (threadId) => delegatedWorkers.track(threadId),
 });
-const bantoTools = createSdkMcpServer({
-  name: "banto",
-  tools: [
-    tool(
-      "reply",
-      `#main のスレッドに返信する。主人がスレッドの中で話しているときだけ使う。${BLOCKS_TOOL_NOTE}`,
-      { thread_id: z.string(), text: z.string(), blocks: slackBlocksSchema.optional() },
-      mainTools.reply,
-    ),
-    tool(
-      "post",
-      `#main のトップレベルに投稿する。主人のトップレベルの投稿への返事と、自分から話を切り出すときに使う。${BLOCKS_TOOL_NOTE}`,
-      { text: z.string(), blocks: slackBlocksSchema.optional() },
-      mainTools.post,
-    ),
-    tool(
-      "post_image",
-      "画像の置き場（作業ディレクトリの下の images/）の画像（png / jpg / gif / webp、10 MB まで）を #main に上げる。path は置き場からの相対パスか置き場の中の絶対パス、text は添える短い文。thread_id を渡すとそのスレッドに、無ければ #main のトップレベルに出す。alt_text は何が描いてあるかの短い説明",
-      { path: z.string(), text: z.string(), thread_id: z.string().optional(), alt_text: z.string().optional() },
-      postImage,
-    ),
-    tool(
-      "delegate",
-      "担当に仕事を頼む。#worker に依頼を投稿し、そのスレッドで担当が動く。repo は <org>/<repo>（base を変えるなら <org>/<repo>@<branch>）。終わると <worker-report> が届く",
-      { repo: z.string(), prompt: z.string() },
-      delegate,
-    ),
-    tool(
-      "continue",
-      "あなたが delegate で始めた担当のスレッドを、同じセッションと作業場所のまま続けさせる。thread_id はそのスレッド、prompt は続きの依頼。担当が動いているあいだは断られる。終わると <worker-report> が届く",
-      { thread_id: z.string(), prompt: z.string() },
-      continueWorker,
-    ),
-    tool(
-      "answer",
-      "<worker-question> で届いた担当の相談に答える。thread_id と question_id はその相談の囲みにあるもの、answers は質問の番号の順に並べた答え（選択肢のラベルか、自由な文。複数選べる質問はカンマ区切り）",
-      { thread_id: z.string(), question_id: z.string(), answers: z.array(z.string()) },
-      delegatedWorkers.answer,
-    ),
-    tool(
-      "settings",
-      "banto の秘匿値でない設定のうち、change_settings で変えられる鍵ごとに、いま効いている値と出どころを返す。何も書き換えない",
-      {},
-      showSettings,
-    ),
-    tool(
-      "change_settings",
-      "banto の秘匿値でない設定（設定のファイル）を変える。changes は { key, op, value } の配列で、op は set（値をまるごと）/ add・remove（並びの鍵にカンマ区切りの要素を足す・除く）/ unset（設定のファイルから消す）。主人の承認が要る。書いたら banto を立ち上げ直し、立ち上がると <settings-applied> が届く",
-      { changes: z.array(z.object({ key: z.string(), op: z.enum(["set", "add", "remove", "unset"]), value: z.string().optional() })) },
-      changeSettings,
-    ),
-    ...(deploy === undefined
-      ? []
-      : [tool("deploy", "origin/main の先頭のコミットを banto にデプロイする。sha は 40 桁で、git ls-remote で確かめた main の先頭を渡す。主人の承認が要る", { sha: z.string() }, deploy)]),
-    ...(nixosSwitch === undefined
-      ? []
-      : [
-          tool(
-            "nixos_switch",
-            "主人の NixOS 設定の GitHub の main の先頭のコミットに、ホストを switch する。sha は 40 桁で、git ls-remote で確かめた main の先頭を渡す。主人の承認が要る。終わると <nixos-switch-report> が届く",
-            { sha: z.string() },
-            nixosSwitch,
-          ),
-        ]),
-  ],
+const chiefTools = chiefBantoTools({
+  reply: mainTools.reply,
+  post: mainTools.post,
+  postImage,
+  delegate,
+  continueWorker,
+  answer: delegatedWorkers.answer,
+  showSettings,
+  changeSettings,
+  ...(deploy === undefined ? {} : { deploy }),
+  ...(nixosSwitch === undefined ? {} : { nixosSwitch }),
+  blocks: { schema: slackBlocksSchema, note: BLOCKS_TOOL_NOTE },
 });
+const bantoTools = createSdkMcpServer({ name: "banto", tools: chiefTools });
 // 担当の人格も起動のときに読む理由: 止まっていたあいだの書き換えを、担当が最初に動くのを待たずに主人へ知らせるため
 const [chiefPersona] = await Promise.all([personaFiles.get("chief"), personaFiles.get("developer")]);
 const mainStatus = new MainStatus({
@@ -692,7 +632,7 @@ const mainSession = new MainSession({
   // （MAIN_ANSWER_MARK、WORKER_BASE_INSTRUCTIONS）
   // post_image を入れる理由: 上げられるのは番頭の画像の置き場の中の画像だけで、それ以外は道具の中で断るため（ADR-0023）
   // settings を入れる理由: 許可リストの鍵の値を読むだけで、何も書き換えないため。change_settings を入れる理由は deploy と同じ（道具の中で主人に尋ねる。ADR-0033）
-  allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__post_image", "mcp__banto__settings", "mcp__banto__change_settings", "mcp__banto__deploy", "mcp__banto__nixos_switch", "mcp__banto__delegate", "mcp__banto__continue", "mcp__banto__answer"],
+  allowedTools: bantoAllowedTools(chiefTools),
   // 起動のときに一度だけ読む理由: チーフは 1 つの長いセッションで、役割の文はセッションを始めるときにしか渡せないため
   appendSystemPrompt: withPersona(mainInstructions(agentDefinitions.chief), chiefPersona, { editableDir: config.personasDir }),
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),

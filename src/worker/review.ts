@@ -123,6 +123,12 @@ export const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
   // 役割の文と道具の並びが src/*/instructions.ts と src/app.ts から移っても、変える PR で今と同じく主人に相談するため
   /^agents\//,
   /^src\/agent-definition\.ts$/,
+  // 人格の文の検査とエスケープ、人格のレビュー役（ADR-0029）。人格の文は役割の文に足すので、検査を緩める PR を役割の文と同じく相談するため。
+  // src/adapters/slack/persona.ts を入れない理由: 投稿に表示名とアイコンを付けるだけで、主人かどうかは表示名でなく送り手の ID で決め（src/main/inbox.ts）、
+  // 名前の中身は src/persona.ts が確かめるため
+  /^src\/persona(?:-review)?\.ts$/,
+  // 道具の並び（定義の tools と突き合わせる）と、尋ねずに使わせる道具（allowedTools）の組み立て
+  /^src\/banto-tools\.ts$/,
   // デプロイと監督役
   /^src\/main\/(?:deploy[^/]*|supervisor|nixos-switch[^/]*|redact)\.ts$/,
   /^src\/process-guard\.ts$/,

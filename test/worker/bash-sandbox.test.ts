@@ -181,7 +181,7 @@ describe("findSecretEnvFiles", () => {
     );
   });
 
-  it("node_modules と . で始まるディレクトリの中は探さない", async () => {
+  it("node_modules と .git の中は探さない", async () => {
     await mkdir(join(root, "node_modules", "pkg"), { recursive: true });
     await writeFile(join(root, "node_modules", "pkg", ".env.local"), "A=1");
     await mkdir(join(root, ".git"));
@@ -190,6 +190,18 @@ describe("findSecretEnvFiles", () => {
     const found = await findSecretEnvFiles([root]);
 
     expect(found.some((path) => path.includes("node_modules") || path.includes(".git"))).toBe(false);
+  });
+
+  it(".git 以外の . で始まるディレクトリの中も探す", async () => {
+    await mkdir(join(root, ".devcontainer"), { recursive: true });
+    await writeFile(join(root, ".devcontainer", ".env.local"), "A=1");
+    await mkdir(join(root, ".claude", "worktrees", "a"), { recursive: true });
+    await writeFile(join(root, ".claude", "worktrees", "a", ".env.development.local"), "B=1");
+
+    const found = await findSecretEnvFiles([root]);
+
+    expect(found).toContain(join(root, ".devcontainer", ".env.local"));
+    expect(found).toContain(join(root, ".claude", "worktrees", "a", ".env.development.local"));
   });
 
   it("無い根は飛ばす", async () => {
