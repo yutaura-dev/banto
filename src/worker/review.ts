@@ -122,6 +122,9 @@ export const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
   // デプロイと監督役
   /^src\/main\/(?:deploy[^/]*|supervisor|nixos-switch[^/]*|redact)\.ts$/,
   /^src\/process-guard\.ts$/,
+  // 秘匿値でない設定の許可リスト・読ませる場所の守り・承認の流れ・反映と退避（ADR-0033）。
+  // 名前の語で拾う理由: 同じ役割のファイルを足すときの足し忘れで、相談から漏れないようにするため
+  /^src\/(?:.+\/)?settings[^/]*\.ts$/,
   /^deploy\//,
   // 依存とビルド
   /^(?:package\.json|bun\.lockb?|bunfig\.toml|flake\.[^/]+|tsconfig\.json|renovate\.json)$/,

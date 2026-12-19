@@ -177,6 +177,11 @@ describe("isSensitivePath", () => {
     "src/main/nixos-switch-watcher.ts",
     "src/main/redact.ts",
     "src/process-guard.ts",
+    // 秘匿値でない設定の許可リスト・読ませる場所の守り・承認の流れ・反映と退避（ADR-0033）
+    "src/settings.ts",
+    "src/main/settings-tool.ts",
+    "src/main/settings-report.ts",
+    "src/worker/settings-policy.ts",
     "deploy/banto-deploy",
     "deploy/systemd/banto.service",
     // 依存とビルド

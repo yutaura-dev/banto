@@ -60,7 +60,7 @@ journalctl --user -u banto -n 20     # 「Bash の sandbox に要るコマンド
 - 同じ鍵が両方にあるときは、**設定のファイルが勝つ**。起動のときに、env と違う値で上書きした鍵を `settings file overrides env` としてログに出す
 - 設定のファイルに許可リストの外の鍵（トークンなど）や形の違う値があるとき、その設定では起動できないときは、banto は起動を止めずに、ファイルを `banto.env.rejected` に退避し、`change_settings` が書く前に残した `banto.env.prev` に戻す（無ければ設定のファイル無しで動く）。ログ（`settings file rejected at startup`）に行番号と鍵の名前を出し（値は出さない）、チーフが #main で伝える。秘匿値を書いてしまったときは、`.rejected` から env ファイルへ移して `.rejected` を消す
 - 退避の知らせは `banto.env.recovery.json` に残る。banto が #main に直接も投稿し、届いたら消える（届かなければ次の起動でもう一度出す）。env ファイルだけで起動できないとき（必須の鍵が無いなど）は、設定のファイルには触らず、これまでどおり起動を止める
-- 担当に読ませる場所（`BANTO_WORKER_BASH_SANDBOX_READ_PATHS`）は、ホームの下で、途中も含めて symlink でない、実在の場所だけが効く（`~/.bun` と主人の作業場所に重なる場所は書けない）。合わないものは担当が動くたびに外し、`worker read path skipped` をログに出す
+- 担当に読ませる場所（`BANTO_WORKER_BASH_SANDBOX_READ_PATHS`）は、ホームの下で、途中も含めて symlink でない、実在の場所だけが効く（`~/.bun` と主人の作業場所に重なる場所は書けない）。設定のファイルの場所で合わないものは担当が動くたびに外し、`worker read path skipped` をログに出して #main にも知らせる。env ファイルの場所は、今までどおりそのまま読ませる（ディスクの上の確かめは、設定のファイルに移すときに道具が当てる）
 - チーフの `change_settings` が書くと、banto は立ち上がり直す（デプロイのときと同じ停止と再開）。立ち上がるとチーフに `<settings-applied>` が届き、チーフが #main で伝える
 
 ### 移行

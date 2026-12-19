@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   applySettings,
   checkReadPathOnDisk,
+  workerReadPathsToUse,
   clearSettingsRecovery,
   loadSettingsAtStartup,
   settingsRecoveryNotice,
@@ -402,5 +403,31 @@ describe("起動のときに設定のファイルを読む", () => {
     const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept });
     expect(settingsRecoveryNotice(loaded.recovery!)).not.toContain("xoxb-secret");
     expect(settingsRecoveryNotice(loaded.recovery!)).toContain("<settings-recovered");
+  });
+});
+
+describe("担当に読ませる場所を、出どころで分けて確かめる", () => {
+  const symlinked = async (path: string) => (path === "/home/someone/link" ? "途中の段に symlink があります" : undefined);
+
+  it("設定のファイルの場所は、ディスクの上で確かめ、合わないものは外して知らせる", async () => {
+    const skipped: string[] = [];
+    const paths = await workerReadPathsToUse(["/home/someone/.aws", "/home/someone/link"], {
+      fromSettingsFile: true,
+      check: symlinked,
+      onSkip: (path) => skipped.push(path),
+    });
+    expect(paths).toEqual(["/home/someone/.aws"]);
+    expect(skipped).toEqual(["/home/someone/link"]);
+  });
+
+  it("env ファイルの場所は、今までどおりそのまま読ませ、移行で黙って読めなくしない", async () => {
+    const skipped: string[] = [];
+    const paths = await workerReadPathsToUse(["/home/someone/.aws", "/home/someone/link"], {
+      fromSettingsFile: false,
+      check: symlinked,
+      onSkip: (path) => skipped.push(path),
+    });
+    expect(paths).toEqual(["/home/someone/.aws", "/home/someone/link"]);
+    expect(skipped).toEqual([]);
   });
 });

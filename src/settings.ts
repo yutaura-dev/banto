@@ -356,3 +356,23 @@ export async function writeFileAtomically(path: string, content: string): Promis
     await directory.close();
   }
 }
+
+/**
+ * 担当の sandbox に渡す、読ませる場所。
+ * 設定のファイルから来たものだけ、ディスクの上で確かめ直し、合わないものは外して onSkip で知らせる。
+ * env ファイルから来たものに当てない理由: 移行で、今まで読めた場所が主人の知らないうちに読めなくならないようにするため。
+ * env ファイルは主人だけが書くので、今までどおりの確かめ（絶対パス）だけにする
+ */
+export async function workerReadPathsToUse(
+  paths: readonly string[],
+  { fromSettingsFile, check, onSkip }: { fromSettingsFile: boolean; check: (path: string) => Promise<string | undefined>; onSkip: (path: string, problem: string) => void },
+): Promise<string[]> {
+  if (!fromSettingsFile) return [...paths];
+  const kept: string[] = [];
+  for (const path of paths) {
+    const problem = await check(path);
+    if (problem === undefined) kept.push(path);
+    else onSkip(path, problem);
+  }
+  return kept;
+}

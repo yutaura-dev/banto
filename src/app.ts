@@ -37,7 +37,7 @@ import { MainStatus } from "./main/status";
 import { FileMainState } from "./main/state-store";
 import { createPostImageHandler } from "./main/post-image";
 import { createChangeSettingsHandler, createShowSettingsHandler, takeSettingsApplied } from "./main/settings-tool";
-import { applySettings, checkReadPathOnDisk, clearSettingsRecovery, loadSettingsAtStartup, overriddenKeys, settingsFilePath, settingsPolicyFor, settingsRecoveryNotice, settingsRecoveryOwnerMessage } from "./settings";
+import { applySettings, checkReadPathOnDisk, clearSettingsRecovery, loadSettingsAtStartup, overriddenKeys, settingsFilePath, settingsPolicyFor, settingsRecoveryNotice, settingsRecoveryOwnerMessage, workerReadPathsToUse } from "./settings";
 import { createMainToolHandlers } from "./main/tools";
 import { DelegatedWorkers } from "./main/worker-reports";
 import { createAgentRunner, type ApprovalRequest, type WorkerTools } from "./worker/agent";
@@ -323,18 +323,29 @@ function workerTools(run: WorkerRun): WorkerTools {
 const bashSandbox = config.bashSandbox;
 // banto の PATH にあるコマンド（bun など）を、ホームを隠した手代の sandbox でも動かせるようにする
 const pathDirs = bashSandbox === undefined ? [] : await commandDirsToReveal((process.env.PATH ?? "").split(":").filter((dir) => dir.startsWith("/")), homedir());
+// 同じ場所を担当が動くたびに #main へ出さないよう、知らせた場所を覚える
+const notifiedSkippedReadPaths = new Set<string>();
 const workerSandbox =
   bashSandbox === undefined
     ? undefined
     : async (run: WorkerRun) => {
         const checkout = workspaces.checkoutOf(run.cwd);
-        // 毎回ディスクの上で確かめ直す理由: 承認のあとに、読ませる場所が symlink に差し替えられても、その先を読ませないため
-        const extraReadPaths: string[] = [];
-        for (const path of bashSandbox.worker.extraReadPaths) {
-          const problem = await checkReadPathOnDisk(path);
-          if (problem === undefined) extraReadPaths.push(path);
-          else console.warn("worker read path skipped", { path, problem });
-        }
+        // 設定のファイルの場所を毎回ディスクの上で確かめ直す理由: 承認のあとに symlink へ差し替えられても、その先を読ませないため
+        const extraReadPaths = await workerReadPathsToUse(bashSandbox.worker.extraReadPaths, {
+          fromSettingsFile: fileSettings.has("BANTO_WORKER_BASH_SANDBOX_READ_PATHS"),
+          check: checkReadPathOnDisk,
+          onSkip: (path, problem) => {
+            console.warn("worker read path skipped", { path, problem });
+            if (notifiedSkippedReadPaths.has(path)) return;
+            notifiedSkippedReadPaths.add(path);
+            // #main にも出す理由: 主人が承認した読ませる場所が、主人の知らないうちに読めなくならないようにするため
+            void personas
+              .speakAs(mainPersona, () =>
+                postMarkdown(bot.channel(mainChannelId), `⚠️ 担当に読ませる場所 \`${path}\` を外して担当を動かしました: ${problem}。設定を直すときは、チーフに change_settings で頼んでください`),
+              )
+              .catch((error: unknown) => console.error("worker read path notice failed", { error }));
+          },
+        });
         return workerSandboxSettings({
           cwd: run.cwd,
           ...(checkout === undefined ? {} : { checkout }),
