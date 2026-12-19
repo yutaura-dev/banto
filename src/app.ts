@@ -16,6 +16,7 @@ import { isThreadInChannel, toMainMessage, toWorkerMessage, type IncomingChatMes
 import { MAX_BLOCKS_PER_MESSAGE, postBlocks, slackBlocksSchema } from "./adapters/slack/blocks-message";
 import { slackMessageUrl } from "./adapters/slack/permalink";
 import { asPersonaChatApi, chatSdkWebClient, SlackPersonas, type Persona } from "./adapters/slack/persona";
+import { slackImageUploader, type SlackFilesApi } from "./adapters/slack/file-upload";
 import { slackOutgoingMessage } from "./adapters/slack/message-link";
 import { planStatusSurface } from "./adapters/slack/status-message";
 import { nativeStreamReply } from "./adapters/slack/stream";
@@ -27,11 +28,13 @@ import { createNixosSwitchHandler } from "./main/nixos-switch";
 import { FilePendingSwitchStore, NixosSwitchWatcher, parseUnitState } from "./main/nixos-switch-watcher";
 import { redactSecrets } from "./main/redact";
 import { MainInbox } from "./main/inbox";
+import { mainImagesDir, sweepOldImages } from "./main/images";
 import { MAIN_INSTRUCTIONS } from "./main/instructions";
 import type { MainMessage } from "./main/message";
 import { MainSession, type MainQuery } from "./main/session";
 import { MainStatus } from "./main/status";
 import { FileMainState } from "./main/state-store";
+import { createPostImageHandler } from "./main/post-image";
 import { createMainToolHandlers } from "./main/tools";
 import { DelegatedWorkers } from "./main/worker-reports";
 import { createAgentRunner, type ApprovalRequest, type WorkerTools } from "./worker/agent";
@@ -71,6 +74,8 @@ const MAIN_STATUS_INTERVAL_MS = 3_000;
 const SHUTDOWN_GRACE_MS = 10 * 60 * 1000;
 // 1 時間おきにする理由: 片付けまでの期間は日の単位なので、これより細かく見ても片付く時刻はほとんど変わらないため
 const WORKTREE_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+// 7 日: 主人がその週のうちに見返す図は残り、置き場が際限なく膨らまない長さ。Slack に上げた画像は Slack に残る
+const MAIN_IMAGE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const run = promisify(execFile);
 const BLOCKS_TOOL_NOTE = `blocks（任意）は Slack の Block Kit のブロックの配列（${MAX_BLOCKS_PER_MESSAGE} 個まで）で、渡すと text は通知と代わりの文になる。Slack に断られたら text だけで送り直す`;
 
@@ -87,6 +92,8 @@ const workerRuns = await FileRunJournal.open(join(dirname(config.sessionStorePat
   legacyDelegatedPath: join(dirname(config.main.statePath), "delegated-runs.json"),
 });
 await mkdir(config.main.cwd, { recursive: true });
+const imagesDir = mainImagesDir(config.main.cwd);
+await mkdir(imagesDir, { recursive: true });
 const approvals = new ApprovalBook(new Set([config.ownerId]));
 const trustedAuthorIds = new Set([config.ownerId]);
 
@@ -197,6 +204,7 @@ const mainSandbox =
         mainSandboxSettings({
           home: homedir(),
           gitDirs: await findCheckoutGitDirs(config.reposRoot),
+          imagesDir,
           secretEnvFiles: await findSecretEnvFiles([config.reposRoot, config.worktreesRoot, process.cwd()]),
           ...bashSandbox.main,
         });
@@ -242,6 +250,18 @@ const mainTools = createMainToolHandlers({
   },
   isMainThread: (threadId) => isThreadInChannel(threadId, mainChannelId),
   onLayoutRejected: (reason) => console.warn("Slack rejected the main's blocks; posted the text instead", { reason }),
+});
+const postImage = createPostImageHandler({
+  imagesDir,
+  upload: slackImageUploader({
+    // 型の代入でなく包む理由: WebClient の引数の型は banto が使う形より広く、そのままでは代入できないため
+    client: slack.client as unknown as SlackFilesApi,
+    token: config.slack.botToken,
+    mainChannel: config.slack.mainChannelId,
+    target: (threadId) => slack.decodeThreadId(threadId),
+    fetch: (url, init) => fetch(url, init),
+  }),
+  isMainThread: (threadId) => isThreadInChannel(threadId, mainChannelId),
 });
 const deployRepo = config.deployRepo;
 const deploy =
@@ -338,6 +358,12 @@ const bantoTools = createSdkMcpServer({
       mainTools.post,
     ),
     tool(
+      "post_image",
+      "画像の置き場（作業ディレクトリの下の images/）の画像（png / jpg / gif / webp、10 MB まで）を #main に上げる。path は置き場からの相対パスか置き場の中の絶対パス、text は添える短い文。thread_id を渡すとそのスレッドに、無ければ #main のトップレベルに出す。alt_text は何が描いてあるかの短い説明",
+      { path: z.string(), text: z.string(), thread_id: z.string().optional(), alt_text: z.string().optional() },
+      postImage,
+    ),
+    tool(
       "delegate",
       "手代に仕事を頼む。#worker に依頼を投稿し、そのスレッドで手代が動く。repo は <org>/<repo>（base を変えるなら <org>/<repo>@<branch>）。終わると <worker-report> が届く",
       { repo: z.string(), prompt: z.string() },
@@ -384,7 +410,8 @@ const mainSession = new MainSession({
   // answer を入れる理由: 相談への答えは手代の操作を許すものではないため（ADR-0007）。
   // 手代は auto で動き、分類器が通した操作は主人のカードを通らないので、答えの値と手代の役割の文で「主人の承認ではない」と示している
   // （MAIN_ANSWER_MARK、WORKER_INSTRUCTIONS）
-  allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__deploy", "mcp__banto__nixos_switch", "mcp__banto__delegate", "mcp__banto__answer"],
+  // post_image を入れる理由: 上げられるのは番頭の画像の置き場の中の画像だけで、それ以外は道具の中で断るため（ADR-0023）
+  allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__post_image", "mcp__banto__deploy", "mcp__banto__nixos_switch", "mcp__banto__delegate", "mcp__banto__answer"],
   appendSystemPrompt: MAIN_INSTRUCTIONS,
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),
   claudeExecutable: config.claudeExecutable,
@@ -481,6 +508,12 @@ function logRecoveredRun(run: RecoveredRun): void {
   run.done.catch((error: unknown) => console.error("worker failed", { threadId: run.threadId, error }));
 }
 
+function sweepImages(): void {
+  sweepOldImages(imagesDir, { now: Date.now(), maxAgeMs: MAIN_IMAGE_MAX_AGE_MS })
+    .then((removed) => removed.length > 0 && console.log("old images removed", { count: removed.length }))
+    .catch((error: unknown) => console.error("image sweep failed", { error }));
+}
+
 function checkDeployResult(): void {
   deployResults.check().catch((error: unknown) => console.error("deploy result check failed", { error }));
 }
@@ -532,7 +565,12 @@ void nixosSwitchWatcher
   .catch((error: unknown) => console.error("resuming nixos switch watches failed", { error }));
 // 起動時にも走らせる理由: デプロイで頻繁に再起動しても、止まっていた間に期限を過ぎた分をすぐ片付けられるようにするため
 sweepWorktrees();
-worktreeSweepTimer = setInterval(sweepWorktrees, WORKTREE_SWEEP_INTERVAL_MS);
+sweepImages();
+// 画像の片付けも同じ間隔で回す理由: 期限が日の単位なので、1 時間より細かく見ても消える時刻はほとんど変わらないため
+worktreeSweepTimer = setInterval(() => {
+  sweepWorktrees();
+  sweepImages();
+}, WORKTREE_SWEEP_INTERVAL_MS);
 await mkdir(dirname(config.readyPath), { recursive: true });
 await writeFile(config.readyPath, JSON.stringify({ pid: process.pid, cwd: process.cwd(), startedAt: new Date().toISOString() }));
 console.log("banto started");

@@ -50,7 +50,10 @@ export function workerPermissionSettings({ reposRoot, home }: WorkerFileAccessOp
 /**
  * 番頭のファイルの道具の範囲。.env*.local を読ませないことだけを足す。
  * 読む範囲を絞らない理由: 番頭は手代のブランチや PR を読んで確かめ、レビューするため。
- * 書き込みを絞らない理由: 番頭は役割の文で何も書き換えない役と決めてあるため（ADR-0019）
+ * 書き込みを絞らない理由: 番頭は役割の文で、画像の置き場のほかは何も書き換えない役と決めてあるため（ADR-0019、ADR-0023）。
+ * 画像の置き場に Edit の allow を付けない理由: allow のルールはパスの名前で当たるので、置き場の中に symlink を置かれると、
+ * その先（置き場の外）への書き込みまで主人に尋ねずに通しうるため。置き場は番頭の作業ディレクトリの下にあり、
+ * auto の分類器が通すかどうかを決める。決めきれないときだけ主人のカードが出る
  */
 export function mainPermissionSettings(): PermissionSettings {
   return { permissions: { deny: SECRET_ENV_FILE_DENY_RULES } };

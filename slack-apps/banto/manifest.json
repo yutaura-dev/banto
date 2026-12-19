@@ -16,6 +16,7 @@
         "groups:history",
         "chat:write",
         "chat:write.customize",
+        "files:write",
         "users:read"
       ]
     }

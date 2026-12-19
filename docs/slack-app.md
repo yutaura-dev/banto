@@ -39,3 +39,15 @@ scope が無いあいだも投稿は失敗しない。名前を付けて断ら�
 番頭と手代が動いているあいだの様子（手代のスレッドのカード、#main の plan ブロック）は、`chat.startStream` / `chat.appendStream` / `chat.stopStream` / `chat.postMessage` / `chat.update` / `chat.delete` で出し、どれも `chat:write` で足りる。様子のために足す scope は無い（[ADR-0013](decisions/0013-show-progress-while-working.md)）。
 
 手代の承認のカードを出したら、`chat.getPermalink` でそのカードのリンクを得て、番頭への `<worker-approval-pending>` の知らせに `url` として付ける。`chat.getPermalink` に要る scope は無い。リンクを得られなかったときは `url` を付けずに知らせ、承認の流れは止めない。
+
+## 番頭の画像の投稿（files:write）
+
+番頭が図やグラフを #main に上げる `mcp__banto__post_image` には、`files:write` の scope が要る（[ADR-0023](decisions/0023-main-posts-images.md)）。manifest には入っているが、入れてある app に無い場合は、主人が次の手順で足す。
+
+1. app 設定の **OAuth & Permissions → Bot Token Scopes** に `files:write` を足す（または `slack-apps/banto/` で manifest を反映する）
+2. 同じ画面の **Reinstall to Workspace** で入れ直す
+3. Bot User OAuth Token が変わったら、`BANTO_SLACK_BOT_TOKEN` を書き換えて banto を再起動する
+
+scope が無いあいだも banto は落ちない。道具が「app に files:write の権限が無い」と返し、番頭はそのことを主人に伝えて、文で返す。
+
+上げた画像の投稿は、「番頭」の名前とアイコンでなく app の名前（`banto`）で出る。`files.completeUploadExternal` は名前とアイコンを受け付けないため。

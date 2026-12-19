@@ -81,6 +81,7 @@ describe("mainSandboxSettings", () => {
   const base = {
     home: "/home/someone",
     gitDirs: ["/home/someone/work/org/repo/.git"],
+    imagesDir: "/home/someone/.local/state/banto/main/images",
     secretEnvFiles: ["/home/someone/work/org/repo/.env.local"],
     extraDomains: [],
   };
@@ -92,8 +93,12 @@ describe("mainSandboxSettings", () => {
     expect(settings.allowUnsandboxedCommands).toBe(false);
   });
 
-  it("書き込みは、作業ディレクトリと一時の場所のほかに、checkout の .git（fetch と worktree のため）と bun のキャッシュだけを足す", () => {
-    expect(settings.filesystem.allowWrite).toEqual(["/home/someone/work/org/repo/.git", "/home/someone/.bun/install/cache"]);
+  it("書き込みは、作業ディレクトリと一時の場所のほかに、画像の置き場と checkout の .git（fetch と worktree のため）と bun のキャッシュだけを足す", () => {
+    expect(settings.filesystem.allowWrite).toEqual([
+      "/home/someone/.local/state/banto/main/images",
+      "/home/someone/work/org/repo/.git",
+      "/home/someone/.bun/install/cache",
+    ]);
   });
 
   it("読み込みは広いまま、.env*.local と banto の env ファイルの置き場所だけを隠す", () => {

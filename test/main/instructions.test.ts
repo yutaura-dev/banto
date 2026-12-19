@@ -1,11 +1,18 @@
 import { describe, expect, it } from "bun:test";
 import { formatDeployReport, type DeployOutcome } from "../../src/main/deploy-report";
 import { MAIN_INSTRUCTIONS } from "../../src/main/instructions";
+import { MAIN_IMAGES_DIR_NAME } from "../../src/main/images";
 import { formatNixosSwitchReport, type NixosSwitchOutcome } from "../../src/main/nixos-switch-watcher";
 
 const OUTCOMES: DeployOutcome[] = ["deployed", "check-failed", "rolled-back", "broken"];
 
 describe("番頭の役割の文", () => {
+  it("画像の置き場にだけは書いてよく、作った画像を post_image で上げると伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("mcp__banto__post_image");
+    expect(MAIN_INSTRUCTIONS).toContain(`${MAIN_IMAGES_DIR_NAME}/`);
+    expect(MAIN_INSTRUCTIONS).toContain("matplotlib");
+  });
+
   it("banto 自身の PR は、レビューしてから番頭がマージしてよいと伝える", () => {
     expect(MAIN_INSTRUCTIONS).toContain("yutaura-dev/banto");
     expect(MAIN_INSTRUCTIONS).toContain("webapp-review");
