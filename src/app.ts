@@ -54,6 +54,8 @@ import { createEnvKeysHandler } from "./worker/env-keys";
 import type { WorkerRun } from "./worker/plan";
 import { createGit, remoteMainHead } from "./git";
 import { fetchReviewMaterials, findPullRequest, isBranchPushed, type CommandRunner, type WorkerWorktree } from "./worker/pull-request";
+import { loadBantoReviewSkill } from "./worker/banto-review";
+import { errorMessage } from "./worker/error-message";
 import { createReviewRunner, type ReviewQuery } from "./worker/review-agent";
 import { onReviewMirror, syncReviewMirror } from "./worker/review-mirror";
 import { cleanupReviewLeftovers, createReviewWorkspace, installedPluginPath, listReviewLeftovers, removeReviewWorkspace } from "./worker/review-workspace";
@@ -327,6 +329,11 @@ function workerWorktree(cwd: string): WorkerWorktree {
   if (location === undefined) throw new Error(`${cwd} は worktree の置き場所の中にありません`);
   return { checkout: location.checkout, repo: workspaces.worktreeRepo(location) };
 }
+// 起動のときに、このプロセスが動かしているリリースの根（src/ の一つ上）から読んで持ち続ける（ADR-0030）。
+// レビューのたびに current から読み直さない理由: デプロイで current が次のリリースに付け替わると、まだ動いていない版の決まりを読みうるため
+const bantoReviewSkill = loadBantoReviewSkill(join(import.meta.dir, ".."));
+// 読めなくても起動は止めない。banto の PR のレビューだけを failed にし、ほかの PR のレビューとチーフ・担当は動かし続けるため
+bantoReviewSkill.catch((error: unknown) => console.warn("banto review skill unavailable", { error: errorMessage(error) }));
 const reviewPullRequest = createReviewRunner({
   env: process.env,
   query: query as unknown as ReviewQuery,
@@ -340,6 +347,7 @@ const reviewPullRequest = createReviewRunner({
   materials: (source, pr, signal) =>
     fetchReviewMaterials(source, pr, runGh, git, { ...(signal === undefined ? {} : { signal }), onMirror: (task) => onReviewMirror(source, task, signal) }),
   pluginSource: () => installedPluginPath(join(homedir(), ".claude", "plugins", "installed_plugins.json"), REVIEWER_PLUGIN_NAME),
+  bantoReviewSkill: () => bantoReviewSkill,
 });
 const router = new WorkerRouter({
   trustedAuthorIds,
