@@ -32,7 +32,7 @@ import { MainInbox } from "./main/inbox";
 import { mainImagesDir, sweepOldImages } from "./main/images";
 import { mainInstructions } from "./main/instructions";
 import { workerInstructions } from "./worker/instructions";
-import { bantoAllowedTools, loadAgentDefinitions } from "./agent-definition";
+import { loadAgentDefinitions } from "./agent-definition";
 import type { MainMessage } from "./main/message";
 import { MainSession, type MainQuery } from "./main/session";
 import { MainStatus } from "./main/status";
@@ -212,7 +212,8 @@ const reviewPersona = createPersonaReviewer({
   cwd: personaReviewDir,
   ...(config.claudeExecutable === undefined ? {} : { claudeExecutable: config.claudeExecutable }),
 });
-// 役割の文・道具・既定の人格は、リポジトリの agents/<id>/ の定義から組み立てる（ADR-0037 の段 1）。
+// 役割の文と既定の人格は、リポジトリの agents/<id>/ の定義から組み立てる（ADR-0037 の段 1）。
+// 道具の並びは、主人のカードで確かめる段 2 までコードが決め、定義の欄からは効かせない。
 // 壊れていれば投げて起動を止める（理由は loadAgentDefinitions）
 const agentDefinitions = await loadAgentDefinitions();
 const personaFiles = new PersonaFiles({
@@ -338,10 +339,10 @@ function workerTools(run: WorkerRun): WorkerTools {
         { path: z.string() },
         envKeys,
       ),
-    ].filter((definition) => agentDefinitions.developer.tools.banto.includes(definition.name)),
+    ],
   });
   // env_keys を尋ねずに使わせる理由: 値を返さず、読める範囲も worktree と元の checkout に限っているため
-  return { mcpServers: { banto: server }, allowedTools: bantoAllowedTools(agentDefinitions.developer) };
+  return { mcpServers: { banto: server }, allowedTools: ["mcp__banto__env_keys"] };
 }
 const bashSandbox = config.bashSandbox;
 // banto の PATH にあるコマンド（bun など）を、ホームを隠した手代の sandbox でも動かせるようにする
@@ -435,7 +436,7 @@ const router = new WorkerRouter({
     claudeExecutable: config.claudeExecutable,
     fileAccess: { reposRoot: config.reposRoot, home: homedir() },
     tools: workerTools,
-    role: { instructions: workerInstructions(agentDefinitions.developer), disallowedTools: agentDefinitions.developer.tools.disallow },
+    instructions: workerInstructions(agentDefinitions.developer),
     persona: () => personaFiles.get("developer"),
     ...(workerSandbox === undefined ? {} : { sandbox: workerSandbox }),
   }),
@@ -661,7 +662,7 @@ const bantoTools = createSdkMcpServer({
             nixosSwitch,
           ),
         ]),
-  ].filter((definition) => agentDefinitions.chief.tools.banto.includes(definition.name)),
+  ],
 });
 // 担当の人格も起動のときに読む理由: 止まっていたあいだの書き換えを、担当が最初に動くのを待たずに主人へ知らせるため
 const [chiefPersona] = await Promise.all([personaFiles.get("chief"), personaFiles.get("developer")]);
@@ -690,9 +691,7 @@ const mainSession = new MainSession({
   // （MAIN_ANSWER_MARK、WORKER_BASE_INSTRUCTIONS）
   // post_image を入れる理由: 上げられるのは番頭の画像の置き場の中の画像だけで、それ以外は道具の中で断るため（ADR-0023）
   // settings を入れる理由: 許可リストの鍵の値を読むだけで、何も書き換えないため。change_settings を入れる理由は deploy と同じ（道具の中で主人に尋ねる。ADR-0033）
-  // 並びはチーフの定義の tools.banto から作る（agents/chief/agent.md）
-  allowedTools: bantoAllowedTools(agentDefinitions.chief),
-  disallowedTools: agentDefinitions.chief.tools.disallow,
+  allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__post_image", "mcp__banto__settings", "mcp__banto__change_settings", "mcp__banto__deploy", "mcp__banto__nixos_switch", "mcp__banto__delegate", "mcp__banto__continue", "mcp__banto__answer"],
   // 起動のときに一度だけ読む理由: チーフは 1 つの長いセッションで、役割の文はセッションを始めるときにしか渡せないため
   appendSystemPrompt: withPersona(mainInstructions(agentDefinitions.chief), chiefPersona, { editableDir: config.personasDir }),
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),

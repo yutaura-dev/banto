@@ -12,10 +12,10 @@ import { turnMessage, WORKER_TURN_ENVIRONMENT, type WorkerTurn } from "../../src
 
 const owner = (text: string): WorkerTurn => ({ from: "owner", text });
 
-const ACCESS: Pick<AgentRunnerOptions, "fileAccess" | "tools" | "role"> = {
+const ACCESS: Pick<AgentRunnerOptions, "fileAccess" | "tools" | "instructions"> = {
   fileAccess: { reposRoot: "/home/someone/work", home: "/home/someone" },
   tools: () => ({ mcpServers: {}, allowedTools: [] }),
-  role: { instructions: WORKER_INSTRUCTIONS, disallowedTools: [] },
+  instructions: WORKER_INSTRUCTIONS,
 };
 
 const INIT = { type: "system", subtype: "init", apiKeySource: "none", session_id: "s-1" };
@@ -141,7 +141,7 @@ describe("createAgentRunner", () => {
   it("定義から組み立てた役割の文を渡す", async () => {
     const { query, calls } = fakeQuery(finishes);
 
-    await createAgentRunner({ ...ACCESS, role: { instructions: "基盤の文と定義の文", disallowedTools: [] }, env: {}, query })(
+    await createAgentRunner({ ...ACCESS, instructions: "基盤の文と定義の文", env: {}, query })(
       { kind: "start", sessionId: "s-1", cwd: "/work" },
       owner("作って"),
       recordingHooks().hooks,
@@ -358,15 +358,6 @@ describe("createAgentRunner", () => {
       await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, owner("調べて"), recordingHooks().hooks);
 
       expect(calls[0]?.options.disallowedTools).toEqual(expect.arrayContaining(BACKGROUND_TOOLS));
-    });
-
-    it("定義が外す道具（tools.disallow）も外し、背景の仕事の道具は定義に関係なく外す", async () => {
-      const { query, calls } = fakeQuery(finishes);
-      const run = createAgentRunner({ ...ACCESS, role: { instructions: "役割", disallowedTools: ["WebSearch", "Monitor"] }, env: {}, query });
-
-      await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, owner("調べて"), recordingHooks().hooks);
-
-      expect([...(calls[0]?.options.disallowedTools ?? [])].sort()).toEqual([...BACKGROUND_TOOLS, "WebSearch"].sort());
     });
 
     it("背景の仕事を残したままターンを終えたら、done にせず止めて失敗を返す", async () => {

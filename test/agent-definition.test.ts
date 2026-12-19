@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bantoAllowedTools, DEFINITION_INSTRUCTIONS_HEADING, loadAgentDefinitions, parseAgentDefinition, renderInstructions } from "../src/agent-definition";
+import { DEFINITION_INSTRUCTIONS_HEADING, loadAgentDefinitions, parseAgentDefinition, renderInstructions } from "../src/agent-definition";
 import { mainInstructions } from "../src/main/instructions";
 import { parsePersonaFile } from "../src/persona";
 import { workerInstructions } from "../src/worker/instructions";
@@ -97,31 +97,14 @@ describe("リポジトリの agent の定義（段 1 の移し）", () => {
     expect(DEFINITION_INSTRUCTIONS_HEADING).toContain("上の基盤の決まりと食い違うときは、上の決まりに従ってください");
   });
 
-  it("チーフが尋ねずに使える道具は、今の並びと同じ", async () => {
+  it("道具の欄は、今コードが渡している道具の並びと同じ値で書いてある（段 1 では効かせない）", async () => {
     const definitions = await loadAgentDefinitions();
 
-    expect([...bantoAllowedTools(definitions.chief)].sort()).toEqual(
-      [
-        "mcp__banto__reply",
-        "mcp__banto__post",
-        "mcp__banto__post_image",
-        "mcp__banto__settings",
-        "mcp__banto__change_settings",
-        "mcp__banto__deploy",
-        "mcp__banto__nixos_switch",
-        "mcp__banto__delegate",
-        "mcp__banto__continue",
-        "mcp__banto__answer",
-      ].sort(),
-    );
-    expect(definitions.chief.tools.disallow).toEqual([]);
-  });
-
-  it("担当が尋ねずに使える道具は env_keys だけで、外す道具は足さない（背景の仕事の道具は基盤がいつも外す）", async () => {
-    const definitions = await loadAgentDefinitions();
-
-    expect(bantoAllowedTools(definitions.developer)).toEqual(["mcp__banto__env_keys"]);
-    expect(definitions.developer.tools.disallow).toEqual([]);
+    expect(definitions.chief.tools).toEqual({
+      banto: ["reply", "post", "post_image", "delegate", "continue", "answer", "settings", "change_settings", "deploy", "nixos_switch"],
+      disallow: [],
+    });
+    expect(definitions.developer.tools).toEqual({ banto: ["env_keys"], disallow: [] });
   });
 
   it("名前・アイコン・人格の文は、今のリポジトリの既定の人格と同じ", async () => {
@@ -144,7 +127,7 @@ channels:
   post: ["#main", "#worker"]
 checkin: false
 tools:
-  banto: [reply, post]
+  banto: [reply, post, post_image, delegate, continue, answer, settings, change_settings, deploy, nixos_switch]
   disallow: []
 repos: []
 merge_repos: [yutaura-dev/banto]
@@ -165,7 +148,7 @@ describe("parseAgentDefinition", () => {
         id: "chief",
         persona: { name: "王翦", iconEmoji: ":banto-ousen:", character: "落ち着いて話す。" },
         instructions: "## 返事のしかた\n\n- 短く書く",
-        tools: { banto: ["reply", "post"], disallow: [] },
+        tools: { banto: ["reply", "post", "post_image", "delegate", "continue", "answer", "settings", "change_settings", "deploy", "nixos_switch"], disallow: [] },
         channels: { listen: ["#main"], post: ["#main", "#worker"] },
         checkin: false,
         repos: [],
@@ -182,8 +165,10 @@ describe("parseAgentDefinition", () => {
     ["承認者の欄がある", `${CHIEF_FRONTMATTER}\napprovers: [someone]`, "approvers"],
     ["permissionMode の欄がある", `${CHIEF_FRONTMATTER}\npermissionMode: bypassPermissions`, "permissionMode"],
     ["まだ読めない skills の欄がある", `${CHIEF_FRONTMATTER}\nskills: [webapp-review]`, "skills"],
-    ["その役が持てない基盤の道具がある", CHIEF_FRONTMATTER.replace("banto: [reply, post]", "banto: [reply, env_keys]"), "env_keys"],
-    ["基盤の道具が並びでない", CHIEF_FRONTMATTER.replace("banto: [reply, post]", "banto: reply"), "tools.banto"],
+    ["まだ効かせていない道具の欄で、今より道具を足す", CHIEF_FRONTMATTER.replace("banto: [reply, post,", "banto: [env_keys, reply, post,"), "tools"],
+    ["まだ効かせていない道具の欄で、今より道具を減らす", CHIEF_FRONTMATTER.replace("banto: [reply, post,", "banto: [reply,"), "tools"],
+    ["まだ効かせていない道具の欄で、外す道具を足す", CHIEF_FRONTMATTER.replace("disallow: []", "disallow: [WebSearch]"), "tools"],
+    ["基盤の道具が並びでない", CHIEF_FRONTMATTER.replace(/banto: \[.*\]/, "banto: reply"), "tools.banto"],
     ["外す道具に名前でないものがある", CHIEF_FRONTMATTER.replace("disallow: []", 'disallow: ["Bash; rm"]'), "tools.disallow"],
     ["まだ効かせていない欄が今の振る舞いと違う（頼める相手）", CHIEF_FRONTMATTER.replace("delegates_to: [developer]", "delegates_to: [developer, other]"), "delegates_to"],
     ["まだ効かせていない欄が今の振る舞いと違う（マージしてよいリポジトリ）", CHIEF_FRONTMATTER.replace("merge_repos: [yutaura-dev/banto]", "merge_repos: [yutaura-dev/banto, someone/else]"), "merge_repos"],

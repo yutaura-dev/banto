@@ -1,6 +1,6 @@
 ---
 # チーフ（主人と話す常駐の相棒）の定義（ADR-0037）。本文が人格の文、役割の文は instructions.md。
-# 段 1 では、channels・checkin・repos・merge_repos・delegates_to・questions_to は読み込んで形を確かめるだけで、まだ効かせていない。
+# 段 1 では、tools・channels・checkin・repos・merge_repos・delegates_to・questions_to は読み込んで形を確かめるだけで、まだ効かせていない。
 # 今の振る舞いを書いたもので、違う値にすると banto は読み込みで断る（src/agent-definition.ts の FIXED_FIELDS）
 schema: 1
 id: chief

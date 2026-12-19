@@ -17,8 +17,8 @@ export type AgentDefinition = {
   persona: Persona;
   /** 定義の役割の文。差し込み（{{NAME}}）は、組み立てる側が renderInstructions で埋める */
   instructions: string;
-  tools: { banto: readonly string[]; disallow: readonly string[] };
   // ここから下の欄は、段 1 では読み込んで形を確かめるだけで、効かせていない（FIXED_FIELDS）
+  tools: { banto: readonly string[]; disallow: readonly string[] };
   channels: { listen: readonly string[]; post: readonly string[] };
   checkin: boolean;
   repos: readonly string[];
@@ -35,25 +35,18 @@ const SCHEMA_VERSION = 1;
 /** 段 1 で読む欄。これ以外の欄は、承認者・permissionMode・トークンのような線そのものも、まだ読めない skills も、読まずに断る */
 const KNOWN_FIELDS = new Set(["schema", "id", "display_name", "icon_emoji", "channels", "checkin", "tools", "repos", "merge_repos", "delegates_to", "questions_to"]);
 
-/**
- * 役ごとに、基盤が渡せる道具。定義の tools.banto はこの中から選ぶ。
- * 役ごとに分ける理由: 担当の env_keys は run の worktree に範囲を絞って作り、チーフの道具はチーフのセッションに結び付いているため、
- * もう一方の役の道具を定義に書かれても、渡す手が無い
- */
-const AVAILABLE_BANTO_TOOLS: Record<AgentId, ReadonlySet<string>> = {
-  chief: new Set(["reply", "post", "post_image", "delegate", "continue", "answer", "settings", "change_settings", "deploy", "nixos_switch"]),
-  developer: new Set(["env_keys"]),
-};
-
-type FixedFields = Pick<AgentDefinition, "channels" | "checkin" | "repos" | "mergeRepos" | "delegatesTo" | "questionsTo">;
+type FixedFields = Pick<AgentDefinition, "tools" | "channels" | "checkin" | "repos" | "mergeRepos" | "delegatesTo" | "questionsTo">;
 
 /**
  * 段 1 では効かせていない欄の、今の振る舞い。定義の値がこれと違えば断る。
  * 断る理由: 効かない欄を書き換えた PR が、効いたように見えたまま入らないようにするため。
+ * tools も効かせない理由: 定義の欄で道具と権限を決めるのは、主人のカードで確かめる段 2 からにするため。
+ * それまで道具の並びはコード（src/app.ts）が決め、リポジトリの定義の欄からも権限に効かせない。
  * 効かせるのは段 2 以降（関係は段 5、チャンネルは段 6 など）で、そのときこの決め打ちを外す
  */
 const FIXED_FIELDS: Record<AgentId, FixedFields> = {
   chief: {
+    tools: { banto: ["reply", "post", "post_image", "delegate", "continue", "answer", "settings", "change_settings", "deploy", "nixos_switch"], disallow: [] },
     channels: { listen: ["#main"], post: ["#main", "#worker"] },
     checkin: false,
     repos: [],
@@ -62,6 +55,7 @@ const FIXED_FIELDS: Record<AgentId, FixedFields> = {
     questionsTo: "owner",
   },
   developer: {
+    tools: { banto: ["env_keys"], disallow: [] },
     channels: { listen: ["#worker"], post: ["#worker"] },
     checkin: true,
     repos: ["*"],
@@ -102,11 +96,6 @@ export function renderInstructions(text: string, variables: Readonly<Record<stri
   });
 }
 
-/** 定義の tools.banto を、Agent SDK の allowedTools の名前にする */
-export function bantoAllowedTools(definition: AgentDefinition): string[] {
-  return definition.tools.banto.map((name) => `mcp__banto__${name}`);
-}
-
 export function parseAgentDefinition(id: AgentId, agentMd: string, instructionsMd: string): ParsedAgentDefinition {
   const persona = parsePersonaFile(agentMd);
   if (persona.kind === "broken") return broken(`agent.md: ${persona.reason}`);
@@ -118,8 +107,6 @@ export function parseAgentDefinition(id: AgentId, agentMd: string, instructionsM
   if (fields.schema !== SCHEMA_VERSION) return broken(`agent.md: schema は ${SCHEMA_VERSION} にしてください`);
   if (fields.id !== id) return broken(`agent.md: id は、ディレクトリの名前と同じ ${id} にしてください`);
 
-  const tools = readTools(id, fields.tools);
-  if (typeof tools === "string") return broken(`agent.md: ${tools}`);
   const fixed = readFixedFields(fields);
   if (typeof fixed === "string") return broken(`agent.md: ${fixed}`);
   const mismatch = (Object.keys(FIXED_FIELDS[id]) as (keyof FixedFields)[]).find((key) => !Bun.deepEquals(fixed[key], FIXED_FIELDS[id][key]));
@@ -129,10 +116,11 @@ export function parseAgentDefinition(id: AgentId, agentMd: string, instructionsM
 
   const instructions = readInstructions(instructionsMd);
   if (instructions.kind === "broken") return broken(`instructions.md: ${instructions.reason}`);
-  return { kind: "definition", definition: { id, persona: persona.persona, instructions: instructions.text, tools, ...fixed } };
+  return { kind: "definition", definition: { id, persona: persona.persona, instructions: instructions.text, ...fixed } };
 }
 
 const FIELD_NAMES: Record<keyof FixedFields, string> = {
+  tools: "tools",
   channels: "channels",
   checkin: "checkin",
   repos: "repos",
@@ -149,18 +137,18 @@ function frontmatterFields(agentMd: string): Record<string, unknown> | string {
   return fields as Record<string, unknown>;
 }
 
-function readTools(id: AgentId, value: unknown): AgentDefinition["tools"] | string {
+function readTools(value: unknown): AgentDefinition["tools"] | string {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return "tools は banto と disallow を持つ形にしてください";
   const { banto, disallow, ...rest } = value as Record<string, unknown>;
   if (Object.keys(rest).length > 0) return `tools に読めない欄 ${Object.keys(rest).join(", ")} があります`;
   if (!isStringList(banto)) return "tools.banto は道具の名前の並びにしてください";
-  const unavailable = banto.filter((name) => !AVAILABLE_BANTO_TOOLS[id].has(name));
-  if (unavailable.length > 0) return `tools.banto の ${unavailable.join(", ")} は、${id} には渡せない道具です`;
   if (!isStringList(disallow) || disallow.some((name) => !TOOL_NAME.test(name))) return "tools.disallow は Claude Code の道具の名前の並びにしてください";
   return { banto, disallow };
 }
 
 function readFixedFields(fields: Record<string, unknown>): FixedFields | string {
+  const tools = readTools(fields.tools);
+  if (typeof tools === "string") return tools;
   const { channels, checkin, repos, merge_repos: mergeRepos, delegates_to: delegatesTo, questions_to: questionsTo } = fields;
   if (typeof channels !== "object" || channels === null || Array.isArray(channels)) return "channels は listen と post を持つ形にしてください";
   const { listen, post, ...rest } = channels as Record<string, unknown>;
@@ -170,7 +158,7 @@ function readFixedFields(fields: Record<string, unknown>): FixedFields | string 
   if (!isStringList(mergeRepos)) return "merge_repos はリポジトリの並びにしてください";
   if (!isStringList(delegatesTo)) return "delegates_to は agent の id の並びにしてください";
   if (typeof questionsTo !== "string") return "questions_to は requester・owner・agent の id のどれかにしてください";
-  return { channels: { listen, post }, checkin, repos, mergeRepos, delegatesTo, questionsTo };
+  return { tools, channels: { listen, post }, checkin, repos, mergeRepos, delegatesTo, questionsTo };
 }
 
 function readInstructions(text: string): { kind: "text"; text: string } | { kind: "broken"; reason: string } {

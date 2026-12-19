@@ -82,11 +82,8 @@ export type AgentRunnerOptions = {
   fileAccess: WorkerFileAccessOptions;
   /** run ごとに作る理由: env_keys のように、その run の worktree に範囲を絞る道具があるため */
   tools: (run: WorkerRun) => WorkerTools;
-  /**
-   * 担当の役割の文と、定義が外す道具（ADR-0037）。リポジトリの agents/developer/ の定義から組み立てる。
-   * 背景の仕事の道具（BACKGROUND_TOOLS）は、定義に関係なくいつも外す
-   */
-  role: { instructions: string; disallowedTools: readonly string[] };
+  /** 担当の役割の文（ADR-0037）。基盤の決まりの文と、リポジトリの agents/developer/ の定義の役割の文から組み立てる */
+  instructions: string;
   /**
    * Bash の sandbox を使うとき、その run のための設定を組み立てる（ADR-0021）。
    * run ごとにする理由: 隠す .env*.local を、run を始めるときの worktree と checkout から探すため
@@ -179,7 +176,6 @@ export function createAgentRunner(options: AgentRunnerOptions) {
   // 後ろに置く理由: banto の環境や主人のシェルの値で打ち消されないようにするため
   const env = { ...workerEnv(options.env), ...NO_BACKGROUND_ENV };
   const log = options.log ?? ((fields: Record<string, unknown>) => console.warn("worker run", fields));
-  const disallowedTools = [...new Set([...BACKGROUND_TOOLS, ...options.role.disallowedTools])];
   const settings = { ...workerPermissionSettings({ ...options.fileAccess, bashSandboxed: options.sandbox !== undefined }), ...WORKER_AUTO_MODE };
 
   return async (run: WorkerRun, turn: WorkerTurn, hooks: RunHooks): Promise<WorkerOutcome> => {
@@ -190,7 +186,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       // sandbox なしで続けない理由: 主人が sandbox を有効にしたのに、黙って Bash の守りを外すことになるため
       return { ok: false, error: `Bash の sandbox の設定を組み立てられませんでした: ${error instanceof Error ? error.message : String(error)}` };
     }
-    const instructions = await instructionsWithPersona(options.role.instructions, options.persona, log);
+    const instructions = await instructionsWithPersona(options.instructions, options.persona, log);
     // CLI を起こす前に断る理由: 枠を待つあいだに止め始めた run を動かすと、すぐ中断するだけの claude を起こして停止を延ばすため
     if (hooks.stopSignal.aborted) return { ok: false, error: STOPPED_BEFORE_START };
     const abortController = new AbortController();
@@ -206,7 +202,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
         settingSources: ["user", "project"],
         settings: sandbox === undefined ? settings : { ...settings, sandbox },
         ...options.tools(run),
-        disallowedTools,
+        disallowedTools: BACKGROUND_TOOLS,
         ...(run.kind === "start" ? { sessionId: run.sessionId } : { resume: run.sessionId }),
         ...(options.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: options.claudeExecutable }),
         // 記録を使い回さない理由: 記録すると、この注意を足す前に始まったスレッドを続けたとき、注意が届かないため
