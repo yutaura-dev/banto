@@ -364,6 +364,48 @@ export function settingsRecoveryNotice(recovery: SettingsRecovery): string {
   return `<settings-recovered kind="${recovery.kind}" rejected="${escapeAttribute(recovery.rejectedPath)}"${reverted}>${escapeAttribute(recovery.reason)}</settings-recovered>`;
 }
 
+/** change_settings が承認を得て書いた中身の写し。起動のときに、道具の外で書き換えられていないかを比べる */
+export function approvedSettingsPath(path: string): string {
+  return `${path}.approved`;
+}
+
+/**
+ * 設定のファイルが、change_settings が承認を得て書いた中身と違えば、値の違う鍵を返す（値の違いが無ければ空の並び）。同じか、ファイルが無ければ undefined。
+ * 書き換えを止めるのではなく見つける理由: 主人が手で書くのも正しい道（移行の手順）で、起動のときに道具の外の書き換えか主人の書き換えかを見分けられないため。
+ * 見つけたら主人に直接知らせ、主人が自分で書いたのでなければ確かめてもらう
+ */
+export async function findEditOutsideTool(path: string): Promise<SettingKey[] | undefined> {
+  const current = await readOptional(path);
+  if (current === undefined) return undefined;
+  const approved = (await readOptional(approvedSettingsPath(path))) ?? "";
+  if (current === approved) return undefined;
+  return keysWithDifferentLines(approved, current);
+}
+
+/** 道具の外の書き換えを主人に知らせたあとに呼ぶ。同じ書き換えを立ち上がるたびに知らせないため */
+export async function acknowledgeSettingsEdit(path: string): Promise<void> {
+  const current = await readOptional(path);
+  if (current === undefined) return;
+  await writeFileAtomically(approvedSettingsPath(path), current);
+}
+
+/** 主人に #main で直接見せる文。値は入れていない */
+export function settingsEditedOutsideOwnerMessage(keys: readonly SettingKey[]): string {
+  const changed = keys.length === 0 ? "鍵の値は変わっていません（コメントや空行だけの違い）" : `値の違う鍵: ${keys.join(", ")}`;
+  const widened = keys.filter((key) => LIST_SETTING_KEYS.has(key));
+  const warning =
+    widened.length === 0
+      ? ""
+      : `\n${widened.join(", ")} は、担当に読ませる場所・つなげる先です。承認していない場所が足されて、広がっている場合があります。`;
+  return `⚠️ banto の設定のファイルが、change_settings の外で書き換えられています（最後に承認した中身と違います）。ご自分で書いたのでなければ、設定のファイルを確かめてください。\n${changed}${warning}`;
+}
+
+/** チーフに渡す知らせ。値は入れていない */
+export function settingsEditedOutsideNotice(keys: readonly SettingKey[]): string {
+  const widened = keys.filter((key) => LIST_SETTING_KEYS.has(key));
+  return `<settings-edited-outside keys="${keys.join(",")}" widened="${widened.join(",")}" />`;
+}
+
 async function readOptional(path: string): Promise<string | undefined> {
   try {
     return await readFile(path, "utf8");

@@ -280,6 +280,13 @@ describe("change_settings の道具", () => {
     expect(await readFile(`${path}.prev`, "utf8")).toBe("BANTO_WORKER_REVIEW=on\n");
   });
 
+  it("承認して書いた中身を .approved に残し、道具の外で書き換えられたら起動のときに見つけられるようにする", async () => {
+    await seed("BANTO_WORKER_REVIEW=on\n");
+    const { change } = setup();
+    await change([{ key: "BANTO_WORKER_REVIEW", op: "set", value: "off" }]);
+    expect(await readFile(`${path}.approved`, "utf8")).toBe("BANTO_WORKER_REVIEW=off\n");
+  });
+
   it("書いたことを、鍵と承認した人と一緒にログに残す", async () => {
     const { change, logs } = setup();
     await change([{ key: "BANTO_WORKER_REVIEW", op: "set", value: "off" }]);

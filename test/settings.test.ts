@@ -7,6 +7,10 @@ import {
   checkReadPathOnDisk,
   workerReadPathsToUse,
   clearSettingsRecovery,
+  acknowledgeSettingsEdit,
+  findEditOutsideTool,
+  settingsEditedOutsideNotice,
+  settingsEditedOutsideOwnerMessage,
   loadSettingsAtStartup,
   settingsRecoveryNotice,
   settingsRecoveryOwnerMessage,
@@ -457,5 +461,60 @@ describe("担当に読ませる場所を、出どころで分けて確かめる"
     });
     expect(paths).toEqual(["/home/someone/.aws", "/home/someone/link"]);
     expect(skipped).toEqual([]);
+  });
+});
+
+describe("道具の外で書き換えられた設定のファイルを、起動のときに見つける", () => {
+  let root: string;
+  let path: string;
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "banto-edited-"));
+    path = join(root, "banto.env");
+  });
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("設定のファイルが無ければ、何も見つけない", async () => {
+    expect(await findEditOutsideTool(path)).toBeUndefined();
+  });
+
+  it("承認して書いた中身と同じなら、何も見つけない", async () => {
+    await writeFile(path, "BANTO_WORKER_REVIEW=off\n");
+    await writeFile(`${path}.approved`, "BANTO_WORKER_REVIEW=off\n");
+    expect(await findEditOutsideTool(path)).toBeUndefined();
+  });
+
+  it("承認して書いた中身と違えば、値の違う鍵を返す", async () => {
+    await writeFile(path, "BANTO_WORKER_REVIEW=off\nBANTO_WORKER_BASH_SANDBOX_DOMAINS=a.example.com,evil.example.com\n");
+    await writeFile(`${path}.approved`, "BANTO_WORKER_REVIEW=off\nBANTO_WORKER_BASH_SANDBOX_DOMAINS=a.example.com\n");
+    expect(await findEditOutsideTool(path)).toEqual(["BANTO_WORKER_BASH_SANDBOX_DOMAINS"]);
+  });
+
+  it("承認の記録が無いのに設定のファイルがあれば、書いてある鍵を返す", async () => {
+    await writeFile(path, "BANTO_WORKER_MAX_CONCURRENCY=4\n");
+    expect(await findEditOutsideTool(path)).toEqual(["BANTO_WORKER_MAX_CONCURRENCY"]);
+  });
+
+  it("鍵の値は同じでも中身が違えば、鍵は空で見つけたことを返す", async () => {
+    await writeFile(path, "# 主人のメモ\nBANTO_WORKER_REVIEW=off\n");
+    await writeFile(`${path}.approved`, "BANTO_WORKER_REVIEW=off\n");
+    expect(await findEditOutsideTool(path)).toEqual([]);
+  });
+
+  it("主人に知らせたあとは、今の中身を承認の記録にして、同じ書き換えを二度知らせない", async () => {
+    await writeFile(path, "BANTO_WORKER_MAX_CONCURRENCY=4\n");
+    await acknowledgeSettingsEdit(path);
+    expect(await findEditOutsideTool(path)).toBeUndefined();
+  });
+
+  it("知らせには鍵の名前を入れ、読ませる場所・つなげる先が広がりうることを書き、値は入れない", () => {
+    const keys = ["BANTO_WORKER_BASH_SANDBOX_DOMAINS", "BANTO_WORKER_REVIEW"] as const;
+    const message = settingsEditedOutsideOwnerMessage([...keys]);
+    expect(message).toContain("change_settings の外");
+    expect(message).toContain("BANTO_WORKER_BASH_SANDBOX_DOMAINS");
+    expect(message).toContain("広がっている");
+    const notice = settingsEditedOutsideNotice([...keys]);
+    expect(notice).toBe('<settings-edited-outside keys="BANTO_WORKER_BASH_SANDBOX_DOMAINS,BANTO_WORKER_REVIEW" widened="BANTO_WORKER_BASH_SANDBOX_DOMAINS" />');
   });
 });

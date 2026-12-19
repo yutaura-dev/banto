@@ -9,6 +9,7 @@ import {
   updateSettingsContent,
   validateSetting,
   writeFileAtomically,
+  approvedSettingsPath,
   type SettingKey,
   type Settings,
   type SettingsPolicy,
@@ -130,6 +131,7 @@ async function change(deps: ChangeSettingsDeps, changes: SettingChange[]): Promi
     // 前の中身を残す理由: 書いた設定で banto が立ち上がれないとき、起動のときにこれに戻すため（loadSettingsAtStartup）
     await writeFileAtomically(`${deps.path}.prev`, before);
     await writeFileAtomically(deps.path, after);
+    await writeFileAtomically(approvedSettingsPath(deps.path), after);
   } catch (error) {
     deps.log("settings write failed", { keys, path: deps.path, error: errorText(error) });
     return failure(`設定のファイルを書けませんでした: ${errorText(error)}。立ち上げ直していません。主人に伝えてください`);

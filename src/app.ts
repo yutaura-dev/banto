@@ -37,7 +37,7 @@ import { MainStatus } from "./main/status";
 import { FileMainState } from "./main/state-store";
 import { createPostImageHandler } from "./main/post-image";
 import { createChangeSettingsHandler, createShowSettingsHandler, takeSettingsApplied } from "./main/settings-tool";
-import { applySettings, checkReadPathOnDisk, clearSettingsRecovery, loadSettingsAtStartup, overriddenKeys, settingsFilePath, settingsPolicyFor, settingsRecoveryNotice, settingsRecoveryOwnerMessage, workerReadPathsToUse } from "./settings";
+import { acknowledgeSettingsEdit, applySettings, checkReadPathOnDisk, clearSettingsRecovery, findEditOutsideTool, settingsEditedOutsideNotice, settingsEditedOutsideOwnerMessage, loadSettingsAtStartup, overriddenKeys, settingsFilePath, settingsPolicyFor, settingsRecoveryNotice, settingsRecoveryOwnerMessage, workerReadPathsToUse } from "./settings";
 import { createMainToolHandlers } from "./main/tools";
 import { DelegatedWorkers } from "./main/worker-reports";
 import { createAgentRunner, type ApprovalRequest, type WorkerTools } from "./worker/agent";
@@ -122,6 +122,12 @@ const { settings: fileSettings, recovery: settingsRecovery } = await loadSetting
   validate: (settingsEnv) => void loadWorkerConfig({ ...baselineEnv, ...settingsEnv }),
 });
 if (settingsRecovery !== undefined) console.error("settings file rejected at startup", { kind: settingsRecovery.kind, rejected: settingsRecovery.rejectedPath, reason: settingsRecovery.reason, revertedKeys: settingsRecovery.revertedKeys ?? [] });
+// 退避や戻しのあとは、承認の記録と中身がずれるのは banto 自身のせいで、退避の知らせが伝えるので、今の中身を承認の記録にする
+const settingsEditedOutside = settingsRecovery === undefined ? await findEditOutsideTool(settingsPath) : await acknowledgeSettingsEdit(settingsPath).then(
+      () => undefined,
+      (error: unknown) => void console.error("settings approved record not written after recovery", { error }),
+    );
+if (settingsEditedOutside !== undefined) console.error("settings file edited outside change_settings", { keys: settingsEditedOutside, path: settingsPath });
 const overridden = overriddenKeys(baselineEnv, fileSettings);
 if (overridden.length > 0) console.log("settings file overrides env", { keys: overridden, path: settingsPath });
 const config = loadWorkerConfig(applySettings(baselineEnv, fileSettings));
@@ -852,6 +858,14 @@ if (settingsRecovery !== undefined) {
     .speakAs(mainPersona, () => postMarkdown(bot.channel(mainChannelId), settingsRecoveryOwnerMessage(settingsRecovery)))
     .then(() => clearSettingsRecovery(settingsPath))
     .catch((error: unknown) => console.error("settings recovery notice failed; will retry on next start", { error }));
+}
+if (settingsEditedOutside !== undefined) {
+  mainSession.push(settingsEditedOutsideNotice(settingsEditedOutside), mainChannelId);
+  // 退避の知らせと同じく、#main に届いてから承認の記録を今の中身にする。届かなければ次の起動でもう一度知らせる
+  void personas
+    .speakAs(mainPersona, () => postMarkdown(bot.channel(mainChannelId), settingsEditedOutsideOwnerMessage(settingsEditedOutside)))
+    .then(() => acknowledgeSettingsEdit(settingsPath))
+    .catch((error: unknown) => console.error("settings edited-outside notice failed; will retry on next start", { error }));
 }
 // 立ち上げ直しの前に change_settings が残した記録。道具の結果がチーフに届く前に止まっても、反映したことを知らせるため
 await takeSettingsApplied(join(dirname(config.sessionStorePath), "settings-applied.json"))
