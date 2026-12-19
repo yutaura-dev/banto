@@ -182,7 +182,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
     const abortController = new AbortController();
     const tracker = new ProgressTracker();
     const messages = options.query({
-      prompt: once(turnMessage(turn)),
+      prompt: workerPrompt(turn),
       options: {
         cwd: run.cwd,
         env,
@@ -251,8 +251,9 @@ export function createAgentRunner(options: AgentRunnerOptions) {
   };
 }
 
-async function* once(message: SDKUserMessage): AsyncIterable<SDKUserMessage> {
-  yield message;
+/** 担当のセッションに渡す prompt。ターンを 1 件だけ流して終わる（ADR-0031） */
+export async function* workerPrompt(turn: WorkerTurn): AgentQueryPrompt {
+  yield turnMessage(turn);
 }
 
 function unknownTools(tools: unknown): string[] {

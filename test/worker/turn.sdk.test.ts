@@ -1,16 +1,20 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { query, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createSdkMcpServer, query, tool } from "@anthropic-ai/claude-agent-sdk";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MAIN_CONTINUE_MARK, MAIN_DELEGATE_MARK } from "../../src/worker/question";
-import { turnMessage, type WorkerTurn } from "../../src/worker/turn";
+import { workerPrompt } from "../../src/worker/agent";
+import type { WorkerTurn } from "../../src/worker/turn";
 
 // 同梱の CLI を偽の Messages API につなぎ、担当に渡すターンが、モデルへの要求の中でどう見えるかを確かめる。
 // renderTurn の形だけを確かめるテストでは、CLI が isSynthetic や cross-session-message をどう扱うかを確かめられず、
 // SDK を上げて扱いが変わっても気づけないため
-type ApiRequest = { messages: { role: string; content: string | { type: string; text?: string }[] }[] };
+type ApiRequest = { messages: { role: string; content: string | { type: string; text?: string }[] }[]; tools?: { name: string }[] };
+type ToolCall = { name: string; input: Record<string, unknown> };
 const requests: ApiRequest[] = [];
+/** 偽のモデルが順に呼ぶ道具。道具の結果が届くたびに次へ進み、尽きたら文で終える */
+let script: ToolCall[] = [];
 const server = Bun.serve({
   port: 0,
   async fetch(request) {
@@ -22,10 +26,17 @@ const server = Bun.serve({
     const events: string[] = [];
     const push = (type: string, data: Record<string, unknown>) => events.push(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
     push("message_start", { message: { id: "msg", type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } });
-    push("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
-    push("content_block_delta", { index: 0, delta: { type: "text_delta", text: "done" } });
+    const answered = body.messages.flatMap((message) => (typeof message.content === "string" ? [] : message.content)).filter((block) => block.type === "tool_result").length;
+    const call = (body.tools ?? []).length > 0 ? script[answered] : undefined;
+    if (call !== undefined) {
+      push("content_block_start", { index: 0, content_block: { type: "tool_use", id: `toolu_${answered}`, name: call.name, input: {} } });
+      push("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(call.input) } });
+    } else {
+      push("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
+      push("content_block_delta", { index: 0, delta: { type: "text_delta", text: "done" } });
+    }
     push("content_block_stop", { index: 0 });
-    push("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } });
+    push("message_delta", { delta: { stop_reason: call === undefined ? "end_turn" : "tool_use" }, usage: { output_tokens: 1 } });
     push("message_stop", {});
     return new Response(events.join(""), { headers: { "content-type": "text/event-stream" } });
   },
@@ -45,27 +56,26 @@ afterAll(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-async function* once(message: SDKUserMessage): AsyncIterable<SDKUserMessage> {
-  yield message;
-}
+const testEnv = (): Record<string, string> => ({
+  PATH: process.env.PATH ?? "",
+  HOME: join(root, "home"),
+  CLAUDE_CONFIG_DIR: join(root, "config"),
+  ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.port}`,
+  ANTHROPIC_API_KEY: "test",
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+});
 
 /** 担当と同じ settingSources でターンを 1 つ渡し、モデルへの要求のうち、system-reminder を除いた user の文を返す */
 async function sendTurn(turn: WorkerTurn): Promise<{ texts: string[]; all: string }> {
   requests.length = 0;
+  script = [];
   const messages = query({
-    prompt: once(turnMessage(turn)),
+    prompt: workerPrompt(turn),
     options: {
       cwd: join(root, "repo"),
       permissionMode: "default",
       settingSources: ["user", "project"],
-      env: {
-        PATH: process.env.PATH ?? "",
-        HOME: join(root, "home"),
-        CLAUDE_CONFIG_DIR: join(root, "config"),
-        ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.port}`,
-        ANTHROPIC_API_KEY: "test",
-        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-      },
+      env: testEnv(),
       maxTurns: 1,
     },
   });
@@ -125,3 +135,52 @@ describe("担当に渡すターンを、同梱の Claude Code に送らせたと
     expect(all).toContain(PROJECT_HARNESS);
   }, 60_000);
 });
+
+// 入力を 1 件流して終わる prompt でも、入力の終わりのあとに、承認（canUseTool）と相談（AskUserQuestion）の答えを返し、
+// banto の MCP の道具を呼べるかを確かめる。SDK の版によって入力の終わりで stdin を閉じると、承認を待つ担当が止まるため
+describe("入力を 1 件流して終えた担当のセッションで", () => {
+  it("承認と相談の答えを待ってから返し、banto の MCP の道具も呼べる", async () => {
+    // Arrange
+    requests.length = 0;
+    const written = join(root, "repo", "approved.txt");
+    script = [
+      { name: "Write", input: { file_path: written, content: "x" } },
+      { name: "mcp__banto__ping", input: {} },
+      { name: "AskUserQuestion", input: { questions: [{ question: "どちら？", header: "Q", options: [{ label: "A", description: "a" }, { label: "B", description: "b" }], multiSelect: false }] } },
+    ];
+    const asked: string[] = [];
+    let pinged = 0;
+    const banto = createSdkMcpServer({ name: "banto", tools: [tool("ping", "ping", {}, async () => ((pinged += 1), { content: [{ type: "text" as const, text: "pong" }] }))] });
+
+    // Act
+    const messages = query({
+      prompt: workerPrompt({ from: "owner", text: "書いて" }),
+      options: {
+        cwd: join(root, "repo"),
+        permissionMode: "default",
+        settingSources: ["user", "project"],
+        env: testEnv(),
+        mcpServers: { banto },
+        allowedTools: ["mcp__banto__ping"],
+        maxTurns: 5,
+        canUseTool: async (toolName, input) => {
+          asked.push(toolName);
+          // 主人がカードを押すまでの間を置く。入力の終わりから時間がたっても答えを返せるかを見るため
+          await Bun.sleep(500);
+          return toolName === "AskUserQuestion" ? { behavior: "allow", updatedInput: { ...input, answers: { "どちら？": "A" } } } : { behavior: "allow", updatedInput: input };
+        },
+      },
+    });
+    const results = (await Array.fromAsync(messages)).filter((message) => message.type === "result");
+
+    // Assert
+    expect(asked).toEqual(["Write", "AskUserQuestion"]);
+    expect(existsSync(written)).toBe(true);
+    expect(pinged).toBe(1);
+    expect(results.map((result) => result.subtype)).toEqual(["success"]);
+    const toolResults = JSON.stringify(requests.at(-1)?.messages ?? []);
+    expect(toolResults).toContain("pong");
+    expect(toolResults).toContain("どちら？");
+  }, 60_000);
+});
+
