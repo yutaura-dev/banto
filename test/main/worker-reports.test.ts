@@ -160,6 +160,29 @@ describe("DelegatedWorkers", () => {
     expect(pushed).toEqual([`<worker-report thread_id="${DELEGATED}" status="failed">\nworktree を作れませんでした\n</worker-report>`]);
   });
 
+  it("決まったコードの付いた失敗は、そのコードを reason として載せる", () => {
+    const { workers, pushed } = setup();
+
+    workers.observer.finished(DELEGATED, { ok: false, error: "背景の仕事を残したので止めました", code: "background-tasks-left" });
+
+    expect(pushed).toEqual([`<worker-report thread_id="${DELEGATED}" status="failed" reason="background-tasks-left">\n背景の仕事を残したので止めました\n</worker-report>`]);
+  });
+
+  it("レビューの段の途中で失敗したときは、失敗の報告に PR とレビューの結果も載せる", () => {
+    const { workers, pushed } = setup();
+    const pr = { number: 7, url: "https://example.invalid/pull/7", headSha: "abc" };
+
+    workers.observer.finished(
+      DELEGATED,
+      { ok: false, error: "背景の仕事を残したので止めました", code: "background-tasks-left" },
+      { pr, rounds: 1, fixes: 0, reason: "background-tasks-left", error: "直しの途中で背景の仕事を残しました" },
+    );
+
+    expect(pushed[0]).toStartWith(`<worker-report thread_id="${DELEGATED}" status="failed" reason="background-tasks-left">`);
+    expect(pushed[0]).toContain(`pr="${pr.url}"`);
+    expect(pushed[0]).toContain(`<review `);
+  });
+
   it("手代が承認待ちになったら、どの操作の承認を待っているかを番頭に渡す（カードのリンクが無ければ url は付けない）", () => {
     const { workers, pushed } = setup();
 

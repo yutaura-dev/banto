@@ -485,9 +485,11 @@ export class WorkerRouter {
         const { outcome, cut } = await this.work(threadId, { kind: "resume", ...session }, fixRequest, reply, record.origin);
         if (cut) return this.cut(threadId);
         if (!outcome.ok && outcome.code === "background-tasks-left") {
-          // done で渡さない理由: 直しの前の報告が完了に見え、push されていない直しを番頭が済んだと受け取るため（ADR-0027）
-          this.logStage(threadId, progress, deniedTools, { reason: "fix-failed", error: outcome.error });
-          return this.finish(threadId, outcome);
+          // done で渡さない理由: 直しの前の報告が完了に見え、push されていない直しを番頭が済んだと受け取るため（ADR-0027）。
+          // レビューの結果も付ける理由: 番頭が、どの PR のどの指摘を直している途中で止まったかを知り、continue で続けさせられるようにするため
+          const failure: StageFailure = { reason: "background-tasks-left", error: "手代が指摘を直す途中で、背景の仕事を残したままターンを終えたため止めました" };
+          this.logStage(threadId, progress, deniedTools, failure);
+          return this.finish(threadId, outcome, reviewReport(progress, failure));
         }
         if (!outcome.ok) return end(progress, { reason: "fix-failed", error: `手代が指摘を直す途中で失敗しました: ${outcome.error}` });
         progress = { ...progress, fixes: progress.fixes + 1, fixing: false };
@@ -642,6 +644,7 @@ export class WorkerRouter {
     let cutByRestart = false;
     const outcome = await this.deps
       .runWorker(run, prompt, {
+        threadId,
         onEvent: (event) => reply.push(event),
         onStarted: () => this.forgetDeliveredPrompt(threadId),
         askApproval: async (request, signal) => {

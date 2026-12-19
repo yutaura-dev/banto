@@ -1,4 +1,11 @@
-import type { McpServerConfig } from "@anthropic-ai/claude-agent-sdk";
+import type {
+  McpServerConfig,
+  SDKBackgroundTasksChangedMessage,
+  SDKSystemMessage,
+  SDKTaskNotificationMessage,
+  SDKTaskStartedMessage,
+  SDKTaskUpdatedMessage,
+} from "@anthropic-ai/claude-agent-sdk";
 import { denialMessage, type ApprovalOutcome } from "./approval";
 import { workerEnv } from "./env";
 import type { BashSandboxSettings } from "./bash-sandbox";
@@ -11,6 +18,8 @@ import { ASK_USER_QUESTION, parseQuestions, unansweredMessage, type QuestionOutc
 export type ApprovalRequest = { id: string; toolName: string; input: Record<string, unknown> };
 
 export type RunHooks = {
+  /** 手代のスレッド。安全網などのログに載せ、どのスレッドで起きたかを追えるようにする */
+  threadId?: string;
   onEvent: (event: WorkerEvent) => void;
   askApproval: (request: ApprovalRequest, signal: AbortSignal) => Promise<ApprovalOutcome>;
   /** 相談を答える側に回す。回す先が無ければ undefined を返し、承認として尋ねる。 */
@@ -75,6 +84,49 @@ const SUBSCRIPTION_KEY_SOURCE = "none";
 const NO_BACKGROUND_ENV = { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1" };
 export const BACKGROUND_TOOLS = ["Monitor", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "Workflow"];
 
+// SDK の型から取る理由: SDK を上げてメッセージの名前が変わったら、安全網が黙って効かなくなる前に typecheck で落とすため
+const INIT_SUBTYPE: SDKSystemMessage["subtype"] = "init";
+const BACKGROUND_TASKS_CHANGED: SDKBackgroundTasksChangedMessage["subtype"] = "background_tasks_changed";
+const TASK_STARTED: SDKTaskStartedMessage["subtype"] = "task_started";
+const TASK_UPDATED: SDKTaskUpdatedMessage["subtype"] = "task_updated";
+const TASK_NOTIFICATION: SDKTaskNotificationMessage["subtype"] = "task_notification";
+
+/**
+ * 同梱の CLI（2.1.347）が、背景の実行を止めた手代に出す道具（mcp__ を除く）。
+ * 知らない道具が増えたら warn を出す。CLI が背景の仕事を作る新しい道具を足したとき、BACKGROUND_TOOLS に足すべきかを確かめられるようにするため。
+ * 止めない理由: 増えた道具の多くは背景と関係なく、知らないだけで手代を止めると、SDK を上げるたびに手代が動かなくなるため
+ */
+export const KNOWN_WORKER_TOOLS = [
+  "Task",
+  "Agent",
+  "Bash",
+  "Edit",
+  "Write",
+  "Read",
+  "Glob",
+  "Grep",
+  "NotebookEdit",
+  "WebFetch",
+  "WebSearch",
+  "Skill",
+  "ToolSearch",
+  "TaskCreate",
+  "TaskGet",
+  "TaskList",
+  "TaskStop",
+  "TaskUpdate",
+  "TodoWrite",
+  "AskUserQuestion",
+  "EnterPlanMode",
+  "ExitPlanMode",
+  "EnterWorktree",
+  "ExitWorktree",
+  "ListAgents",
+  "SendMessage",
+  "ReportFindings",
+  "LSP",
+];
+
 function leftBackgroundTasks(tasks: number): string {
   return (
     `手代が背景の仕事（${tasks} 件）を残したままターンを終えたため、done にせずに止めました。背景の仕事の結果は手代に届きません。` +
@@ -128,23 +180,34 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       },
     });
 
+    const where = { threadId: hooks.threadId, sessionId: run.sessionId };
     // 安全網（ADR-0027）。SDK の、生きている背景の仕事の一覧。届くたびに置き換える
     let liveBackgroundTasks: string[] = [];
+    // 2 つ目の信号。背景で始まり、終わりがまだ届いていない仕事。食い違いを warn に出すだけで、run の成否には使わない
+    const openBackgroundTasks = new Set<string>();
     try {
       for await (const message of messages) {
-        const { type, subtype, apiKeySource, is_error, result, tasks } = message as Record<string, unknown>;
-        if (type === "system" && subtype === "init" && apiKeySource !== SUBSCRIPTION_KEY_SOURCE) {
+        const { type, subtype, apiKeySource, is_error, result, tasks, tools } = message as Record<string, unknown>;
+        if (type === "system" && subtype === INIT_SUBTYPE && apiKeySource !== SUBSCRIPTION_KEY_SOURCE) {
           abortController.abort();
           return { ok: false, error: `サブスクリプションのログイン以外で動き始めたため止めました（apiKeySource: ${String(apiKeySource)}）` };
         }
-        if (type === "system" && subtype === "init") hooks.onStarted?.();
-        if (type === "system" && subtype === "background_tasks_changed") liveBackgroundTasks = activeTasks(tasks);
+        if (type === "system" && subtype === INIT_SUBTYPE) {
+          hooks.onStarted?.();
+          const unknown = unknownTools(tools);
+          if (unknown.length > 0) log({ event: "unknown-tools", ...where, tools: unknown });
+        }
+        if (type === "system") trackBackgroundTask(openBackgroundTasks, message as Record<string, unknown>);
+        if (type === "system" && subtype === BACKGROUND_TASKS_CHANGED) liveBackgroundTasks = activeTasks(tasks);
         // 結果を待たずに失敗にする理由: CLI がいつまで背景の仕事を待つかは版と条件しだいで、run の長さと並列数の枠をそれに預けないため
         if (type === "result" && liveBackgroundTasks.length > 0) {
           abortController.abort();
-          log({ event: "background-tasks-left", sessionId: run.sessionId, count: liveBackgroundTasks.length, taskTypes: liveBackgroundTasks });
+          log({ event: "background-tasks-left", ...where, count: liveBackgroundTasks.length, taskTypes: liveBackgroundTasks });
           return { ok: false, error: leftBackgroundTasks(liveBackgroundTasks.length), code: "background-tasks-left" };
         }
+        // 失敗にしない理由: 2 つ目の信号は CLI の版で出し方が変わりうるので、正常な run を誤って failed にしないため。
+        // 一覧（background_tasks_changed）が届かなくなったことに気づけるよう、warn だけを出す
+        if (type === "result" && openBackgroundTasks.size > 0) log({ event: "background-signal-mismatch", ...where, openTasks: openBackgroundTasks.size });
         if (type === "result") {
           return is_error === true ? { ok: false, error: typeof result === "string" ? result : String(subtype) } : { ok: true, result: typeof result === "string" ? result : "" };
         }
@@ -155,6 +218,19 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
   };
+}
+
+function unknownTools(tools: unknown): string[] {
+  if (!Array.isArray(tools)) return [];
+  return tools.filter((tool): tool is string => typeof tool === "string" && !tool.startsWith("mcp__") && !KNOWN_WORKER_TOOLS.includes(tool));
+}
+
+function trackBackgroundTask(open: Set<string>, message: Record<string, unknown>): void {
+  const { subtype, task_id: taskId, is_backgrounded: backgrounded, patch } = message;
+  if (typeof taskId !== "string") return;
+  if (subtype === TASK_STARTED && backgrounded === true) open.add(taskId);
+  if (subtype === TASK_UPDATED && (patch as { is_backgrounded?: unknown } | undefined)?.is_backgrounded === true) open.add(taskId);
+  if (subtype === TASK_NOTIFICATION) open.delete(taskId);
 }
 
 // ambient を数えない理由: SDK が「活動ではない」と印を付ける見張りで、手代が結果を待つものではないため

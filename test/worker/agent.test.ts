@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { createAgentRunner, type AgentQueryOptions, type AgentRunnerOptions, type RunHooks } from "../../src/worker/agent";
+import { createAgentRunner, KNOWN_WORKER_TOOLS, type AgentQueryOptions, type AgentRunnerOptions, type RunHooks } from "../../src/worker/agent";
 import type { ApprovalOutcome } from "../../src/worker/approval";
 import { workerSandboxSettings } from "../../src/worker/bash-sandbox";
 import { workerPermissionSettings } from "../../src/worker/file-access";
@@ -31,6 +31,7 @@ function recordingHooks(outcome: ApprovalOutcome = { kind: "allow", by: "owner-1
   const approvals: { toolName: string; input: unknown }[] = [];
   const questions: QuestionRequest[] = [];
   const hooks: RunHooks = {
+    threadId: "thread-1",
     onEvent: (event) => void events.push(event),
     askApproval: async (request) => {
       approvals.push({ toolName: request.toolName, input: request.input });
@@ -318,7 +319,68 @@ describe("createAgentRunner", () => {
 
       await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
 
-      expect(logs).toEqual([{ event: "background-tasks-left", sessionId: "s-1", count: 1, taskTypes: ["local_agent"] }]);
+      expect(logs).toEqual([{ event: "background-tasks-left", threadId: "thread-1", sessionId: "s-1", count: 1, taskTypes: ["local_agent"] }]);
+    });
+
+    it("init の道具の一覧に知らない道具があれば、スレッドとともに 1 回だけ warn を出し、run は止めない", async () => {
+      const logs: Record<string, unknown>[] = [];
+      const { query } = fakeQuery(async function* () {
+        yield { ...INIT, tools: ["Bash", "Read", "mcp__banto__env_keys", "BackgroundPoller", "Sleeper"] };
+        yield SUCCESS;
+      });
+      const run = createAgentRunner({ ...ACCESS, env: {}, query, log: (fields) => void logs.push(fields) });
+
+      const outcome = await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
+
+      expect(outcome.ok).toBe(true);
+      expect(logs).toEqual([{ event: "unknown-tools", threadId: "thread-1", sessionId: "s-1", tools: ["BackgroundPoller", "Sleeper"] }]);
+    });
+
+    it("init の道具がどれも知っているものなら、warn を出さない", async () => {
+      const logs: Record<string, unknown>[] = [];
+      const { query } = fakeQuery(async function* () {
+        yield { ...INIT, tools: [...KNOWN_WORKER_TOOLS, "mcp__banto__env_keys"] };
+        yield SUCCESS;
+      });
+      const run = createAgentRunner({ ...ACCESS, env: {}, query, log: (fields) => void logs.push(fields) });
+
+      await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
+
+      expect(logs).toEqual([]);
+    });
+
+    it("一覧は空なのに、背景で始まって終わりの届いていない仕事があれば、warn を出すだけで成功を返す", async () => {
+      const logs: Record<string, unknown>[] = [];
+      const { query } = fakeQuery(async function* () {
+        yield INIT;
+        yield { type: "system", subtype: "task_started", task_id: "a-1", description: "x", is_backgrounded: true };
+        yield { type: "system", subtype: "task_started", task_id: "a-2", description: "x", is_backgrounded: false };
+        yield { type: "system", subtype: "task_updated", task_id: "a-2", patch: { is_backgrounded: true } };
+        yield { type: "system", subtype: "task_started", task_id: "a-3", description: "x", is_backgrounded: true };
+        yield { type: "system", subtype: "task_notification", task_id: "a-3", status: "completed", output_file: "", summary: "" };
+        yield SUCCESS;
+      });
+      const run = createAgentRunner({ ...ACCESS, env: {}, query, log: (fields) => void logs.push(fields) });
+
+      const outcome = await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
+
+      expect(outcome).toEqual({ ok: true, result: "できました" });
+      expect(logs).toEqual([{ event: "background-signal-mismatch", threadId: "thread-1", sessionId: "s-1", openTasks: 2 }]);
+    });
+
+    it("背景で始まった仕事がどれも終わっていれば、warn を出さない", async () => {
+      const logs: Record<string, unknown>[] = [];
+      const { query } = fakeQuery(async function* () {
+        yield INIT;
+        yield { type: "system", subtype: "task_started", task_id: "a-1", description: "x", is_backgrounded: true };
+        yield { type: "system", subtype: "task_notification", task_id: "a-1", status: "completed", output_file: "", summary: "" };
+        yield SUCCESS;
+      });
+      const run = createAgentRunner({ ...ACCESS, env: {}, query, log: (fields) => void logs.push(fields) });
+
+      await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
+
+      expect(logs).toEqual([]);
     });
 
     it("背景の仕事が終わって一覧が空になってからターンを終えたら、成功を返す", async () => {

@@ -39,6 +39,7 @@ export type ReviewFailureReason =
   | "pr-missing"
   | "no-pr"
   | "fix-failed"
+  | "background-tasks-left"
   | "restore-failed"
   | "stage-timeout"
   | "resume-limit";

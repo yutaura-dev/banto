@@ -1524,8 +1524,27 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
 
     await delegate(router);
 
-    expect(observed).toEqual([{ event: "finished", threadId: THREAD, detail: { ok: false, error: expect.stringContaining("背景の仕事を残した"), code: "background-tasks-left" }, review: undefined }]);
-    expect(reviewLogs.at(-1)).toEqual({ event: "stage", fields: expect.objectContaining({ outcome: "failed", reason: "fix-failed" }) });
+    expect(observed).toEqual([
+      {
+        event: "finished",
+        threadId: THREAD,
+        detail: { ok: false, error: expect.stringContaining("背景の仕事を残した"), code: "background-tasks-left" },
+        review: expect.objectContaining({ pr: expect.anything(), reason: "background-tasks-left", error: expect.any(String) }),
+      },
+    ]);
+    expect(reviewLogs.at(-1)).toEqual({ event: "stage", fields: expect.objectContaining({ threadId: THREAD, outcome: "failed", reason: "background-tasks-left" }) });
+  });
+
+  it("手代を動かすときに、スレッドを渡してログに載せられるようにする", async () => {
+    const seen: (string | undefined)[] = [];
+    const { router } = setup(async (hooks) => {
+      seen.push(hooks.threadId);
+      return { ok: true, result: "" };
+    });
+
+    await router.handle(message({ threadId: "thread-7" }));
+
+    expect(seen).toEqual(["thread-7"]);
   });
 
   it("直す run が失敗したら、段のログに fix-failed を出す", async () => {
