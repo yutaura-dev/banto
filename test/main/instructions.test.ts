@@ -78,8 +78,24 @@ describe("番頭の役割の文", () => {
     );
   });
 
-  it("直さずに残した指摘とその理由は PR のコメントに書き残すと伝える", () => {
-    expect(MAIN_INSTRUCTIONS).toContain("直さずに残した指摘とその理由は、PR のコメントに書き残してください");
+  it("直さずに残した指摘は、PR のコメントにもコミットや PR の本文にも書かず、Critical と High は主人への相談の中で伝えると伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain(
+      "直さずに残した指摘は、PR のコメントにも、コミットや PR の本文にも書かないでください。Critical と High は、主人への相談の中で #main に伝えてください",
+    );
+    expect(MAIN_INSTRUCTIONS).not.toContain("PR のコメントに書き残してください");
+  });
+
+  it("Critical や High を残すことを相談したら、主人が残してよいと答えるまでマージせず、答えを得たらマージしてよいと伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("主人が「残してよい」と答えるまで、その PR はマージしないでください");
+    expect(MAIN_INSTRUCTIONS).toContain(
+      "答えを得たら、その指摘は残してよいものとして扱い、マージしてかまいません",
+    );
+  });
+
+  it("番頭の書き込みの例外は、画像の置き場とマージだけのままにする", () => {
+    expect(MAIN_INSTRUCTIONS).toContain(
+      "例外は、次の「画像で見せる」に書いた画像の置き場への書き込みと、「PR のマージ」に書いたマージだけです",
+    );
   });
 
   it("worker-report で PR があれば、レビューを通してから主人に伝えると伝える", () => {
