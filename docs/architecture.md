@@ -1,6 +1,6 @@
 > **Stability**: 🌊 living
-> **最終更新**: 2026-12-19
-> **直近の変更 ADR**: [ADR-0032](decisions/0032-stop-workers-within-a-minute.md)
+> **最終更新**: 2026-12-20
+> **直近の変更 ADR**: [ADR-0035](decisions/0035-no-self-review-before-worker-pr.md)
 >
 > **呼び名**: ADR-0029 から、番頭を「チーフ」、手代を「担当」と呼ぶ。今後の文書は新しい呼び名を使う。この文書と ADR-0028 までの文書の「番頭」は「チーフ」、「手代」は「担当」と読み替える
 
@@ -92,6 +92,7 @@
 - [ADR-0030: banto 自身の PR は、動いているリリースにある banto の決まりの skill でもレビューする](decisions/0030-banto-rules-review-from-running-release.md)
 - [ADR-0031: 担当に渡すターンを、主人・チーフ・banto の知らせで構造から分ける](decisions/0031-separate-turn-sources-for-worker.md)
 - [ADR-0032: banto を止めるとき、担当を 1 分以内に中断して子のプロセスまで止める](decisions/0032-stop-workers-within-a-minute.md)
+- [ADR-0035: 担当は PR を出す前に自己レビューを回さず、チーフも依頼文で頼まない](decisions/0035-no-self-review-before-worker-pr.md)
 
 ## 外部依存
 
