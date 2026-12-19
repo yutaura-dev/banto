@@ -16,7 +16,8 @@ const server = Bun.serve({
   async fetch(request) {
     if (!new URL(request.url).pathname.endsWith("/v1/messages")) return Response.json({});
     const body = (await request.json()) as ApiRequest & { model: string; stream?: boolean };
-    requests.push(body);
+    // stream の要求だけを残す理由: SDK を上げて補助の要求（タイトル付けなど）が後に届いても、本体への要求を確かめるため
+    if (body.stream === true) requests.push(body);
     if (body.stream !== true) return Response.json({ id: "msg", type: "message", role: "assistant", model: body.model, content: [{ type: "text", text: "done" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } });
     const events: string[] = [];
     const push = (type: string, data: Record<string, unknown>) => events.push(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
