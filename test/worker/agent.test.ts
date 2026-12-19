@@ -303,9 +303,22 @@ describe("createAgentRunner", () => {
 
       const outcome = await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
 
-      expect(outcome.ok).toBe(false);
-      expect(outcome.ok ? "" : outcome.error).toContain("背景の仕事");
+      expect(outcome).toEqual({ ok: false, error: expect.stringContaining("背景の仕事"), code: "background-tasks-left" });
       expect(aborted).toBe(true);
+    });
+
+    it("安全網が働いたことを、残っていた背景の仕事の数と種類とともにログに出す", async () => {
+      const logs: Record<string, unknown>[] = [];
+      const { query } = fakeQuery(async function* () {
+        yield INIT;
+        yield tasksChanged([{ task_id: "a-1", task_type: "local_agent" }]);
+        yield SUCCESS;
+      });
+      const run = createAgentRunner({ ...ACCESS, env: {}, query, log: (fields) => void logs.push(fields) });
+
+      await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
+
+      expect(logs).toEqual([{ event: "background-tasks-left", sessionId: "s-1", count: 1, taskTypes: ["local_agent"] }]);
     });
 
     it("背景の仕事が終わって一覧が空になってからターンを終えたら、成功を返す", async () => {

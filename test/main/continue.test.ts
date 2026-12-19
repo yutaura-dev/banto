@@ -44,7 +44,7 @@ describe("createContinueHandler", () => {
   });
 
   it("続けられないスレッドなら、スレッドに何も残さず、手代も動かさずに理由を返す", async () => {
-    const { handler, notes, continued, tracked } = setup({ check: { ok: false, error: "まだ動いています" } });
+    const { handler, notes, continued, tracked } = setup({ check: { ok: false, reason: "still-running", error: "まだ動いています" } });
 
     const result = await handler({ thread_id: THREAD, prompt: "直して" });
 

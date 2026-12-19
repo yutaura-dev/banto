@@ -6,11 +6,15 @@ import type { RunTarget } from "./run-journal";
 /** 対応表の 1 行。lastActiveAt は手代が最後に動いた時刻（エポックミリ秒）で、worktree の片付けの判断に使う（ADR-0015）。 */
 export type SessionEntry = { threadId: string; session: WorkerSession; lastActiveAt: number };
 
-type StoredSession = WorkerSession & { lastActiveAt: string; delegated?: RunTarget };
+/** delegated は番頭が delegate で始めた印と依頼のリポジトリ、continues は番頭が continue で続けた回数（ADR-0028） */
+type StoredSession = WorkerSession & { lastActiveAt: string; delegated?: RunTarget; continues?: number };
 
 export type FileSessionStoreOptions = { now?: () => number };
 
 export class FileSessionStore implements SessionLookup {
+  // 書き込みを 1 本に並べる理由: 同じ一時ファイルを同時に書くと、あとの rename が失敗したり、書きかけの中身が本体になったりするため
+  private writing: Promise<void> = Promise.resolve();
+
   private constructor(
     private readonly path: string,
     private readonly sessions: Map<string, StoredSession>,
@@ -43,6 +47,26 @@ export class FileSessionStore implements SessionLookup {
     return delegated === undefined ? undefined : { ...delegated };
   }
 
+  continues(threadId: string): number {
+    return this.sessions.get(threadId)?.continues ?? 0;
+  }
+
+  async countContinue(threadId: string): Promise<void> {
+    const stored = this.sessions.get(threadId);
+    if (stored === undefined) return;
+    this.sessions.set(threadId, { ...stored, continues: (stored.continues ?? 0) + 1 });
+    await this.save();
+  }
+
+  /** 番頭が始めた印と、続けた回数を外す。主人が引き取ったスレッドに、番頭が continue で手を入れないようにする */
+  async forgetDelegated(threadId: string): Promise<void> {
+    const stored = this.sessions.get(threadId);
+    if (stored === undefined || (stored.delegated === undefined && stored.continues === undefined)) return;
+    const { delegated: _delegated, continues: _continues, ...rest } = stored;
+    this.sessions.set(threadId, rest);
+    await this.save();
+  }
+
   async set(threadId: string, session: WorkerSession, delegated?: RunTarget): Promise<void> {
     this.sessions.set(threadId, {
       sessionId: session.sessionId,
@@ -65,13 +89,18 @@ export class FileSessionStore implements SessionLookup {
     return new Date(this.now()).toISOString();
   }
 
-  private async save(): Promise<void> {
-    await mkdir(dirname(this.path), { recursive: true });
-    // 一時ファイルに書いてから rename する理由: 書き込み途中で落ちても、
-    // 対応表が半端な JSON になって全スレッドの続きを失うことがないようにするため。
-    const temporaryPath = `${this.path}.tmp`;
-    await writeFile(temporaryPath, JSON.stringify(Object.fromEntries(this.sessions), null, 2));
-    await rename(temporaryPath, this.path);
+  private save(): Promise<void> {
+    const write = async () => {
+      await mkdir(dirname(this.path), { recursive: true });
+      // 一時ファイルに書いてから rename する理由: 書き込み途中で落ちても、
+      // 対応表が半端な JSON になって全スレッドの続きを失うことがないようにするため。
+      const temporaryPath = `${this.path}.tmp`;
+      // 中身を書く直前に作る理由: 並んで待つあいだの変更も含めた、その時点の最新を書くため
+      await writeFile(temporaryPath, JSON.stringify(Object.fromEntries(this.sessions), null, 2));
+      await rename(temporaryPath, this.path);
+    };
+    this.writing = this.writing.then(write, write);
+    return this.writing;
   }
 }
 
@@ -98,7 +127,15 @@ async function readSessions(path: string, openedAt: string): Promise<{ sessions:
     const known = typeof lastActiveAt === "string" && !Number.isNaN(Date.parse(lastActiveAt));
     if (!known) filled = true;
     const delegated = readDelegated((value as { delegated?: unknown }).delegated);
-    sessions.set(threadId, { sessionId: value.sessionId, cwd: value.cwd, lastActiveAt: known ? lastActiveAt : openedAt, ...(delegated === undefined ? {} : { delegated }) });
+    const { continues } = value as { continues?: unknown };
+    sessions.set(threadId, {
+      sessionId: value.sessionId,
+      cwd: value.cwd,
+      lastActiveAt: known ? lastActiveAt : openedAt,
+      ...(delegated === undefined ? {} : { delegated }),
+      // 読めない回数を 0 にしない理由: 壊れた値で回数の上限を外さないよう、上限に達したものとして扱うため
+      ...(continues === undefined ? {} : { continues: typeof continues === "number" && Number.isInteger(continues) && continues >= 0 ? continues : Number.MAX_SAFE_INTEGER }),
+    });
   }
   return { sessions, filled };
 }

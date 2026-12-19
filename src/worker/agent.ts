@@ -17,7 +17,9 @@ export type RunHooks = {
   askQuestion: (request: QuestionRequest, signal: AbortSignal) => Promise<QuestionOutcome | undefined>;
 };
 
-export type WorkerOutcome = { ok: true; result: string } | { ok: false; error: string };
+/** code は、失敗のうち router が扱いを変えるもの。background-tasks-left は ADR-0027 の安全網で止めたこと */
+export type WorkerOutcome = { ok: true; result: string } | { ok: false; error: string; code?: WorkerFailureCode };
+export type WorkerFailureCode = "background-tasks-left";
 
 type PermissionDecision = { behavior: "allow"; updatedInput?: Record<string, unknown> } | { behavior: "deny"; message: string };
 
@@ -57,6 +59,8 @@ export type AgentRunnerOptions = {
    */
   sandbox?: (run: WorkerRun) => Promise<BashSandboxSettings>;
   claudeExecutable?: string;
+  /** 安全網が働いたときの記録。プロンプトや報告の本文は渡さない */
+  log?: (fields: Record<string, unknown>) => void;
 };
 
 // claude.ai のログインで動いているときの apiKeySource の値
@@ -79,6 +83,7 @@ function leftBackgroundTasks(tasks: number): string {
 export function createAgentRunner(options: AgentRunnerOptions) {
   // 後ろに置く理由: banto の環境や主人のシェルの値で打ち消されないようにするため
   const env = { ...workerEnv(options.env), ...NO_BACKGROUND_ENV };
+  const log = options.log ?? ((fields: Record<string, unknown>) => console.warn("worker run", fields));
   const settings = workerPermissionSettings({ ...options.fileAccess, bashSandboxed: options.sandbox !== undefined });
 
   return async (run: WorkerRun, prompt: string, hooks: RunHooks): Promise<WorkerOutcome> => {
@@ -122,7 +127,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
     });
 
     // 安全網（ADR-0027）。SDK の、生きている背景の仕事の一覧。届くたびに置き換える
-    let liveBackgroundTasks = 0;
+    let liveBackgroundTasks: string[] = [];
     try {
       for await (const message of messages) {
         const { type, subtype, apiKeySource, is_error, result, tasks } = message as Record<string, unknown>;
@@ -130,11 +135,12 @@ export function createAgentRunner(options: AgentRunnerOptions) {
           abortController.abort();
           return { ok: false, error: `サブスクリプションのログイン以外で動き始めたため止めました（apiKeySource: ${String(apiKeySource)}）` };
         }
-        if (type === "system" && subtype === "background_tasks_changed") liveBackgroundTasks = countActiveTasks(tasks);
+        if (type === "system" && subtype === "background_tasks_changed") liveBackgroundTasks = activeTasks(tasks);
         // 結果を待たずに失敗にする理由: CLI がいつまで背景の仕事を待つかは版と条件しだいで、run の長さと並列数の枠をそれに預けないため
-        if (type === "result" && liveBackgroundTasks > 0) {
+        if (type === "result" && liveBackgroundTasks.length > 0) {
           abortController.abort();
-          return { ok: false, error: leftBackgroundTasks(liveBackgroundTasks) };
+          log({ event: "background-tasks-left", sessionId: run.sessionId, count: liveBackgroundTasks.length, taskTypes: liveBackgroundTasks });
+          return { ok: false, error: leftBackgroundTasks(liveBackgroundTasks.length), code: "background-tasks-left" };
         }
         if (type === "result") {
           return is_error === true ? { ok: false, error: typeof result === "string" ? result : String(subtype) } : { ok: true, result: typeof result === "string" ? result : "" };
@@ -149,8 +155,10 @@ export function createAgentRunner(options: AgentRunnerOptions) {
 }
 
 // ambient を数えない理由: SDK が「活動ではない」と印を付ける見張りで、手代が結果を待つものではないため
-function countActiveTasks(tasks: unknown): number {
-  if (!Array.isArray(tasks)) return 0;
-  return tasks.filter((task) => (task as { ambient?: unknown } | null)?.ambient !== true).length;
+function activeTasks(tasks: unknown): string[] {
+  if (!Array.isArray(tasks)) return [];
+  return tasks
+    .filter((task) => (task as { ambient?: unknown } | null)?.ambient !== true)
+    .map((task) => String((task as { task_type?: unknown } | null)?.task_type ?? "unknown"));
 }
 

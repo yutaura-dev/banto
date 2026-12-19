@@ -30,6 +30,11 @@ export type SessionStore = SessionLookup & {
   set(threadId: string, session: WorkerSession, delegated?: RunTarget): Promise<void>;
   /** 番頭が delegate で始めたスレッドなら、その依頼のリポジトリ。それ以外は undefined */
   delegatedTarget(threadId: string): RunTarget | undefined;
+  /** 番頭が continue でそのスレッドを続けた回数 */
+  continues(threadId: string): number;
+  countContinue(threadId: string): Promise<void>;
+  /** 番頭が始めた印と続けた回数を外す。主人がスレッドを引き取ったときに呼ぶ */
+  forgetDelegated(threadId: string): Promise<void>;
   /** 手代が動いたことを記録する。worktree の片付けは、この時刻から動きの無い期間を測る（ADR-0015） */
   touch(threadId: string): Promise<void>;
 };
@@ -82,7 +87,16 @@ export type PullRequestReviewer = {
 
 export type DelegateResult = { ok: true; done: Promise<void> } | { ok: false; error: string };
 
-export type ContinueCheck = { ok: true } | { ok: false; error: string };
+export type ContinueRefusal = "restarting" | "not-delegated" | "org-refused" | "still-running" | "limit";
+
+export type ContinueCheck = { ok: true } | { ok: false; error: string; reason: ContinueRefusal };
+
+/**
+ * 番頭が continue で同じスレッドを続けられる回数（ADR-0028）。
+ * continue の run は自動の再開とレビューの直しの回数を数え直すので、主人を挟まずに回り続けないよう上限を置く。
+ * 5 にする理由: 1 回の run の中で banto が 2 回まで直させるので、5 回続けても終わらない仕事は主人が見るべきため
+ */
+export const MAX_CONTINUES = 5;
 
 /** 会話の場への出口。Slack などの固有の API は adapter 側に置く。 */
 export type Conversation = {
@@ -111,6 +125,8 @@ export type WorkerRouterDeps = {
   onRecordError?: (error: unknown) => void;
   /** レビューの各回と段の終わりの記録。journald で後から追えるようにする */
   reviewLog?: (event: ReviewLogEvent, fields: Record<string, unknown>) => void;
+  /** 番頭の continue を受け付けたか、どの理由で断ったか。依頼の本文は渡さない */
+  continueLog?: (fields: Record<string, unknown>) => void;
   /** レビューの段全体の期限。既定は REVIEW_STAGE_TIMEOUT_MS */
   reviewStageTimeoutMs?: number;
   now?: () => number;
@@ -149,6 +165,9 @@ const FIX_CUT_BY_RESTART = "再起動で、手代が指摘を直している途�
 const RESTARTING = "banto を再起動しています。少し待ってから、もう一度送ってください。";
 
 const NOT_DELEGATED = "番頭が delegate で始めたスレッドではないので、続けられません。新しく頼むときは delegate を使ってください";
+
+const CONTINUE_LIMIT =
+  `このスレッドは、番頭が続けられる回数（${MAX_CONTINUES} 回）に達しました。続けるかどうかを主人に相談してください。主人がスレッドに返信すれば、手代は続きます`;
 
 const STILL_RUNNING =
   "このスレッドの手代はまだ動いています（承認や相談を待っているとき、順番を待っているとき、再起動のあとの再開を待っているときを含みます）。" +
@@ -202,6 +221,9 @@ export class WorkerRouter {
           reply.push({ kind: "text", text: refuseOrgMessage(plan.org) });
           return reply.finish();
         case "resume":
+          // 印を外す理由: 主人が返信して動かしたスレッドは主人が見ているので、番頭が continue で横から依頼を足さないため（ADR-0028）。
+          // 待たない理由: メモリの印は同期で外れ、ファイルに書けなくても主人の run は止めないため
+          this.record(this.deps.sessions.forgetDelegated(message.threadId));
           return this.tracked(this.begin(message.threadId, "owner"), (record) => this.resume(message.threadId, plan.session, plan.prompt, reply, record));
         case "start":
           return this.tracked(this.begin(message.threadId, "owner"), (record) =>
@@ -235,13 +257,16 @@ export class WorkerRouter {
 
   /** 番頭の continue で、そのスレッドを続けられるか。手代は動かさない（ADR-0028） */
   checkContinue(threadId: string): ContinueCheck {
-    if (this.stopping) return { ok: false, error: RESTARTING };
+    if (this.stopping) return { ok: false, reason: "restarting", error: RESTARTING };
     const target = this.deps.sessions.delegatedTarget(threadId);
-    if (target === undefined || this.deps.sessions.get(threadId) === undefined) return { ok: false, error: NOT_DELEGATED };
+    if (target === undefined || this.deps.sessions.get(threadId) === undefined) return { ok: false, reason: "not-delegated", error: NOT_DELEGATED };
     // 確かめ直す理由: 番頭が始めたあとに、主人が許可リストから org を外したかもしれないため。delegate と同じく他人が push できる org で動かさない
-    if (!this.deps.allowedOrgs.has(target.org.toLowerCase())) return { ok: false, error: refuseOrgMessage(target.org) };
+    if (!this.deps.allowedOrgs.has(target.org.toLowerCase())) return { ok: false, reason: "org-refused", error: refuseOrgMessage(target.org) };
     // 記録も見る理由: 再起動のあと、再開の処理より前に呼ばれても、再開する run と同じセッションを 2 つ動かさないため
-    if (this.deps.queue.isBusy(threadId) || this.deps.runs?.list().some((run) => run.threadId === threadId)) return { ok: false, error: STILL_RUNNING };
+    if (this.deps.queue.isBusy(threadId) || this.deps.runs?.list().some((run) => run.threadId === threadId)) {
+      return { ok: false, reason: "still-running", error: STILL_RUNNING };
+    }
+    if (this.deps.sessions.continues(threadId) >= MAX_CONTINUES) return { ok: false, reason: "limit", error: CONTINUE_LIMIT };
     return { ok: true };
   }
 
@@ -251,10 +276,16 @@ export class WorkerRouter {
    */
   continueDelegated(threadId: string, prompt: string): DelegateResult {
     const check = this.checkContinue(threadId);
-    if (!check.ok) return check;
     const target = this.deps.sessions.delegatedTarget(threadId);
     const session = this.deps.sessions.get(threadId);
-    if (target === undefined || session === undefined) return { ok: false, error: NOT_DELEGATED };
+    if (!check.ok || target === undefined || session === undefined) {
+      const refusal = check.ok ? { reason: "not-delegated" as const, error: NOT_DELEGATED } : check;
+      this.logContinue({ threadId, result: "refused", reason: refusal.reason });
+      return { ok: false, error: refusal.error };
+    }
+    // 待たずに数える理由: メモリの数は同期で増えるので、書き終わる前の次の確かめにも効くため。書けなくても手代の仕事は進める
+    this.record(this.deps.sessions.countContinue(threadId));
+    this.logContinue({ threadId, result: "accepted", continues: this.deps.sessions.continues(threadId) });
     const record = this.begin(threadId, "delegate", 0, undefined, { org: target.org, repo: target.repo });
     // 印をここで付ける理由: 道具の側で付け忘れても、番頭の文が主人の指示として手代に届かないようにするため
     const marked = `${MAIN_CONTINUE_MARK}\n\n${prompt}`;
@@ -262,6 +293,10 @@ export class WorkerRouter {
       this.tracked(record, (current) => this.resume(threadId, session, marked, new LazyReply(this.deps.conversation, threadId), current)),
     );
     return { ok: true, done };
+  }
+
+  private logContinue(fields: Record<string, unknown>): void {
+    (this.deps.continueLog ?? ((values) => console.log("main continue", values)))(fields);
   }
 
   /**
@@ -414,6 +449,11 @@ export class WorkerRouter {
         this.saveProgress(record, progress);
         const { outcome, cut } = await this.work(threadId, { kind: "resume", ...session }, fixRequest, reply, record.origin);
         if (cut) return this.cut(threadId);
+        if (!outcome.ok && outcome.code === "background-tasks-left") {
+          // done で渡さない理由: 直しの前の報告が完了に見え、push されていない直しを番頭が済んだと受け取るため（ADR-0027）
+          this.logStage(threadId, progress, deniedTools, { reason: "fix-failed", error: outcome.error });
+          return this.finish(threadId, outcome);
+        }
         if (!outcome.ok) return end(progress, { reason: "fix-failed", error: `手代が指摘を直す途中で失敗しました: ${outcome.error}` });
         progress = { ...progress, fixes: progress.fixes + 1, fixing: false };
         if (this.stopping) return this.stopForRestart(threadId, record, progress);

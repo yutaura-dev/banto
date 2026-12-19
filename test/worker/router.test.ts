@@ -6,7 +6,7 @@ import type { WorkerRun, WorkerSession } from "../../src/worker/plan";
 import type { RepoTarget } from "../../src/worker/target";
 import type { WorkerEvent } from "../../src/worker/progress";
 import type { RestoreResult } from "../../src/worker/workspace";
-import { REVIEW_STAGE_TIMEOUT_MS, WorkerRouter, type PullRequestReviewer } from "../../src/worker/router";
+import { MAX_CONTINUES, REVIEW_STAGE_TIMEOUT_MS, WorkerRouter, type PullRequestReviewer } from "../../src/worker/router";
 import { PullRequestMismatchError } from "../../src/worker/pull-request";
 import type { ReviewFailureReason, ReviewReport } from "../../src/worker/review";
 import { WorkQueue } from "../../src/worker/work-queue";
@@ -36,6 +36,8 @@ function setup(
   const questionCalls: QuestionDeskCall[] = [];
   const sessions = new Map<string, WorkerSession>();
   const delegatedTargets = new Map<string, RunTarget>();
+  const continueCounts = new Map<string, number>();
+  const continueLogs: Record<string, unknown>[] = [];
   const runs: { run: WorkerRun; prompt: string }[] = [];
   const prepared: { target: RepoTarget; id: string }[] = [];
   const restored: string[] = [];
@@ -59,6 +61,12 @@ function setup(
         if (delegated !== undefined) delegatedTargets.set(id, delegated);
       },
       delegatedTarget: (id) => delegatedTargets.get(id),
+      continues: (id) => continueCounts.get(id) ?? 0,
+      countContinue: async (id) => void continueCounts.set(id, (continueCounts.get(id) ?? 0) + 1),
+      forgetDelegated: async (id) => {
+        delegatedTargets.delete(id);
+        continueCounts.delete(id);
+      },
       touch: async (id) => {
         touched.push(id);
         steps.push(`touch-${id}`);
@@ -107,6 +115,7 @@ function setup(
       stoppedInReview: (threadId, origin, outcome, review) => void observed.push({ event: "stopped-in-review", threadId, detail: { origin, outcome }, review }),
     },
     reviewLog: (event, fields) => void reviewLogs.push({ event, fields }),
+    continueLog: (fields) => void continueLogs.push(fields),
     now: extra.now ?? (() => 0),
     ...(extra.reviewStageTimeoutMs === undefined ? {} : { reviewStageTimeoutMs: extra.reviewStageTimeoutMs }),
     ...(reviewer === undefined ? {} : { reviewer }),
@@ -123,7 +132,7 @@ function setup(
       },
     },
   });
-  return { router, sessions, delegatedTargets, runs, replies, cards, approvals, timeline, prepared, observed, questionCalls, restored, touched, workspace, steps, journal, reviewLogs };
+  return { router, sessions, delegatedTargets, continueCounts, continueLogs, runs, replies, cards, approvals, timeline, prepared, observed, questionCalls, restored, touched, workspace, steps, journal, reviewLogs };
 }
 
 // 承認待ちが登録されるまでの非同期の段数に、テストを依存させない
@@ -759,6 +768,51 @@ describe("WorkerRouter", () => {
       expect(context.runs).toEqual([]);
     });
 
+    it("主人がスレッドに返信して手代を動かしたら、番頭が始めた印を外し、そのあとの continue は断る", async () => {
+      const context = setup();
+      delegatedThread(context);
+
+      await context.router.handle(message({ threadId: "thread-9", startsThread: false, text: "こっちで見ます" }));
+
+      expect(context.delegatedTargets.has("thread-9")).toBe(false);
+      expect(context.router.continueDelegated("thread-9", "直して").ok).toBe(false);
+    });
+
+    it(`同じスレッドを続けられるのは ${"MAX_CONTINUES"} 回までで、超えたら主人に相談するよう返して断る`, async () => {
+      const context = setup();
+      delegatedThread(context);
+      context.continueCounts.set("thread-9", MAX_CONTINUES);
+
+      const accepted = context.router.continueDelegated("thread-9", "直して");
+
+      expect(accepted).toEqual({ ok: false, error: expect.stringContaining("主人に相談") });
+      expect(context.runs).toEqual([]);
+    });
+
+    it("続けるたびに、そのスレッドで続けた回数を数える", async () => {
+      const context = setup();
+      delegatedThread(context);
+
+      const accepted = context.router.continueDelegated("thread-9", "直して");
+      if (accepted.ok) await accepted.done;
+
+      expect(context.continueCounts.get("thread-9")).toBe(1);
+    });
+
+    it("受け付けたか、どの理由で断ったかを、決まったコードでログに出す", async () => {
+      const context = setup();
+      delegatedThread(context);
+
+      const accepted = context.router.continueDelegated("thread-9", "直して");
+      context.router.continueDelegated("thread-1", "直して");
+      if (accepted.ok) await accepted.done;
+
+      expect(context.continueLogs).toEqual([
+        { threadId: "thread-9", result: "accepted", continues: 1 },
+        { threadId: "thread-1", result: "refused", reason: "not-delegated" },
+      ]);
+    });
+
     it("同時に動ける数が埋まっていれば、枠が空くまで待ってから動く", async () => {
       const { behavior, release } = blocking();
       const context = setup(behavior, 1_000, () => undefined, undefined, { maxConcurrency: 1 });
@@ -1293,6 +1347,22 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
     await delegate(router);
 
     expect(reviewLogs).toEqual([{ event: "stage", fields: expect.objectContaining({ outcome: "failed", reason }) }]);
+  });
+
+  it("直す run が背景の仕事を残したまま止められたら、直しの前の報告を done で渡さず、失敗として番頭に渡す", async () => {
+    let calls = 0;
+    const { reviewer } = fakeReviewer([{ ok: true, verdict: MUST_FIX }]);
+    const { router, observed, reviewLogs } = setup(
+      async () => (++calls === 1 ? { ok: true, result: "済みました" } : { ok: false, error: "背景の仕事を残した", code: "background-tasks-left" }),
+      1_000,
+      undefined,
+      reviewer,
+    );
+
+    await delegate(router);
+
+    expect(observed).toEqual([{ event: "finished", threadId: THREAD, detail: { ok: false, error: expect.stringContaining("背景の仕事を残した"), code: "background-tasks-left" }, review: undefined }]);
+    expect(reviewLogs.at(-1)).toEqual({ event: "stage", fields: expect.objectContaining({ outcome: "failed", reason: "fix-failed" }) });
   });
 
   it("直す run が失敗したら、段のログに fix-failed を出す", async () => {

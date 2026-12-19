@@ -141,4 +141,42 @@ describe("FileSessionStore", () => {
       expect(store.delegatedTarget("thread-1")).toBeUndefined();
     });
   });
+
+  it("同時に何度保存しても、どれも失敗せず、開き直すと最後の状態になっている", async () => {
+    const path = join(dir, "sessions.json");
+    const store = await FileSessionStore.open(path);
+
+    await Promise.all(Array.from({ length: 20 }, (_, i) => (i % 2 === 0 ? store.set(`thread-${i}`, SESSION) : store.touch(`thread-${i - 1}`))));
+
+    expect((await FileSessionStore.open(path)).entries()).toHaveLength(10);
+  });
+
+  describe("番頭が続けた回数と、主人が引き取ったとき（ADR-0028）", () => {
+    const TARGET = { org: "some-org", repo: "some-repo" };
+
+    it("続けた回数を数え、開き直しても覚えている", async () => {
+      const path = join(dir, "sessions.json");
+      const store = await FileSessionStore.open(path);
+      await store.set("thread-1", SESSION, TARGET);
+
+      await store.countContinue("thread-1");
+      await store.countContinue("thread-1");
+
+      expect((await FileSessionStore.open(path)).continues("thread-1")).toBe(2);
+    });
+
+    it("印を外すと、番頭が始めたものとして扱わず、続けた回数も消える。対応そのものは残る", async () => {
+      const path = join(dir, "sessions.json");
+      const store = await FileSessionStore.open(path);
+      await store.set("thread-1", SESSION, TARGET);
+      await store.countContinue("thread-1");
+
+      await store.forgetDelegated("thread-1");
+      const reopened = await FileSessionStore.open(path);
+
+      expect(reopened.delegatedTarget("thread-1")).toBeUndefined();
+      expect(reopened.continues("thread-1")).toBe(0);
+      expect(reopened.get("thread-1")).toEqual(SESSION);
+    });
+  });
 });

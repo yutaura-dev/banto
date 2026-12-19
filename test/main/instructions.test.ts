@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { formatDeployReport, type DeployOutcome } from "../../src/main/deploy-report";
 import { MAIN_INSTRUCTIONS } from "../../src/main/instructions";
+import { MAX_CONTINUES } from "../../src/worker/router";
 import { MAIN_IMAGES_DIR_NAME } from "../../src/main/images";
 import { formatNixosSwitchReport, type NixosSwitchOutcome } from "../../src/main/nixos-switch-watcher";
 
@@ -11,6 +12,11 @@ describe("番頭の役割の文", () => {
     expect(MAIN_INSTRUCTIONS).toContain("mcp__banto__continue");
     expect(MAIN_INSTRUCTIONS).toContain("あなたが delegate で始めたスレッドだけ");
     expect(MAIN_INSTRUCTIONS).toContain("手代が動いているあいだは断られます");
+  });
+
+  it("主人が返信したスレッドと、続けられる回数を超えたスレッドは continue できず、主人に相談すると伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("主人がスレッドに返信して手代を動かしたら、そのスレッドは continue できなくなります");
+    expect(MAIN_INSTRUCTIONS).toContain(`同じスレッドを continue できるのは ${MAX_CONTINUES} 回までです`);
   });
 
   it("continue で渡す文は主人の指示や承認にならず、承認は主人のカードで決まると伝える", () => {
