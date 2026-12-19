@@ -2,6 +2,8 @@ import { constants } from "node:fs";
 import { createHash } from "node:crypto";
 import { copyFile, lstat, open, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { findIdentityConflict, type ReservedName } from "./persona-identity";
+import type { ApprovalOutcome } from "./worker/approval";
 
 /** 人格を持つ役。chief はチーフ（番頭のセッション）、developer は開発の担当（手代のセッション） */
 export type PersonaRole = "chief" | "developer";
@@ -24,6 +26,7 @@ export type PersonaReviewResult = { verdict: "ok" } | { verdict: "ng"; code: str
 export type PersonaRejection =
   | { kind: "ng"; code: string; persona: Persona }
   | { kind: "review-failed"; persona: Persona }
+  | { kind: "conflict"; with: string; persona: Persona }
   | { kind: "broken"; code: BrokenCode; reason: string };
 
 export const PERSONA_ROLES: readonly PersonaRole[] = ["chief", "developer"];
@@ -132,9 +135,22 @@ export type PersonaFilesDeps = {
   review?: (role: PersonaRole, persona: Persona) => Promise<PersonaReviewResult>;
   /** 書き換えを退けたとき、レビューできなかったとき、ファイルが壊れていたときに呼ぶ。届くまで、間を置いて呼び直す */
   onReject?: (role: PersonaRole, rejection: PersonaRejection) => void | Promise<void>;
+  /**
+   * 名前とアイコンの変更を、効かせる前に主人のカードに出す（ADR-0037「表示名とアイコンで、ほかと見分けられる」）。
+   * あれば、display_name か icon_emoji が最後に効いた値（seenPath の approved）から変わったとき、主人が許すまで前の値で動く。
+   * 覚えた値が無いとき・読めないときも、変わったものとして尋ねる
+   */
+  identity?: PersonaIdentityDeps;
   now?: () => number;
   /** 知らせ 1 回が届くのを待つ目安。超えたら warn を出す。送信は打ち切らず、終わるまで次を始めない */
   notifyTimeoutMs?: number;
+};
+
+export type PersonaIdentityDeps = {
+  /** 主人のカードで、この変更を効かせてよいか尋ねる。before は最後に効いた値（無ければ undefined） */
+  ask: (role: PersonaRole, change: { before: Persona | undefined; after: Persona }) => Promise<ApprovalOutcome>;
+  /** 重なりを断る、主人と app の名前。引けなければ投げる（尋ねずに前の値のまま動き、間を置いてやり直す） */
+  reservedNames: () => Promise<ReservedName[]>;
 };
 
 // Slack の投稿は打ち切りなしで待ち続けることがあるので、目安を過ぎたら warn で気づけるようにする
@@ -194,6 +210,9 @@ export class PersonaFiles {
   private readonly reviewFailures = new Map<string, Failure & { notified: boolean }>();
   // 知らせを送れなかった中身。間を置かずに読むたびに送り直すと、Slack が詰まっているときに投稿を流量に比例して増やすため
   private readonly notifyFailures = new Map<string, Failure>();
+  // 名前とアイコンのカードが期限切れになった中身。同じプロセスでは出し直さない
+  private readonly unanswered = new Set<string>();
+  private readonly asking = new Set<PersonaRole>();
 
   constructor(private readonly deps: PersonaFilesDeps) {}
 
@@ -224,20 +243,110 @@ export class PersonaFiles {
     const persona = loaded.kind === "persona" ? loaded.persona : this.deps.defaults[role];
     const hash = personaHash(persona);
     this.latest.set(role, hash);
-    if (samePersona(previous, persona)) return persona;
+    if (samePersona(previous, persona) && !this.identityChanged(seen.approved[role], persona)) return persona;
     const rejected = seen.rejected[hash];
     if (rejected !== undefined) {
-      if (loaded.kind === "persona") this.rejectOnce(role, hash, { kind: "ng", code: rejected.code, persona }, seen);
+      const rejection = rejectionFor(rejected.code, persona);
+      // ファイルが無いときも、重なりは知らせる。既定の名前が、ほかの役の書き換えた名前と重なることがあるため
+      if (rejection !== undefined && (loaded.kind === "persona" || rejection.kind === "conflict")) this.rejectOnce(role, hash, rejection, seen);
       return previous;
     }
-    if (this.pending.get(role) === hash || this.waiting(this.notifyFailures.get(hash))) return previous;
+    if (this.pending.get(role) === hash || this.waiting(this.notifyFailures.get(hash)) || this.unanswered.has(hash)) return previous;
     if (this.deps.review !== undefined && !samePersona(persona, this.deps.defaults[role]) && !this.passed.has(hash)) {
       this.startReview(role, persona, hash);
       return previous;
     }
-    this.pending.set(role, hash);
-    this.notify(role, persona);
+    this.accept(role, persona, hash, seen.approved[role]);
     return previous;
+  }
+
+  private identityChanged(recorded: Persona | undefined, persona: Persona): boolean {
+    if (this.deps.identity === undefined) return false;
+    return recorded === undefined || recorded.name !== persona.name || recorded.iconEmoji !== persona.iconEmoji;
+  }
+
+  private accept(role: PersonaRole, persona: Persona, hash: string, recorded: Persona | undefined): void {
+    if (!this.identityChanged(recorded, persona)) {
+      this.pending.set(role, hash);
+      this.notify(role, persona);
+      return;
+    }
+    // 役ごとにカードを 1 枚までにする理由: カードを待つあいだに書き換えが続いても、#main にカードを並べないため。
+    // 新しい中身は、前のカードが片づいたあと、次に読むときに尋ねる
+    if (this.asking.has(role)) return;
+    this.pending.set(role, hash);
+    this.asking.add(role);
+    this.track(this.askIdentity(role, persona, hash, recorded).finally(() => this.asking.delete(role)));
+  }
+
+  /**
+   * 重なりを確かめてから、主人のカードで名前とアイコンの変更を尋ねる。
+   * カードはこの中身（hash）に結ぶ: 許されたときにファイルを読み直し、同じ中身のときだけ記録して効かせる。
+   * 許すのを待つあいだに、ほかの役が同じ名前やアイコンで効いていたら、許されても断る
+   */
+  private async askIdentity(role: PersonaRole, persona: Persona, hash: string, recorded: Persona | undefined): Promise<void> {
+    const identity = this.deps.identity;
+    if (identity === undefined) return;
+    try {
+      const conflict = await this.findConflict(role, persona, identity);
+      if (conflict !== undefined) {
+        this.deps.warn("persona name or icon overlaps; keeping the previous one", { role, with: conflict });
+        this.rejectOnce(role, hash, { kind: "conflict", with: conflict, persona }, await this.loadSeen());
+        return;
+      }
+      const outcome = await identity.ask(role, { before: recorded, after: persona });
+      switch (outcome.kind) {
+        case "allow":
+          return await this.applyIdentity(role, persona, hash, identity);
+        case "deny": {
+          // 拒まれた中身を記録する理由: 同じ中身のまま、再起動のたびにカードを出し直さないため。主人はカードで見たので、知らせ済みとする
+          const seen = await this.loadSeen();
+          this.record(seen, hash, { code: OWNER_DENIED, notified: true });
+          await this.saveSeen(seen);
+          return;
+        }
+        case "expired":
+          // 同じプロセスでは出し直さない。立ち上がり直したあと、もう一度尋ねる
+          remember(this.unanswered, hash);
+          return;
+        case "cancelled":
+          return;
+      }
+    } catch (error) {
+      this.failed(this.notifyFailures, hash);
+      this.deps.warn("asking the owner about the persona name or icon failed; keeping the previous one and retrying later", { role, error: errorText(error) });
+    } finally {
+      if (this.pending.get(role) === hash) this.pending.delete(role);
+    }
+  }
+
+  private async applyIdentity(role: PersonaRole, persona: Persona, hash: string, identity: PersonaIdentityDeps): Promise<void> {
+    if ((await this.currentHash(role)) !== hash) {
+      this.deps.warn("persona file changed after the owner was asked; the approval does not cover the new content", { role });
+      return;
+    }
+    const conflict = await this.findConflict(role, persona, identity);
+    if (conflict !== undefined) {
+      this.deps.warn("persona name or icon overlaps after approval; keeping the previous one", { role, with: conflict });
+      this.rejectOnce(role, hash, { kind: "conflict", with: conflict, persona }, await this.loadSeen());
+      return;
+    }
+    const seen = await this.loadSeen();
+    seen.approved[role] = persona;
+    await this.saveSeen(seen);
+  }
+
+  private async findConflict(role: PersonaRole, persona: Persona, identity: PersonaIdentityDeps): Promise<string | undefined> {
+    const other: PersonaRole = role === "chief" ? "developer" : "chief";
+    const seen = await this.loadSeen();
+    const reserved = await identity.reservedNames();
+    return findIdentityConflict(persona, { label: ROLE_LABELS[other], persona: seen.approved[other] ?? this.deps.defaults[other] }, reserved);
+  }
+
+  private async currentHash(role: PersonaRole): Promise<string | undefined> {
+    const loaded = await this.load(join(this.deps.dir, `${role}.md`));
+    if (loaded.kind === "broken") return undefined;
+    return personaHash(loaded.kind === "persona" ? loaded.persona : this.deps.defaults[role]);
   }
 
   // 記録を持たないとき（テストなど）。読んだ人格をそのまま使い、変わったら知らせる。壊れていれば既定を使う
@@ -275,10 +384,9 @@ export class PersonaFiles {
         remember(this.passed, hash);
         // レビューのあいだにさらに書き換えられていたら知らせない理由: いまのファイルにない人格を、主人に知らせて使わないため。
         // 新しい中身は、次に読むときにレビューする
-        if (this.latest.get(role) === hash && this.pending.get(role) !== hash) {
-          this.pending.set(role, hash);
-          this.notify(role, persona);
-        }
+        if (this.latest.get(role) !== hash || this.pending.get(role) === hash) return;
+        const recorded = (await this.loadSeen()).approved[role];
+        if (this.latest.get(role) === hash && this.pending.get(role) !== hash) this.accept(role, persona, hash, recorded);
         return;
       }
       if (result.verdict === "ng") {
@@ -310,9 +418,7 @@ export class PersonaFiles {
   private rejectOnce(role: PersonaRole, key: string, rejection: PersonaRejection, seen: SeenRecord): void {
     const entry = seen.rejected[key];
     if (entry === undefined) {
-      seen.rejected[key] = { code: rejection.kind === "review-failed" ? "review-failed" : rejection.code, notified: this.deps.onReject === undefined };
-      const keys = Object.keys(seen.rejected);
-      for (const old of keys.slice(0, Math.max(0, keys.length - MAX_REJECTED))) delete seen.rejected[old];
+      this.record(seen, key, { code: rejectionCode(rejection), notified: this.deps.onReject === undefined });
       void this.saveSeen(seen);
     } else if (entry.notified) return;
     this.sendReject(role, key, rejection, async () => {
@@ -322,6 +428,12 @@ export class PersonaFiles {
       stored.notified = true;
       await this.saveSeen(current);
     });
+  }
+
+  private record(seen: SeenRecord, key: string, entry: RejectedEntry): void {
+    seen.rejected[key] = entry;
+    const keys = Object.keys(seen.rejected);
+    for (const old of keys.slice(0, Math.max(0, keys.length - MAX_REJECTED))) delete seen.rejected[old];
   }
 
   private sendReject(role: PersonaRole, key: string, rejection: PersonaRejection, onDelivered: () => void | Promise<void> = () => {}): void {
@@ -530,6 +642,29 @@ export class PersonaFiles {
   }
 }
 
+// 主人がカードで拒んだ中身の、退けた理由のコード
+const OWNER_DENIED = "owner-denied";
+const CONFLICT_PREFIX = "conflict:";
+
+function rejectionCode(rejection: PersonaRejection): string {
+  switch (rejection.kind) {
+    case "review-failed":
+      return "review-failed";
+    case "conflict":
+      // 重なった相手を覚える理由: 再起動のあとに知らせ直すときも、何と重なったかを見せるため
+      return `${CONFLICT_PREFIX}${rejection.with}`;
+    default:
+      return rejection.code;
+  }
+}
+
+/** 覚えた理由のコードから、知らせ直す中身を作る。主人が拒んだものは知らせ直さない */
+function rejectionFor(code: string, persona: Persona): PersonaRejection | undefined {
+  if (code === OWNER_DENIED) return undefined;
+  if (code.startsWith(CONFLICT_PREFIX)) return { kind: "conflict", with: code.slice(CONFLICT_PREFIX.length), persona };
+  return { kind: "ng", code, persona };
+}
+
 function retryDelay(attempt: number): number {
   return Math.min(RETRY_BASE_MS * 2 ** (attempt - 1), RETRY_MAX_MS);
 }
@@ -630,6 +765,11 @@ export function personaRejectNotice(role: PersonaRole, rejection: PersonaRejecti
         `${label}の人格ファイルの書き換えを、自動レビューで確かめられませんでした。確かめられるまでは前の人格のまま動き、間を置いてやり直します。`,
         ...personaLines(rejection.persona),
       ].join("\n");
+    case "conflict":
+      return [
+        `${label}の人格ファイルの名前かアイコンが、${plainText(rejection.with)}と重なるので使いませんでした。前の名前とアイコンのまま動きます。頼んだ覚えがなければ、ファイルを確かめてください。`,
+        ...personaLines(rejection.persona),
+      ].join("\n");
     case "broken":
       return `${label}の人格ファイルを使いませんでした（理由のコード: ${rejection.code}。${plainText(rejection.reason)}）。直すまでは、前に知らせた人格（無ければ既定）で動きます。`;
   }
@@ -642,4 +782,17 @@ function personaLines(persona: Persona): string[] {
 // 理由の文は YAML の読み込みのエラーなど、ファイルの中身を含みうるので、名前と同じく記号と見えない文字を外し、短くする
 function plainText(text: string): string {
   return text.replace(/[<>@`[\]()*_~|]/g, "").replace(new RegExp(INVISIBLE_CHARS.source, "gu"), "").slice(0, 300);
+}
+
+/**
+ * 名前とアイコンの変更を尋ねるカードの入力。人格の文も見せる理由: 許すと、名前とアイコンと一緒に、この人格の文も効くため
+ */
+export function identityCardInput(role: PersonaRole, before: Persona | undefined, after: Persona): Record<string, unknown> {
+  return {
+    role: ROLE_LABELS[role],
+    before: before === undefined ? "（覚えた値がありません）" : { name: before.name, icon: before.iconEmoji },
+    after: { name: after.name, icon: after.iconEmoji },
+    character: after.character,
+    apply: "許可すると、人格ファイルがこの中身のままのときだけ、Slack の名前とアイコンをこれに変え、人格の文も使います。カードのあとにファイルが変わっていたら効かせません",
+  };
 }
