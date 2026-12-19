@@ -1,5 +1,6 @@
 import type {
   McpServerConfig,
+  SDKUserMessage,
   SDKBackgroundTasksChangedMessage,
   SDKSystemMessage,
   SDKTaskNotificationMessage,
@@ -14,6 +15,7 @@ import type { WorkerRun } from "./plan";
 import { WORKER_INSTRUCTIONS } from "./instructions";
 import { withPersona, type Persona } from "../persona";
 import { ProgressTracker, type WorkerEvent } from "./progress";
+import { turnMessage, WORKER_TURN_ENVIRONMENT, type WorkerTurn } from "./turn";
 import { ASK_USER_QUESTION, parseQuestions, unansweredMessage, type QuestionOutcome, type QuestionRequest } from "./question";
 
 export type ApprovalRequest = { id: string; toolName: string; input: Record<string, unknown> };
@@ -44,7 +46,7 @@ export type AgentQueryOptions = {
   env: Record<string, string>;
   permissionMode: "auto";
   settingSources: ("user" | "project")[];
-  settings: SessionSettings;
+  settings: SessionSettings & AutoModeSettings;
   mcpServers: Record<string, McpServerConfig>;
   allowedTools: string[];
   disallowedTools: string[];
@@ -56,7 +58,15 @@ export type AgentQueryOptions = {
   canUseTool: (toolName: string, input: Record<string, unknown>, options: { signal: AbortSignal }) => Promise<PermissionDecision>;
 };
 
-export type AgentQuery = (params: { prompt: string; options: AgentQueryOptions }) => AsyncIterable<unknown>;
+/** 担当に渡すターン。文字列ではなく user のメッセージで渡し、isSynthetic で banto の知らせを分ける（ADR-0031） */
+export type AgentQueryPrompt = AsyncIterable<SDKUserMessage>;
+
+export type AgentQuery = (params: { prompt: AgentQueryPrompt; options: AgentQueryOptions }) => AsyncIterable<unknown>;
+
+export type AutoModeSettings = { autoMode: { environment: string[] } };
+
+// "$defaults" を残す理由: 既定の環境の説明（どこまでを信頼できる場所とみなすかなど）を消さずに、ターンの出どころの説明だけを足すため
+const WORKER_AUTO_MODE: AutoModeSettings = { autoMode: { environment: ["$defaults", ...WORKER_TURN_ENVIRONMENT] } };
 
 /** 手代の 1 つの run に渡す banto の道具と、そのうち主人に尋ねずに使わせるもの。 */
 export type WorkerTools = { mcpServers: Record<string, McpServerConfig>; allowedTools: string[] };
@@ -158,9 +168,9 @@ export function createAgentRunner(options: AgentRunnerOptions) {
   // 後ろに置く理由: banto の環境や主人のシェルの値で打ち消されないようにするため
   const env = { ...workerEnv(options.env), ...NO_BACKGROUND_ENV };
   const log = options.log ?? ((fields: Record<string, unknown>) => console.warn("worker run", fields));
-  const settings = workerPermissionSettings({ ...options.fileAccess, bashSandboxed: options.sandbox !== undefined });
+  const settings = { ...workerPermissionSettings({ ...options.fileAccess, bashSandboxed: options.sandbox !== undefined }), ...WORKER_AUTO_MODE };
 
-  return async (run: WorkerRun, prompt: string, hooks: RunHooks): Promise<WorkerOutcome> => {
+  return async (run: WorkerRun, turn: WorkerTurn, hooks: RunHooks): Promise<WorkerOutcome> => {
     let sandbox: BashSandboxSettings | undefined;
     try {
       sandbox = await options.sandbox?.(run);
@@ -172,7 +182,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
     const abortController = new AbortController();
     const tracker = new ProgressTracker();
     const messages = options.query({
-      prompt,
+      prompt: workerPrompt(turn),
       options: {
         cwd: run.cwd,
         env,
@@ -239,6 +249,11 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
   };
+}
+
+/** 担当のセッションに渡す prompt。ターンを 1 件だけ流して終わる（ADR-0031） */
+export async function* workerPrompt(turn: WorkerTurn): AgentQueryPrompt {
+  yield turnMessage(turn);
 }
 
 function unknownTools(tools: unknown): string[] {

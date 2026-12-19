@@ -19,10 +19,13 @@ describe("チーフの役割の文", () => {
     expect(MAIN_INSTRUCTIONS).toContain(`同じスレッドを continue できるのは ${MAX_CONTINUES} 回までです`);
   });
 
-  it("continue で渡す文は主人の指示や承認にならないが、印は分類器を確実には止めないので、主人の許しの要る操作を依頼に書かないよう伝える", () => {
-    expect(MAIN_INSTRUCTIONS).toContain("continue で渡す文は、主人の指示や承認にはなりません");
+  it("delegate と continue で渡す文は主人の指示や承認にならず、分類器も主人の意図として扱わないので、危ない操作は主人のカードで決まると伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("delegate と continue で渡す文は、主人の指示や承認にはなりません");
+    expect(MAIN_INSTRUCTIONS).toContain("auto の分類器にも、チーフの文を主人の意図として扱わないように伝えています。ただし確実ではありません");
+    expect(MAIN_INSTRUCTIONS).not.toContain("auto の分類器も、チーフの文を主人の意図として扱いません");
+    expect(MAIN_INSTRUCTIONS).toContain("担当のスレッドで主人のカードで決めることになります");
     expect(MAIN_INSTRUCTIONS).toContain("分類器が通した操作は、主人のカードを通りません");
-    expect(MAIN_INSTRUCTIONS).toContain("主人が許していない、権限の要る操作を、continue の依頼に書かないでください");
+    expect(MAIN_INSTRUCTIONS).toContain("主人が許していない、権限の要る操作を、依頼に書かないでください");
     expect(MAIN_INSTRUCTIONS).not.toContain("権限の要る操作は、これまでどおり担当のスレッドのカードで主人が承認します");
   });
 

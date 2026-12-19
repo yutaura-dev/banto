@@ -1,6 +1,6 @@
 > **Stability**: 🌊 living
 > **最終更新**: 2026-12-19
-> **直近の変更 ADR**: [ADR-0030](decisions/0030-banto-rules-review-from-running-release.md)
+> **直近の変更 ADR**: [ADR-0031](decisions/0031-separate-turn-sources-for-worker.md)
 >
 > **呼び名**: ADR-0029 から、番頭を「チーフ」、手代を「担当」と呼ぶ。今後の文書は新しい呼び名を使う。この文書と ADR-0028 までの文書の「番頭」は「チーフ」、「手代」は「担当」と読み替える
 
@@ -90,6 +90,7 @@
 - [ADR-0028: 番頭が、自分の頼んだ手代のスレッドを continue で続けさせる](decisions/0028-main-continues-delegated-worker.md)
 - [ADR-0029: 役の呼び名をチーフ・担当に変え、人格を状態ディレクトリのファイルで差し替える](decisions/0029-persona-files-and-new-role-names.md)
 - [ADR-0030: banto 自身の PR は、動いているリリースにある banto の決まりの skill でもレビューする](decisions/0030-banto-rules-review-from-running-release.md)
+- [ADR-0031: 担当に渡すターンを、主人・チーフ・banto の知らせで構造から分ける](decisions/0031-separate-turn-sources-for-worker.md)
 
 ## 外部依存
 
