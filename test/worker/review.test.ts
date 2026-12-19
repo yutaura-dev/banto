@@ -211,6 +211,10 @@ describe("isSensitivePath", () => {
     "src/worker/plan.ts",
     // banto が呼ぶ git の入口
     "src/git.ts",
+    // banto の決まりのレビューの道具（ADR-0030）
+    "review-skills/banto-review/SKILL.md",
+    "review-skills/other/x.md",
+    "src/worker/banto-review.ts",
   ])("機微なパスとみなす: %s", (path) => {
     expect(isSensitivePath(path)).toBe(true);
   });

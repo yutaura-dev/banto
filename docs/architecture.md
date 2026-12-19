@@ -1,6 +1,6 @@
 > **Stability**: 🌊 living
 > **最終更新**: 2026-12-19
-> **直近の変更 ADR**: [ADR-0029](decisions/0029-persona-files-and-new-role-names.md)
+> **直近の変更 ADR**: [ADR-0030](decisions/0030-banto-rules-review-from-running-release.md)
 >
 > **呼び名**: ADR-0029 から、番頭を「チーフ」、手代を「担当」と呼ぶ。今後の文書は新しい呼び名を使う。この文書と ADR-0028 までの文書の「番頭」は「チーフ」、「手代」は「担当」と読み替える
 
@@ -89,6 +89,7 @@
 - [ADR-0027: 手代のセッションでは背景の仕事を使わせず、残ったまま終えた run を done にしない](decisions/0027-no-background-tasks-in-worker.md)
 - [ADR-0028: 番頭が、自分の頼んだ手代のスレッドを continue で続けさせる](decisions/0028-main-continues-delegated-worker.md)
 - [ADR-0029: 役の呼び名をチーフ・担当に変え、人格を状態ディレクトリのファイルで差し替える](decisions/0029-persona-files-and-new-role-names.md)
+- [ADR-0030: banto 自身の PR は、動いているリリースにある banto の決まりの skill でもレビューする](decisions/0030-banto-rules-review-from-running-release.md)
 
 ## 外部依存
 
@@ -107,7 +108,7 @@
   - 常駐プロセス（`deploy/systemd/` の `banto.service` と `banto-deploy@.service`）には、systemd の sandbox の設定（`ProtectSystem`、`InaccessiblePaths`、`NoNewPrivileges` など）を入れない（主人が重すぎると判断した。番頭と手代は同じプロセスで動くので、プロセスの単位では両者の権限を分けられない。ADR-0019、ADR-0021）。どちらも主人のユーザー unit として主人の権限で動く。守りは、会話の場で受け付ける送り手の判定、手代に任せる org の許可リスト（`BANTO_WORKER_ALLOWED_ORGS`）、auto モードの分類器と主人の承認（ADR-0010）、次の Claude Code の権限設定に頼っている
   - 手代のファイルの道具（Read / Write / Edit / Grep / Glob）は、書き込みを自分の worktree の中に、読み込みを worktree と主人の作業場所（`BANTO_WORKER_REPOS_ROOT`）と `~/.claude/skills`・`~/.claude/plugins` に限る。Agent SDK の `settings` で渡し、主人の設定ファイルは書き換えない（`src/worker/file-access.ts`。ADR-0019）。sandbox が無効なときは同じ範囲で Bash も縛り、触るパスを読み解けない Bash は主人に尋ねる。sandbox が有効なときはファイルの道具だけを縛り、Bash の可否は分類器に任せる（ADR-0024）
   - 番頭が書いてよいのは画像の置き場（作業ディレクトリの下の `images/`）だけで、役割の文で伝える。置き場への書き込みに allow ルールは付けない（置き場の中の symlink を通じて外へ書けてしまうため）。`mcp__banto__post_image` は置き場の中の画像だけを上げ、外を指すパス・symlink・画像でない中身を断る（`src/main/images.ts`。ADR-0023）
-  - 番頭が頼んだ手代の PR をレビューするレビュー役は、Read・Grep・Glob・Skill（webapp-review）・Agent（専門レビュワー）と構造化の結果を返す道具だけを使え、Bash も banto の MCP の道具も持たない。作業ディレクトリは、banto の state の下に PR の head を切り出した使い捨ての checkout で、読めるのはその置き場所の中だけ。差分と PR の情報は banto が `gh` と `git` で取り、読むだけのファイルとして渡す。ファイルの設定は一つも読まず（主人の hook と plugin、PR のブランチの `.claude` や CLAUDE.md を読み込まない）、webapp-review と専門レビュワーだけを写した plugin を明示で渡す（`src/worker/review-agent.ts`、`src/worker/review-workspace.ts`。ADR-0026）
+  - 番頭が頼んだ手代の PR をレビューするレビュー役は、Read・Grep・Glob・Skill（webapp-review）・Agent（専門レビュワー）と構造化の結果を返す道具だけを使え、Bash も banto の MCP の道具も持たない。作業ディレクトリは、banto の state の下に PR の head を切り出した使い捨ての checkout で、読めるのはその置き場所の中だけ。差分と PR の情報は banto が `gh` と `git` で取り、読むだけのファイルとして渡す。ファイルの設定は一つも読まず（主人の hook と plugin、PR のブランチの `.claude` や CLAUDE.md を読み込まない）、webapp-review と専門レビュワーだけを写した plugin を明示で渡す（`src/worker/review-agent.ts`、`src/worker/review-workspace.ts`。ADR-0026）。banto 自身の PR には、banto が起動のときに動いているリリースから読んだ banto の決まりの skill（`review-skills/banto-review/SKILL.md`）も、別の plugin として渡す。PR の checkout や担当の worktree からは読まない（`src/worker/banto-review.ts`。ADR-0030）
   - 番頭と手代は `.env*.local` を読めない（Read と Edit の deny ルール）。手代は key の一覧と値が空かどうかだけを `mcp__banto__env_keys` で確かめられる。値は返さず、worktree と元の checkout の中のファイルに限る
   - Bash は、`BANTO_BASH_SANDBOX=on` のときだけ Claude Code の sandbox（bubblewrap）で動く。既定は off で、そのあいだは `cat` や `head` のように Claude Code が読み解ける形だけが deny ルールで止まり、`python3` や `grep -r` で `.env*.local` を読むこと、worktree の外を読み書きすることは、分類器と役割の文に頼る（ADR-0019）
   - sandbox は番頭と手代で別々の設定を Agent SDK の `settings.sandbox` で渡す（`src/worker/bash-sandbox.ts`。ADR-0021）。手代の Bash は worktree（と元の checkout の `.git`、bun のキャッシュ、一時の場所）にだけ書け、ホームの下では作業場所・worktree・skill と plugin・git と gh の設定などだけを読める。番頭の Bash は作業ディレクトリ（画像の置き場を含む）と checkout の `.git` などにだけ書け、読み込みは広いまま。どちらも `.env*.local` の実際のパス（とよく作られる名前）と、番頭は `~/.config/banto` を読めない。ネットワークは許可ドメイン（GitHub と npm のレジストリ。env で足せる）の外を、auto の分類器がコマンドごとに審査する
