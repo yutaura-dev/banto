@@ -11,7 +11,8 @@ import { PullRequestMismatchError } from "../../src/worker/pull-request";
 import type { ReviewFailureReason, ReviewReport } from "../../src/worker/review";
 import { WorkQueue } from "../../src/worker/work-queue";
 import type { QuestionOutcome, QuestionRequest } from "../../src/worker/question";
-import type { RunRecord } from "../../src/worker/run-journal";
+import type { RunRecord, RunTarget } from "../../src/worker/run-journal";
+import { MAIN_CONTINUE_MARK } from "../../src/worker/question";
 
 const OWNER = "owner-1";
 
@@ -30,10 +31,11 @@ function setup(
   approvalTimeoutMs = 1_000,
   questionDesk: (call: QuestionDeskCall) => Promise<QuestionOutcome> | undefined = () => undefined,
   reviewer?: PullRequestReviewer,
-  extra: { now?: () => number; reviewStageTimeoutMs?: number } = {},
+  extra: { now?: () => number; reviewStageTimeoutMs?: number; maxConcurrency?: number } = {},
 ) {
   const questionCalls: QuestionDeskCall[] = [];
   const sessions = new Map<string, WorkerSession>();
+  const delegatedTargets = new Map<string, RunTarget>();
   const runs: { run: WorkerRun; prompt: string }[] = [];
   const prepared: { target: RepoTarget; id: string }[] = [];
   const restored: string[] = [];
@@ -52,7 +54,11 @@ function setup(
     allowedOrgs: new Set(["some-org"]),
     sessions: {
       get: (id) => sessions.get(id),
-      set: async (id, s) => void sessions.set(id, s),
+      set: async (id, s, delegated) => {
+        sessions.set(id, s);
+        if (delegated !== undefined) delegatedTargets.set(id, delegated);
+      },
+      delegatedTarget: (id) => delegatedTargets.get(id),
       touch: async (id) => {
         touched.push(id);
         steps.push(`touch-${id}`);
@@ -90,7 +96,7 @@ function setup(
         return { url: async () => `https://example.invalid/card-${cards.length}`, settle: async (outcome) => void (card.settled = outcome) };
       },
     },
-    queue: new WorkQueue(3),
+    queue: new WorkQueue(extra.maxConcurrency ?? 3),
     approvals,
     approvalTimeoutMs,
     observer: {
@@ -117,7 +123,7 @@ function setup(
       },
     },
   });
-  return { router, sessions, runs, replies, cards, approvals, timeline, prepared, observed, questionCalls, restored, touched, workspace, steps, journal, reviewLogs };
+  return { router, sessions, delegatedTargets, runs, replies, cards, approvals, timeline, prepared, observed, questionCalls, restored, touched, workspace, steps, journal, reviewLogs };
 }
 
 // 承認待ちが登録されるまでの非同期の段数に、テストを依存させない
@@ -608,6 +614,168 @@ describe("WorkerRouter", () => {
       await running;
 
       expect(finishedWhileWaiting).toBe(true);
+    });
+  });
+
+  describe("番頭の continue（ADR-0028）", () => {
+    const TARGET = { org: "some-org", repo: "some-repo" };
+    const SESSION = { sessionId: "session-1", cwd: "/worktrees/x" };
+
+    function delegatedThread(context: ReturnType<typeof setup>, threadId = "thread-9") {
+      context.sessions.set(threadId, SESSION);
+      context.delegatedTargets.set(threadId, TARGET);
+    }
+
+    function blocking() {
+      let release: () => void = () => {};
+      const behavior: Behavior = () => new Promise((resolve) => (release = () => resolve({ ok: true, result: "済みました" })));
+      return { behavior, release: () => release() };
+    }
+
+    it("番頭が delegate で始めたスレッドには、依頼のリポジトリを番頭が始めた印として対応に残す", async () => {
+      const { router, delegatedTargets } = setup();
+
+      const accepted = router.delegate("thread-9", TARGET, "README を読んで");
+      if (accepted.ok) await accepted.done;
+
+      expect(delegatedTargets.get("thread-9")).toEqual(TARGET);
+    });
+
+    it("主人が始めたスレッドには、番頭が始めた印を残さない", async () => {
+      const { router, delegatedTargets } = setup();
+
+      await router.handle(message());
+
+      expect(delegatedTargets.has("thread-1")).toBe(false);
+    });
+
+    it("番頭が始めたスレッドのセッションを、番頭からの依頼の印を付けた prompt で再開する", async () => {
+      const context = setup();
+      delegatedThread(context);
+
+      const accepted = context.router.continueDelegated("thread-9", "テストを直して");
+      expect(accepted.ok).toBe(true);
+      if (accepted.ok) await accepted.done;
+
+      expect(context.runs).toEqual([{ run: { kind: "resume", ...SESSION }, prompt: `${MAIN_CONTINUE_MARK}\n\nテストを直して` }]);
+    });
+
+    it("続けた run は、番頭の依頼として依頼のリポジトリとともに記録し、終わったら消して番頭に知らせる", async () => {
+      let duringRun: RunRecord[] = [];
+      const context = setup(async () => {
+        duringRun = [...context.journal.values()];
+        return { ok: true, result: "直しました" };
+      });
+      delegatedThread(context);
+
+      const accepted = context.router.continueDelegated("thread-9", "直して");
+      if (accepted.ok) await accepted.done;
+
+      expect(duringRun).toEqual([{ threadId: "thread-9", origin: "delegate", resumes: 0, target: TARGET }]);
+      expect([...context.journal.values()]).toEqual([]);
+      expect(context.observed).toEqual([{ event: "finished", threadId: "thread-9", detail: { ok: true, result: "直しました" }, review: undefined }]);
+    });
+
+    it("主人が始めたスレッドは、セッションがあっても断り、手代を動かさない", () => {
+      const { router, sessions, runs } = setup();
+      sessions.set("thread-1", SESSION);
+
+      const accepted = router.continueDelegated("thread-1", "直して");
+
+      expect(accepted).toEqual({ ok: false, error: expect.stringContaining("delegate") });
+      expect(runs).toEqual([]);
+    });
+
+    it("知らないスレッドは断る", () => {
+      const { router, runs } = setup();
+
+      expect(router.continueDelegated("thread-unknown", "直して").ok).toBe(false);
+      expect(runs).toEqual([]);
+    });
+
+    it("手代が動いているあいだは、待ち行列に積まずに断る", async () => {
+      const { behavior, release } = blocking();
+      const context = setup(behavior);
+      const first = context.router.delegate("thread-9", TARGET, "調べて");
+      await new Promise((resolve) => setTimeout(resolve, 1));
+
+      const accepted = context.router.continueDelegated("thread-9", "直して");
+      release();
+      if (first.ok) await first.done;
+
+      expect(accepted).toEqual({ ok: false, error: expect.stringContaining("worker-report") });
+      expect(context.runs).toHaveLength(1);
+    });
+
+    it("同じスレッドに続けて 2 回頼むと、あとのものは断る", async () => {
+      const { behavior, release } = blocking();
+      const context = setup(behavior);
+      delegatedThread(context);
+
+      const first = context.router.continueDelegated("thread-9", "直して");
+      const second = context.router.continueDelegated("thread-9", "これも直して");
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      release();
+      if (first.ok) await first.done;
+
+      expect(first.ok).toBe(true);
+      expect(second.ok).toBe(false);
+      expect(context.runs).toHaveLength(1);
+    });
+
+    it("終わっていない run の記録が残るスレッドは、再開の処理の前でも断る", () => {
+      const context = setup();
+      delegatedThread(context);
+      context.journal.set("thread-9", { threadId: "thread-9", origin: "delegate", resumes: 0, target: TARGET });
+
+      expect(context.router.continueDelegated("thread-9", "直して").ok).toBe(false);
+      expect(context.runs).toEqual([]);
+    });
+
+    it("依頼のリポジトリの org が許可リストから外れていたら断る", () => {
+      const context = setup();
+      context.sessions.set("thread-9", SESSION);
+      context.delegatedTargets.set("thread-9", { org: "other-org", repo: "some-repo" });
+
+      expect(context.router.continueDelegated("thread-9", "直して")).toEqual({ ok: false, error: expect.stringContaining("other-org") });
+      expect(context.runs).toEqual([]);
+    });
+
+    it("止め始めたら断る", () => {
+      const context = setup();
+      delegatedThread(context);
+
+      void context.router.shutdown();
+
+      expect(context.router.continueDelegated("thread-9", "直して")).toEqual({ ok: false, error: expect.stringContaining("再起動") });
+    });
+
+    it("動かせるかの確かめは、手代を動かさずに同じ判定を返す", () => {
+      const context = setup();
+      delegatedThread(context);
+
+      expect(context.router.checkContinue("thread-9")).toEqual({ ok: true });
+      expect(context.router.checkContinue("thread-1").ok).toBe(false);
+      expect(context.runs).toEqual([]);
+    });
+
+    it("同時に動ける数が埋まっていれば、枠が空くまで待ってから動く", async () => {
+      const { behavior, release } = blocking();
+      const context = setup(behavior, 1_000, () => undefined, undefined, { maxConcurrency: 1 });
+      delegatedThread(context, "thread-8");
+      const running = context.router.delegate("thread-9", TARGET, "調べて");
+      await new Promise((resolve) => setTimeout(resolve, 1));
+
+      const accepted = context.router.continueDelegated("thread-8", "直して");
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      expect(context.runs).toHaveLength(1);
+      release();
+      if (running.ok) await running.done;
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      release();
+      if (accepted.ok) await accepted.done;
+
+      expect(context.runs.map((r) => r.run.kind)).toEqual(["start", "resume"]);
     });
   });
 

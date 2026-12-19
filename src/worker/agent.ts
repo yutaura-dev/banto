@@ -30,6 +30,7 @@ export type AgentQueryOptions = {
   settings: SessionSettings;
   mcpServers: Record<string, McpServerConfig>;
   allowedTools: string[];
+  disallowedTools: string[];
   sessionId?: string;
   resume?: string;
   pathToClaudeCodeExecutable?: string;
@@ -61,8 +62,23 @@ export type AgentRunnerOptions = {
 // claude.ai のログインで動いているときの apiKeySource の値
 const SUBSCRIPTION_KEY_SOURCE = "none";
 
+/**
+ * 手代に背景の仕事を作らせない（ADR-0027）。banto は最初の result で run を終えるので、残った背景の仕事の結果は誰にも届かないため。
+ * 変数で止まらない Monitor と、あとからセッションを起こす cron・ScheduleWakeup・Workflow は道具ごと外す
+ */
+const NO_BACKGROUND_ENV = { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1" };
+export const BACKGROUND_TOOLS = ["Monitor", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "Workflow"];
+
+function leftBackgroundTasks(tasks: number): string {
+  return (
+    `手代が背景の仕事（${tasks} 件）を残したままターンを終えたため、done にせずに止めました。背景の仕事の結果は手代に届きません。` +
+    "続けるときは、背景の実行は使えないので、結果の要る仕事はターンの中で終わらせるよう手代に伝えてください"
+  );
+}
+
 export function createAgentRunner(options: AgentRunnerOptions) {
-  const env = workerEnv(options.env);
+  // 後ろに置く理由: banto の環境や主人のシェルの値で打ち消されないようにするため
+  const env = { ...workerEnv(options.env), ...NO_BACKGROUND_ENV };
   const settings = workerPermissionSettings({ ...options.fileAccess, bashSandboxed: options.sandbox !== undefined });
 
   return async (run: WorkerRun, prompt: string, hooks: RunHooks): Promise<WorkerOutcome> => {
@@ -86,6 +102,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
         settingSources: ["user", "project"],
         settings: sandbox === undefined ? settings : { ...settings, sandbox },
         ...options.tools(run),
+        disallowedTools: BACKGROUND_TOOLS,
         ...(run.kind === "start" ? { sessionId: run.sessionId } : { resume: run.sessionId }),
         ...(options.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: options.claudeExecutable }),
         // 記録を使い回さない理由: 記録すると、この注意を足す前に始まったスレッドを続けたとき、注意が届かないため
@@ -104,12 +121,20 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       },
     });
 
+    // 安全網（ADR-0027）。SDK の、生きている背景の仕事の一覧。届くたびに置き換える
+    let liveBackgroundTasks = 0;
     try {
       for await (const message of messages) {
-        const { type, subtype, apiKeySource, is_error, result } = message as Record<string, unknown>;
+        const { type, subtype, apiKeySource, is_error, result, tasks } = message as Record<string, unknown>;
         if (type === "system" && subtype === "init" && apiKeySource !== SUBSCRIPTION_KEY_SOURCE) {
           abortController.abort();
           return { ok: false, error: `サブスクリプションのログイン以外で動き始めたため止めました（apiKeySource: ${String(apiKeySource)}）` };
+        }
+        if (type === "system" && subtype === "background_tasks_changed") liveBackgroundTasks = countActiveTasks(tasks);
+        // 結果を待たずに失敗にする理由: CLI がいつまで背景の仕事を待つかは版と条件しだいで、run の長さと並列数の枠をそれに預けないため
+        if (type === "result" && liveBackgroundTasks > 0) {
+          abortController.abort();
+          return { ok: false, error: leftBackgroundTasks(liveBackgroundTasks) };
         }
         if (type === "result") {
           return is_error === true ? { ok: false, error: typeof result === "string" ? result : String(subtype) } : { ok: true, result: typeof result === "string" ? result : "" };
@@ -121,5 +146,11 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
   };
+}
+
+// ambient を数えない理由: SDK が「活動ではない」と印を付ける見張りで、手代が結果を待つものではないため
+function countActiveTasks(tasks: unknown): number {
+  if (!Array.isArray(tasks)) return 0;
+  return tasks.filter((task) => (task as { ambient?: unknown } | null)?.ambient !== true).length;
 }
 

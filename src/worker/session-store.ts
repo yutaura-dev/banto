@@ -1,11 +1,12 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { SessionLookup, WorkerSession } from "./plan";
+import type { RunTarget } from "./run-journal";
 
 /** 対応表の 1 行。lastActiveAt は手代が最後に動いた時刻（エポックミリ秒）で、worktree の片付けの判断に使う（ADR-0015）。 */
 export type SessionEntry = { threadId: string; session: WorkerSession; lastActiveAt: number };
 
-type StoredSession = WorkerSession & { lastActiveAt: string };
+type StoredSession = WorkerSession & { lastActiveAt: string; delegated?: RunTarget };
 
 export type FileSessionStoreOptions = { now?: () => number };
 
@@ -37,8 +38,18 @@ export class FileSessionStore implements SessionLookup {
     }));
   }
 
-  async set(threadId: string, session: WorkerSession): Promise<void> {
-    this.sessions.set(threadId, { sessionId: session.sessionId, cwd: session.cwd, lastActiveAt: this.timestamp() });
+  delegatedTarget(threadId: string): RunTarget | undefined {
+    const delegated = this.sessions.get(threadId)?.delegated;
+    return delegated === undefined ? undefined : { ...delegated };
+  }
+
+  async set(threadId: string, session: WorkerSession, delegated?: RunTarget): Promise<void> {
+    this.sessions.set(threadId, {
+      sessionId: session.sessionId,
+      cwd: session.cwd,
+      lastActiveAt: this.timestamp(),
+      ...(delegated === undefined ? {} : { delegated: { org: delegated.org, repo: delegated.repo } }),
+    });
     await this.save();
   }
 
@@ -86,7 +97,8 @@ async function readSessions(path: string, openedAt: string): Promise<{ sessions:
     // 時刻の無い対応を「開いた時刻」で埋める理由: いつ動いたか分からないものを古いと見なすと、動いている最中のものまで片付けうるため
     const known = typeof lastActiveAt === "string" && !Number.isNaN(Date.parse(lastActiveAt));
     if (!known) filled = true;
-    sessions.set(threadId, { sessionId: value.sessionId, cwd: value.cwd, lastActiveAt: known ? lastActiveAt : openedAt });
+    const delegated = readDelegated((value as { delegated?: unknown }).delegated);
+    sessions.set(threadId, { sessionId: value.sessionId, cwd: value.cwd, lastActiveAt: known ? lastActiveAt : openedAt, ...(delegated === undefined ? {} : { delegated }) });
   }
   return { sessions, filled };
 }
@@ -94,4 +106,10 @@ async function readSessions(path: string, openedAt: string): Promise<{ sessions:
 function isWorkerSession(value: unknown): value is WorkerSession {
   const { sessionId, cwd } = (value ?? {}) as Record<string, unknown>;
   return typeof value === "object" && typeof sessionId === "string" && typeof cwd === "string";
+}
+
+// 読めない印を捨てて対応は残す理由: 主人の返信で続ける道は残し、番頭の continue だけを断る側に倒すため
+function readDelegated(value: unknown): RunTarget | undefined {
+  const { org, repo } = (value ?? {}) as Record<string, unknown>;
+  return typeof org === "string" && typeof repo === "string" ? { org, repo } : undefined;
 }

@@ -5,7 +5,7 @@ import { errorMessage } from "./error-message";
 import type { WorkerMessage } from "./message";
 import { planRun, type SessionLookup, type WorkerRun, type WorkerSession } from "./plan";
 import type { WorkerEvent } from "./progress";
-import { questionNote, questionOutcomeNote, type QuestionOutcome, type QuestionRequest } from "./question";
+import { MAIN_CONTINUE_MARK, questionNote, questionOutcomeNote, type QuestionOutcome, type QuestionRequest } from "./question";
 import { PullRequestMismatchError } from "./pull-request";
 import {
   errorLine,
@@ -26,7 +26,10 @@ import type { WorkQueue } from "./work-queue";
 import type { RestoreResult, WorkspaceResult } from "./workspace";
 
 export type SessionStore = SessionLookup & {
-  set(threadId: string, session: WorkerSession): Promise<void>;
+  /** delegated は、番頭が delegate で始めたスレッドの依頼のリポジトリ。番頭が continue で続けられるスレッドの印になる（ADR-0028） */
+  set(threadId: string, session: WorkerSession, delegated?: RunTarget): Promise<void>;
+  /** 番頭が delegate で始めたスレッドなら、その依頼のリポジトリ。それ以外は undefined */
+  delegatedTarget(threadId: string): RunTarget | undefined;
   /** 手代が動いたことを記録する。worktree の片付けは、この時刻から動きの無い期間を測る（ADR-0015） */
   touch(threadId: string): Promise<void>;
 };
@@ -78,6 +81,8 @@ export type PullRequestReviewer = {
 };
 
 export type DelegateResult = { ok: true; done: Promise<void> } | { ok: false; error: string };
+
+export type ContinueCheck = { ok: true } | { ok: false; error: string };
 
 /** 会話の場への出口。Slack などの固有の API は adapter 側に置く。 */
 export type Conversation = {
@@ -142,6 +147,12 @@ const REVIEW_CUT_BY_RESTART = "再起動で、レビューの途中で止まっ�
 const FIX_CUT_BY_RESTART = "再起動で、手代が指摘を直している途中で止まったため、直しの途中で止まったまま終えました";
 
 const RESTARTING = "banto を再起動しています。少し待ってから、もう一度送ってください。";
+
+const NOT_DELEGATED = "番頭が delegate で始めたスレッドではないので、続けられません。新しく頼むときは delegate を使ってください";
+
+const STILL_RUNNING =
+  "このスレッドの手代はまだ動いています（承認や相談を待っているとき、順番を待っているとき、再起動のあとの再開を待っているときを含みます）。" +
+  "<worker-report> が届いてから、もう一度続けてください";
 
 const CONTINUE_AFTER_RESTART =
   "banto が落ちたか再起動したため、あなたの作業は途中で止まりました。同じセッションと作業ディレクトリで、続きから進めてください。\n" +
@@ -222,6 +233,37 @@ export class WorkerRouter {
     return { ok: true, done };
   }
 
+  /** 番頭の continue で、そのスレッドを続けられるか。手代は動かさない（ADR-0028） */
+  checkContinue(threadId: string): ContinueCheck {
+    if (this.stopping) return { ok: false, error: RESTARTING };
+    const target = this.deps.sessions.delegatedTarget(threadId);
+    if (target === undefined || this.deps.sessions.get(threadId) === undefined) return { ok: false, error: NOT_DELEGATED };
+    // 確かめ直す理由: 番頭が始めたあとに、主人が許可リストから org を外したかもしれないため。delegate と同じく他人が push できる org で動かさない
+    if (!this.deps.allowedOrgs.has(target.org.toLowerCase())) return { ok: false, error: refuseOrgMessage(target.org) };
+    // 記録も見る理由: 再起動のあと、再開の処理より前に呼ばれても、再開する run と同じセッションを 2 つ動かさないため
+    if (this.deps.queue.isBusy(threadId) || this.deps.runs?.list().some((run) => run.threadId === threadId)) return { ok: false, error: STILL_RUNNING };
+    return { ok: true };
+  }
+
+  /**
+   * 番頭が delegate で始めたスレッドの手代のセッションを、番頭からの依頼として続ける（ADR-0028）。
+   * 動いているあいだは積まずに断る。確かめから積むまでに await を挟まないので、同じスレッドの 2 つ目は必ず断られる
+   */
+  continueDelegated(threadId: string, prompt: string): DelegateResult {
+    const check = this.checkContinue(threadId);
+    if (!check.ok) return check;
+    const target = this.deps.sessions.delegatedTarget(threadId);
+    const session = this.deps.sessions.get(threadId);
+    if (target === undefined || session === undefined) return { ok: false, error: NOT_DELEGATED };
+    const record = this.begin(threadId, "delegate", 0, undefined, { org: target.org, repo: target.repo });
+    // 印をここで付ける理由: 道具の側で付け忘れても、番頭の文が主人の指示として手代に届かないようにするため
+    const marked = `${MAIN_CONTINUE_MARK}\n\n${prompt}`;
+    const done = this.deps.queue.run(threadId, () =>
+      this.tracked(record, (current) => this.resume(threadId, session, marked, new LazyReply(this.deps.conversation, threadId), current)),
+    );
+    return { ok: true, done };
+  }
+
   /**
    * 前の banto が終わらせられなかった run を、同じスレッドのセッションで続きから再開する（ADR-0018）。
    * 再開できないものは、止まったことをスレッドと番頭に知らせて記録から消す。
@@ -298,7 +340,8 @@ export class WorkerRouter {
     }
     const session = { sessionId, cwd: workspace.cwd };
     // 手代を動かす前に対応を保存する理由: 失敗しても、どこで失敗したかを同じスレッドで続けて尋ねられるようにするため
-    await this.deps.sessions.set(threadId, session);
+    // 番頭の依頼なら依頼のリポジトリも残す理由: 番頭が continue で続けられるのを、番頭が始めたスレッドに限るため。再起動で消えないようファイルに残す
+    await this.deps.sessions.set(threadId, session, record.origin === "delegate" ? record.target : undefined);
     return this.runWorker(threadId, { kind: "start", ...session }, prompt, reply, record);
   }
 

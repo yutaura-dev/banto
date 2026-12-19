@@ -99,4 +99,46 @@ describe("FileSessionStore", () => {
 
     expect(reopened.entries()[0]?.lastActiveAt).toBe(openedAt);
   });
+
+  describe("番頭が始めた印（ADR-0028）", () => {
+    const TARGET = { org: "some-org", repo: "some-repo" };
+
+    it("番頭が始めたスレッドの依頼のリポジトリを、開き直しても覚えている", async () => {
+      const path = join(dir, "sessions.json");
+      await (await FileSessionStore.open(path)).set("thread-1", SESSION, TARGET);
+
+      const reopened = await FileSessionStore.open(path);
+
+      expect(reopened.delegatedTarget("thread-1")).toEqual(TARGET);
+      expect(reopened.get("thread-1")).toEqual(SESSION);
+    });
+
+    it("印を渡さずに保存したスレッドは、番頭が始めたものとして扱わない", async () => {
+      const store = await FileSessionStore.open(join(dir, "sessions.json"));
+
+      await store.set("thread-1", SESSION);
+
+      expect(store.delegatedTarget("thread-1")).toBeUndefined();
+    });
+
+    it("touch しても印は消えない", async () => {
+      const path = join(dir, "sessions.json");
+      const store = await FileSessionStore.open(path);
+      await store.set("thread-1", SESSION, TARGET);
+
+      await store.touch("thread-1");
+
+      expect((await FileSessionStore.open(path)).delegatedTarget("thread-1")).toEqual(TARGET);
+    });
+
+    it("印の形が読めない行は、対応は残し、番頭が始めたものとして扱わない", async () => {
+      const path = join(dir, "sessions.json");
+      await writeFile(path, JSON.stringify({ "thread-1": { ...SESSION, lastActiveAt: new Date(0).toISOString(), delegated: { org: 1 } } }));
+
+      const store = await FileSessionStore.open(path);
+
+      expect(store.get("thread-1")).toEqual(SESSION);
+      expect(store.delegatedTarget("thread-1")).toBeUndefined();
+    });
+  });
 });

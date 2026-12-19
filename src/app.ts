@@ -20,6 +20,7 @@ import { slackImageUploader, type SlackFilesApi } from "./adapters/slack/file-up
 import { slackOutgoingMessage } from "./adapters/slack/message-link";
 import { planStatusSurface } from "./adapters/slack/status-message";
 import { nativeStreamReply } from "./adapters/slack/stream";
+import { createContinueHandler } from "./main/continue";
 import { createDelegateHandler } from "./main/delegate";
 import { createDeployHandler, deployCardInput } from "./main/deploy";
 import { SupervisorInstaller } from "./main/supervisor";
@@ -385,6 +386,12 @@ const delegate = createDelegateHandler({
   delegate: (threadId, target, prompt) => router.delegate(threadId, target, prompt),
   track: (threadId) => delegatedWorkers.track(threadId),
 });
+const continueWorker = createContinueHandler({
+  check: (threadId) => router.checkContinue(threadId),
+  noteInThread: personas.speaking(mainPersona, (threadId: string, text: string) => postMarkdown(bot.thread(threadId), text)),
+  continueThread: (threadId, prompt) => router.continueDelegated(threadId, prompt),
+  track: (threadId) => delegatedWorkers.track(threadId),
+});
 const bantoTools = createSdkMcpServer({
   name: "banto",
   tools: [
@@ -411,6 +418,12 @@ const bantoTools = createSdkMcpServer({
       "手代に仕事を頼む。#worker に依頼を投稿し、そのスレッドで手代が動く。repo は <org>/<repo>（base を変えるなら <org>/<repo>@<branch>）。終わると <worker-report> が届く",
       { repo: z.string(), prompt: z.string() },
       delegate,
+    ),
+    tool(
+      "continue",
+      "あなたが delegate で始めた手代のスレッドを、同じセッションと作業場所のまま続けさせる。thread_id はそのスレッド、prompt は続きの依頼。手代が動いているあいだは断られる。終わると <worker-report> が届く",
+      { thread_id: z.string(), prompt: z.string() },
+      continueWorker,
     ),
     tool(
       "answer",
@@ -449,12 +462,13 @@ const mainSession = new MainSession({
   newSessionId: () => crypto.randomUUID(),
   mcpServers: { banto: bantoTools },
   // deploy と nixos_switch も入れる理由: どちらも道具の中で主人に尋ねるので、SDK の側でも尋ねるとカードが 2 枚出て、分類器に断られることもあるため
-  // delegate を入れる理由: 依頼そのものは手代を始めるだけで、手代の操作はそれぞれ手代のスレッドで承認を通るため
+  // delegate と continue を入れる理由: 依頼そのものは手代を動かすだけで、手代の操作はそれぞれ手代のスレッドで承認を通るため。
+  // continue で番頭ができることは、delegate で新しい手代に同じ文を渡すのと変わらない（ADR-0028）
   // answer を入れる理由: 相談への答えは手代の操作を許すものではないため（ADR-0007）。
   // 手代は auto で動き、分類器が通した操作は主人のカードを通らないので、答えの値と手代の役割の文で「主人の承認ではない」と示している
   // （MAIN_ANSWER_MARK、WORKER_INSTRUCTIONS）
   // post_image を入れる理由: 上げられるのは番頭の画像の置き場の中の画像だけで、それ以外は道具の中で断るため（ADR-0023）
-  allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__post_image", "mcp__banto__deploy", "mcp__banto__nixos_switch", "mcp__banto__delegate", "mcp__banto__answer"],
+  allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__post_image", "mcp__banto__deploy", "mcp__banto__nixos_switch", "mcp__banto__delegate", "mcp__banto__continue", "mcp__banto__answer"],
   appendSystemPrompt: MAIN_INSTRUCTIONS,
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),
   claudeExecutable: config.claudeExecutable,

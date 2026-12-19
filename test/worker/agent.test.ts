@@ -263,7 +263,73 @@ describe("createAgentRunner", () => {
 
     await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
 
-    expect(calls[0]?.options.env).toEqual({ HOME: "/home/someone", ANTHROPIC_MODEL: "m" });
+    expect(calls[0]?.options.env).toEqual({ HOME: "/home/someone", ANTHROPIC_MODEL: "m", CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1" });
+  });
+
+  describe("背景の仕事（ADR-0027）", () => {
+    const BACKGROUND_TOOLS = ["Monitor", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "Workflow"];
+
+    function tasksChanged(tasks: { task_id: string; task_type: string; ambient?: boolean }[]) {
+      return { type: "system", subtype: "background_tasks_changed", tasks: tasks.map((task) => ({ description: "x", ...task })) };
+    }
+
+    it("背景の実行を無効にする変数を、banto の環境の値より優先して手代に渡す", async () => {
+      const { query, calls } = fakeQuery(finishes);
+      const run = createAgentRunner({ ...ACCESS, env: { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "0" }, query });
+
+      await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
+
+      expect(calls[0]?.options.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS).toBe("1");
+    });
+
+    it("変数では止まらない、背景の仕事やあとから起こす仕事を作る道具を外す", async () => {
+      const { query, calls } = fakeQuery(finishes);
+      const run = createAgentRunner({ ...ACCESS, env: {}, query });
+
+      await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
+
+      expect(calls[0]?.options.disallowedTools).toEqual(expect.arrayContaining(BACKGROUND_TOOLS));
+    });
+
+    it("背景の仕事を残したままターンを終えたら、done にせず止めて失敗を返す", async () => {
+      let aborted = false;
+      const { query } = fakeQuery(async function* (options) {
+        options.abortController.signal.addEventListener("abort", () => (aborted = true));
+        yield INIT;
+        yield tasksChanged([{ task_id: "a-1", task_type: "local_agent" }]);
+        yield { ...SUCCESS, result: "結果を待ちます" };
+      });
+      const run = createAgentRunner({ ...ACCESS, env: {}, query });
+
+      const outcome = await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
+
+      expect(outcome.ok).toBe(false);
+      expect(outcome.ok ? "" : outcome.error).toContain("背景の仕事");
+      expect(aborted).toBe(true);
+    });
+
+    it("背景の仕事が終わって一覧が空になってからターンを終えたら、成功を返す", async () => {
+      const { query } = fakeQuery(async function* () {
+        yield INIT;
+        yield tasksChanged([{ task_id: "b-1", task_type: "local_bash" }]);
+        yield tasksChanged([]);
+        yield SUCCESS;
+      });
+      const run = createAgentRunner({ ...ACCESS, env: {}, query });
+
+      expect(await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks)).toEqual({ ok: true, result: "できました" });
+    });
+
+    it("活動ではない印（ambient）の付いた背景の仕事だけが残っていても、成功を返す", async () => {
+      const { query } = fakeQuery(async function* () {
+        yield INIT;
+        yield tasksChanged([{ task_id: "w-1", task_type: "local_bash", ambient: true }]);
+        yield SUCCESS;
+      });
+      const run = createAgentRunner({ ...ACCESS, env: {}, query });
+
+      expect((await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks)).ok).toBe(true);
+    });
   });
 
   it("確認が要る操作は主人に尋ね、許可されたら進める", async () => {
