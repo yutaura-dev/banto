@@ -144,7 +144,12 @@ export type PersonaFilesDeps = {
   /** 書き換えを退けたとき、レビューできなかったとき、ファイルが壊れていたときに呼ぶ。届くまで、間を置いて呼び直す */
   onReject?: (role: PersonaRole, rejection: PersonaRejection) => void | Promise<void>;
   now?: () => number;
+  /** 知らせ 1 回の期限。超えたら送れなかったとして、間を置いて送り直す */
+  notifyTimeoutMs?: number;
 };
+
+// 知らせに期限を付ける理由: Slack の投稿は打ち切りなしで待ち続けることがあり、返らないと送り中の印が残って、再起動まで送り直せないため
+const NOTIFY_TIMEOUT_MS = 2 * 60 * 1000;
 
 // レビューや知らせに失敗したら、この間を置いてからやり直す。失敗が続くたびに倍にし、上限で止める。
 // 読むたびにやり直さない理由: 投稿や担当の run のたびに読むので、流量に比例してレビュー役や投稿を増やさないため
@@ -335,7 +340,7 @@ export class PersonaFiles {
     if (onReject === undefined || this.pendingRejects.has(key) || this.waiting(this.notifyFailures.get(key))) return;
     this.pendingRejects.add(key);
     this.track(
-      (async () => onReject(role, rejection))().then(
+      this.withTimeout(async () => onReject(role, rejection)).then(
         async () => {
           this.pendingRejects.delete(key);
           this.notifyFailures.delete(key);
@@ -348,6 +353,15 @@ export class PersonaFiles {
         },
       ),
     );
+  }
+
+  private withTimeout(send: () => Promise<unknown>): Promise<unknown> {
+    const timeoutMs = this.deps.notifyTimeoutMs ?? NOTIFY_TIMEOUT_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`知らせが期限（${Math.round(timeoutMs / 1000)} 秒）までに届きませんでした`)), timeoutMs);
+    });
+    return Promise.race([send(), timedOut]).finally(() => clearTimeout(timer));
   }
 
   private failed(failures: Map<string, Failure>, key: string): void {
@@ -384,7 +398,7 @@ export class PersonaFiles {
    */
   private notify(role: PersonaRole, persona: Persona): void {
     const hash = personaHash(persona);
-    const sent = (async () => this.deps.onChange?.(role, persona))().then(
+    const sent = this.withTimeout(async () => this.deps.onChange?.(role, persona)).then(
       async () => {
         this.notifyFailures.delete(hash);
         if (this.pending.get(role) === hash) this.pending.delete(role);

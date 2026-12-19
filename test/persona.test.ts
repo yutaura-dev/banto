@@ -721,6 +721,47 @@ describe("PersonaFiles が書き換えた人格を自動レビューするとき
     expect(rejections).toEqual([{ kind: "ng", code: "rules", persona: expect.objectContaining({ name: "王翦" }) }]);
   });
 
+  it("知らせの投稿が返らなければ、期限で打ち切り、間を置いて送り直す", async () => {
+    await writeFile(join(dir, "developer.md"), CHIEF_FILE);
+    let clock = 0;
+    let changes = 0;
+    let rejects = 0;
+    const make = (verdict: PersonaReviewResult) =>
+      new PersonaFiles({
+        dir,
+        defaults: DEFAULTS,
+        warn: () => {},
+        seenPath,
+        now: () => clock,
+        notifyTimeoutMs: 10,
+        review: async () => verdict,
+        onChange: () => {
+          changes += 1;
+          return new Promise<void>(() => {});
+        },
+        onReject: () => {
+          rejects += 1;
+          return new Promise<void>(() => {});
+        },
+      });
+    const files = make({ verdict: "ok" });
+    await files.get("developer");
+    await files.idle();
+    clock += 60 * 60 * 1000;
+    await files.get("developer");
+    await files.idle();
+    expect(changes).toBe(2);
+
+    await writeFile(join(dir, "chief.md"), CHIEF_FILE);
+    const rejecting = make({ verdict: "ng", code: "rules" });
+    await rejecting.get("chief");
+    await rejecting.idle();
+    clock += 60 * 60 * 1000;
+    await rejecting.get("chief");
+    await rejecting.idle();
+    expect(rejects).toBe(2);
+  });
+
   it("レビューの失敗の知らせを送れなかったら、次にレビューが失敗したときに知らせ直す", async () => {
     await writeFile(join(dir, "developer.md"), CHIEF_FILE);
     let clock = 0;
