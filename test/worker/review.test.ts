@@ -149,6 +149,7 @@ describe("isSensitivePath", () => {
     "src/main/worker-reports.ts",
     // 無害化とエスケープ
     "src/worker/question.ts",
+    "src/worker/turn.ts",
     "src/main/prompt.ts",
     // 信頼と承認
     "src/worker/accept.ts",
