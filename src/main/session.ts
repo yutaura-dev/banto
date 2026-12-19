@@ -1,10 +1,7 @@
-import type { ApprovalRequest } from "../worker/agent";
-import { denialMessage, type ApprovalOutcome } from "../worker/approval";
+import type { PermissionDecision } from "../worker/agent";
 import { workerEnv } from "../worker/env";
 import type { BashSandboxSettings } from "../worker/bash-sandbox";
 import { mainPermissionSettings, type SessionSettings } from "../worker/file-access";
-
-type PermissionDecision = { behavior: "allow" } | { behavior: "deny"; message: string };
 
 export type MainUserMessage = {
   type: "user";
@@ -38,13 +35,16 @@ export type MainSessionDeps = {
   query: MainQuery;
   env: Record<string, string | undefined>;
   cwd: string;
+  /** banto の状態ファイルの置き場所。番頭に書き換えさせない（ADR-0027） */
+  stateDir: string;
   state: { sessionId: string | undefined; saveSessionId(sessionId: string): Promise<void> };
   newSessionId: () => string;
   mcpServers: Record<string, unknown>;
   /** 主人に尋ねずに使わせる道具。会話の場への返事など、banto が渡す道具に限る。 */
   allowedTools: string[];
   appendSystemPrompt: string;
-  askApproval: (request: ApprovalRequest, signal: AbortSignal, threadId: string | undefined) => Promise<ApprovalOutcome>;
+  /** 主人の承認を求める。待たずに返し、許可が無ければカードを出して断る。番頭のセッションを止めないため（ADR-0027） */
+  requestApproval: (toolName: string, input: Record<string, unknown>) => Promise<PermissionDecision>;
   claudeExecutable?: string;
   /** 番頭が動いている様子を会話の場に出す係。入力を渡したことと、セッションから届いたメッセージを知らせる。 */
   status?: MainActivityObserver;
@@ -71,7 +71,6 @@ export class MainSession {
   private readonly queue: QueuedInput[] = [];
   private wake: (() => void) | undefined;
   private sessionId: string | undefined;
-  private currentThreadId: string | undefined;
   private current: CurrentRun | undefined;
   private running = false;
 
@@ -138,6 +137,10 @@ export class MainSession {
     }
   }
 
+  private permissionSettings() {
+    return mainPermissionSettings({ stateDir: this.deps.stateDir });
+  }
+
   private options(abortController: AbortController, resuming: string | undefined, sandbox: BashSandboxSettings | undefined): MainQueryOptions {
     return {
       cwd: this.deps.cwd,
@@ -148,7 +151,7 @@ export class MainSession {
       permissionMode: "auto",
       settingSources: ["user", "project"],
       // 番頭も .env*.local を読まない理由: 番頭は手代の報告など外から届く文も読むので、値を読めると誘導されて漏らす経路になるため（ADR-0019）
-      settings: sandbox === undefined ? mainPermissionSettings() : { ...mainPermissionSettings(), sandbox },
+      settings: sandbox === undefined ? this.permissionSettings() : { ...this.permissionSettings(), sandbox },
       ...(resuming === undefined ? { sessionId: this.deps.newSessionId() } : { resume: resuming }),
       ...(this.deps.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: this.deps.claudeExecutable }),
       mcpServers: this.deps.mcpServers,
@@ -156,11 +159,7 @@ export class MainSession {
       // 記録を使い回さない理由: 既定では最初の会話のときの役割の文が compaction まで使われ続け、番頭の役割を直しても長いセッションに届かないため
       systemPrompt: { type: "preset", preset: "claude_code", append: this.deps.appendSystemPrompt, snapshot: false },
       abortController,
-      canUseTool: async (toolName, input, { signal }) => {
-        const outcome = await this.deps.askApproval({ id: crypto.randomUUID(), toolName, input }, signal, this.currentThreadId);
-        if (outcome.kind === "allow") return { behavior: "allow" };
-        return { behavior: "deny", message: denialMessage(outcome) };
-      },
+      canUseTool: (toolName, input) => this.deps.requestApproval(toolName, input),
     };
   }
 
@@ -173,7 +172,6 @@ export class MainSession {
       if (!(await this.refreshSandbox(run))) return;
       const next = this.queue.shift();
       if (next === undefined || run.closed) continue;
-      this.currentThreadId = next.threadId;
       this.deps.status?.inputSent();
       yield { type: "user", message: { role: "user", content: next.text }, parent_tool_use_id: null };
     }

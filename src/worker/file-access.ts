@@ -24,7 +24,14 @@ export type PermissionSettings = {
 /** セッションに渡す settings。権限の設定に、Bash の sandbox を使うときはその設定を添える（ADR-0021）。 */
 export type SessionSettings = PermissionSettings & { sandbox?: BashSandboxSettings };
 
-export type WorkerFileAccessOptions = { reposRoot: string; home: string };
+/** stateDir は banto の状態ファイル（approvals.json、worker-runs.json など）の置き場所 */
+export type WorkerFileAccessOptions = { reposRoot: string; home: string; stateDir: string };
+
+// 置き場所の直下だけ（`*`）にする理由: 番頭の作業ディレクトリと手代の worktree も置き場所の下にあり、`**` にするとそこまで拒んでしまうため。
+// Write も並べる理由: Edit のルールが Write の道具にも当たる版と当たらない版があっても、書き換えを確実に拒むため
+function stateFileRules(stateDir: string, tools: readonly string[]): string[] {
+  return tools.map((tool) => `${tool}(/${resolve(stateDir)}/*)`);
+}
 
 /**
  * 手代のファイルの道具の届く範囲（ADR-0019）。
@@ -35,6 +42,7 @@ export type WorkerFileAccessOptions = { reposRoot: string; home: string };
 export function workerPermissionSettings({
   reposRoot,
   home,
+  stateDir,
   bashSandboxed,
 }: WorkerFileAccessOptions & { bashSandboxed: boolean }): PermissionSettings {
   // skill と plugin の置き場所を読めるようにする理由: skill の本文が添えたファイルを Read で開くよう指示するため。
@@ -42,7 +50,8 @@ export function workerPermissionSettings({
   const readable = [resolve(reposRoot), join(resolve(home), ".claude", "skills"), join(resolve(home), ".claude", "plugins")];
   return {
     permissions: {
-      deny: SECRET_ENV_FILE_DENY_RULES,
+      // 状態ファイルを拒む理由: 承認の記録（approvals.json）を書き換えられると、主人が出していない許可を作れるため（ADR-0027）
+      deny: [...SECRET_ENV_FILE_DENY_RULES, ...stateFileRules(stateDir, ["Read", "Edit", "Write"])],
       // allow も付ける理由: blockReadsExemptPaths は読める場所を広げるだけで、その場所を名指すシェルのコマンドは
       // allow ルールが無いと尋ねる側に回り、主人のカードが増えるため
       allow: readable.map((path) => `Read(/${path}/**)`),
@@ -57,13 +66,15 @@ export function workerPermissionSettings({
 }
 
 /**
- * 番頭のファイルの道具の範囲。.env*.local を読ませないことだけを足す。
+ * 番頭のファイルの道具の範囲。.env*.local を読ませないことと、banto の状態ファイルを書き換えさせないことを足す。
  * 読む範囲を絞らない理由: 番頭は手代のブランチや PR を読んで確かめ、レビューするため。
  * 書き込みを絞らない理由: 番頭は役割の文で、画像の置き場のほかは何も書き換えない役と決めてあるため（ADR-0019、ADR-0023）。
  * 画像の置き場に Edit の allow を付けない理由: allow のルールはパスの名前で当たるので、置き場の中に symlink を置かれると、
  * その先（置き場の外）への書き込みまで主人に尋ねずに通しうるため。置き場は番頭の作業ディレクトリの下にあり、
  * auto の分類器が通すかどうかを決める。決めきれないときだけ主人のカードが出る
  */
-export function mainPermissionSettings(): PermissionSettings {
-  return { permissions: { deny: SECRET_ENV_FILE_DENY_RULES } };
+export function mainPermissionSettings({ stateDir }: { stateDir: string }): PermissionSettings {
+  // 状態ファイルの書き換えを拒む理由: 番頭は外から届く文を読むので、誘導されて承認の記録（approvals.json）を書き換え、
+  // 主人が出していない許可を作る経路にしないため（ADR-0027）。読むのは止めない（banto の様子を確かめるため）
+  return { permissions: { deny: [...SECRET_ENV_FILE_DENY_RULES, ...stateFileRules(stateDir, ["Edit", "Write"])] } };
 }

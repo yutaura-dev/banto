@@ -15,6 +15,12 @@ export type WorkerConfig = {
   maxConcurrency: number;
   /** 手代が最後に動いてから、worktree を片付けるまでの長さ（ADR-0015） */
   worktreeIdleMs: number;
+  /** 承認のカードの期限。許可の期限は別に決着から 30 分（ADR-0027） */
+  approvalTimeoutMs: number;
+  /** 決着していない承認のカードと許可と、届け終えていない決着の記録。再起動のあともボタンと許可と知らせを効かせるため（ADR-0027） */
+  approvalsPath: string;
+  /** banto の状態ファイルの置き場所。番頭と手代のファイルの道具から守る（ADR-0027） */
+  stateDir: string;
   sessionStorePath: string;
   worktreesRoot: string;
   main: { cwd: string; statePath: string };
@@ -58,6 +64,9 @@ const DEFAULT_MAX_CONCURRENCY = 3;
 // 3 日: PR のレビューが返るまでの数日は残したいが、片付けても作り直して続けられるので長くは要らない
 const DEFAULT_WORKTREE_IDLE_DAYS = 3;
 const DAY_MS = 24 * 60 * 60 * 1000;
+// 24 時間: 待っても番頭も手代の枠も塞がないので、主人が一晩離れても答えられる長さにする（ADR-0027）
+const DEFAULT_APPROVAL_TIMEOUT_MINUTES = 24 * 60;
+const MINUTE_MS = 60 * 1000;
 
 export function loadWorkerConfig(env: Env): WorkerConfig {
   const missing = REQUIRED_KEYS.filter((key) => !env[key]);
@@ -80,6 +89,9 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
     allowedOrgs: parseAllowedOrgs(required("BANTO_WORKER_ALLOWED_ORGS")),
     maxConcurrency: parseMaxConcurrency(env.BANTO_WORKER_MAX_CONCURRENCY),
     worktreeIdleMs: parseWorktreeIdleDays(env.BANTO_WORKER_WORKTREE_IDLE_DAYS) * DAY_MS,
+    approvalTimeoutMs: parseApprovalTimeoutMinutes(env.BANTO_APPROVAL_TIMEOUT_MINUTES) * MINUTE_MS,
+    approvalsPath: join(stateDir(env), "approvals.json"),
+    stateDir: stateDir(env),
     sessionStorePath: join(stateDir(env), "worker-sessions.json"),
     worktreesRoot: join(stateDir(env), "worktrees"),
     // 番頭の作業ディレクトリをリポジトリの外の動かない場所に置く理由: セッションの記録は作業ディレクトリごとに保存され、同じ場所でないと再開できないため
@@ -150,6 +162,13 @@ function parseWorktreeIdleDays(value: string | undefined): number {
   if (!value) return DEFAULT_WORKTREE_IDLE_DAYS;
   const parsed = Number(value);
   if (!Number.isFinite(parsed) || parsed <= 0) throw new Error(`BANTO_WORKER_WORKTREE_IDLE_DAYS must be a positive number: ${value}`);
+  return parsed;
+}
+
+function parseApprovalTimeoutMinutes(value: string | undefined): number {
+  if (!value) return DEFAULT_APPROVAL_TIMEOUT_MINUTES;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1) throw new Error(`BANTO_APPROVAL_TIMEOUT_MINUTES must be a positive integer: ${value}`);
   return parsed;
 }
 

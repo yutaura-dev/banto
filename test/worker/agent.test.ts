@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { createAgentRunner, type AgentQueryOptions, type AgentRunnerOptions, type RunHooks } from "../../src/worker/agent";
-import type { ApprovalOutcome } from "../../src/worker/approval";
+import { createAgentRunner, type AgentQueryOptions, type AgentRunnerOptions, type PermissionDecision, type RunHooks } from "../../src/worker/agent";
 import { workerSandboxSettings } from "../../src/worker/bash-sandbox";
 import { workerPermissionSettings } from "../../src/worker/file-access";
 import type { WorkerRun } from "../../src/worker/plan";
@@ -8,7 +7,7 @@ import type { WorkerEvent } from "../../src/worker/progress";
 import { MAIN_ANSWER_MARK, type QuestionOutcome, type QuestionRequest } from "../../src/worker/question";
 
 const ACCESS: Pick<AgentRunnerOptions, "fileAccess" | "tools"> = {
-  fileAccess: { reposRoot: "/home/someone/work", home: "/home/someone" },
+  fileAccess: { reposRoot: "/home/someone/work", home: "/home/someone", stateDir: "/home/someone/.local/state/banto" },
   tools: () => ({ mcpServers: {}, allowedTools: [] }),
 };
 
@@ -26,20 +25,23 @@ function fakeQuery(script: Script) {
   return { query, calls };
 }
 
-function recordingHooks(outcome: ApprovalOutcome = { kind: "allow", by: "owner-1" }, answer?: QuestionOutcome) {
+const UNROUTED_DENIAL = "回せなかった相談を断る文";
+
+function recordingHooks(decision: PermissionDecision = { behavior: "allow" }, answer?: QuestionOutcome) {
   const events: WorkerEvent[] = [];
   const approvals: { toolName: string; input: unknown }[] = [];
   const questions: QuestionRequest[] = [];
   const hooks: RunHooks = {
     onEvent: (event) => void events.push(event),
-    askApproval: async (request) => {
-      approvals.push({ toolName: request.toolName, input: request.input });
-      return outcome;
+    requestApproval: async (toolName, input) => {
+      approvals.push({ toolName, input });
+      return decision;
     },
     askQuestion: async (request) => {
       questions.push(request);
       return answer;
     },
+    unroutedQuestionDenial: UNROUTED_DENIAL,
   };
   return { hooks, events, approvals, questions };
 }
@@ -114,7 +116,7 @@ describe("createAgentRunner", () => {
 
     await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
 
-    expect(calls[0]?.options.settings).toEqual(workerPermissionSettings({ reposRoot: "/home/someone/work", home: "/home/someone", bashSandboxed: false }));
+    expect(calls[0]?.options.settings).toEqual(workerPermissionSettings({ reposRoot: "/home/someone/work", home: "/home/someone", stateDir: "/home/someone/.local/state/banto", bashSandboxed: false }));
   });
 
   it("Bash の sandbox を使わないときは、settings に sandbox を入れない", async () => {
@@ -151,7 +153,7 @@ describe("createAgentRunner", () => {
 
     expect(seen).toEqual([{ kind: "start", sessionId: "s-1", cwd: "/work" }]);
     expect(calls[0]?.options.settings).toEqual({
-      ...workerPermissionSettings({ reposRoot: "/home/someone/work", home: "/home/someone", bashSandboxed: true }),
+      ...workerPermissionSettings({ reposRoot: "/home/someone/work", home: "/home/someone", stateDir: "/home/someone/.local/state/banto", bashSandboxed: true }),
       sandbox,
     });
   });
@@ -266,14 +268,14 @@ describe("createAgentRunner", () => {
     expect(calls[0]?.options.env).toEqual({ HOME: "/home/someone", ANTHROPIC_MODEL: "m" });
   });
 
-  it("確認が要る操作は主人に尋ね、許可されたら進める", async () => {
+  it("確認が要る操作は承認の受付に回し、許可されていれば進める", async () => {
     const decisions: unknown[] = [];
     const { query } = fakeQuery(async function* (options) {
       yield INIT;
       decisions.push(await options.canUseTool("Write", { file_path: "a.txt" }, { signal: new AbortController().signal }));
       yield SUCCESS;
     });
-    const { hooks, approvals } = recordingHooks({ kind: "allow", by: "owner-1" });
+    const { hooks, approvals } = recordingHooks({ behavior: "allow" });
     const run = createAgentRunner({ ...ACCESS, env: {}, query });
 
     await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "書いて", hooks);
@@ -282,20 +284,18 @@ describe("createAgentRunner", () => {
     expect(decisions).toEqual([{ behavior: "allow" }]);
   });
 
-  it("拒否されたか期限が切れた操作は進めない", async () => {
-    for (const outcome of [{ kind: "deny", by: "owner-1" }, { kind: "expired" }] as const) {
-      const decisions: { behavior?: string }[] = [];
-      const { query } = fakeQuery(async function* (options) {
-        yield INIT;
-        decisions.push(await options.canUseTool("Bash", { command: "rm -rf x" }, { signal: new AbortController().signal }));
-        yield SUCCESS;
-      });
-      const run = createAgentRunner({ ...ACCESS, env: {}, query });
+  it("承認の受付が断ったら、その理由のまま進めない", async () => {
+    const decisions: unknown[] = [];
+    const { query } = fakeQuery(async function* (options) {
+      yield INIT;
+      decisions.push(await options.canUseTool("Bash", { command: "rm -rf x" }, { signal: new AbortController().signal }));
+      yield SUCCESS;
+    });
+    const run = createAgentRunner({ ...ACCESS, env: {}, query });
 
-      await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "消して", recordingHooks(outcome).hooks);
+    await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "消して", recordingHooks({ behavior: "deny", message: "主人に承認を求めました" }).hooks);
 
-      expect(decisions[0]?.behavior).toBe("deny");
-    }
+    expect(decisions).toEqual([{ behavior: "deny", message: "主人に承認を求めました" }]);
   });
 
   describe("相談（AskUserQuestion）", () => {
@@ -319,32 +319,34 @@ describe("createAgentRunner", () => {
       }
     });
 
-    it("相談を回す先が無いときは、これまでどおり承認として尋ねる", async () => {
-      const { hooks, approvals } = recordingHooks({ kind: "allow", by: "owner-1" }, undefined);
+    it("相談を回す先が無いときは、承認のカードにせず、run ごとに決めた文で断る", async () => {
+      const { hooks, approvals } = recordingHooks({ behavior: "allow" }, undefined);
 
       const decision = await askUserQuestion(hooks);
 
-      expect(approvals).toEqual([{ toolName: "AskUserQuestion", input: QUESTION_INPUT }]);
-      expect(decision).toEqual({ behavior: "allow" });
+      expect(approvals).toEqual([]);
+      expect(decision).toEqual({ behavior: "deny", message: UNROUTED_DENIAL });
     });
 
-    it("質問の数や文の長さが上限を超える相談は回さず、承認として尋ねる", async () => {
+    it("質問の数や文の長さが上限を超える相談は回さず、カードにもせずに断る", async () => {
       const { hooks, approvals, questions } = recordingHooks(undefined, { kind: "answered", answers: {} });
       const tooLong = { questions: [{ ...QUESTION_INPUT.questions[0], question: "あ".repeat(501) }] };
 
-      await askUserQuestion(hooks, tooLong);
+      const decision = await askUserQuestion(hooks, tooLong);
 
       expect(questions).toEqual([]);
-      expect(approvals).toHaveLength(1);
+      expect(approvals).toEqual([]);
+      expect(decision).toEqual({ behavior: "deny", message: UNROUTED_DENIAL });
     });
 
-    it("質問の形が読めないときは相談として回さず、承認として尋ねる", async () => {
+    it("質問の形が読めないときは相談として回さず、カードにもせずに断る", async () => {
       const { hooks, approvals, questions } = recordingHooks(undefined, { kind: "answered", answers: {} });
 
-      await askUserQuestion(hooks, { questions: "どうしますか" });
+      const decision = await askUserQuestion(hooks, { questions: "どうしますか" });
 
       expect(questions).toEqual([]);
-      expect(approvals).toHaveLength(1);
+      expect(approvals).toEqual([]);
+      expect(decision).toEqual({ behavior: "deny", message: UNROUTED_DENIAL });
     });
   });
 

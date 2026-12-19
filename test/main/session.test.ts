@@ -1,5 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import type { ApprovalOutcome } from "../../src/worker/approval";
 import { mainSandboxSettings } from "../../src/worker/bash-sandbox";
 import { mainPermissionSettings } from "../../src/worker/file-access";
 import { MainSession, type MainQueryOptions, type MainSessionDeps } from "../../src/main/session";
@@ -29,19 +28,20 @@ function fakeQuery(behavior: (turn: Turn) => Promise<unknown[]> = async () => [{
 
 function setup(query: MainSessionDeps["query"], sessionId?: string, status?: MainSessionDeps["status"]) {
   const saved: string[] = [];
-  const approvals: { toolName: string; threadId: string | undefined }[] = [];
+  const approvals: { toolName: string; input: Record<string, unknown> }[] = [];
   const session = new MainSession({
     query,
     env: { HOME: "/home/someone", ANTHROPIC_API_KEY: "secret" },
     cwd: "/state/main",
+    stateDir: "/state",
     state: { sessionId, saveSessionId: async (id) => void saved.push(id) },
     newSessionId: () => "session-new",
     mcpServers: { banto: { type: "sdk" } },
     allowedTools: ["mcp__banto__reply"],
     appendSystemPrompt: "あなたは番頭です",
-    askApproval: async (request, _signal, threadId): Promise<ApprovalOutcome> => {
-      approvals.push({ toolName: request.toolName, threadId });
-      return { kind: "allow", by: "owner-1" };
+    requestApproval: async (toolName, input) => {
+      approvals.push({ toolName, input });
+      return { behavior: "deny", message: "主人に承認を求めました" };
     },
     status,
   });
@@ -110,7 +110,7 @@ describe("MainSession", () => {
     expect(calls[0]?.cwd).toBe("/state/main");
     expect(calls[0]?.permissionMode).toBe("auto");
     expect(calls[0]?.settingSources).toEqual(["user", "project"]);
-    expect(calls[0]?.settings).toEqual(mainPermissionSettings());
+    expect(calls[0]?.settings).toEqual(mainPermissionSettings({ stateDir: "/state" }));
     expect(calls[0]?.mcpServers).toEqual({ banto: { type: "sdk" } });
     expect(calls[0]?.allowedTools).toEqual(["mcp__banto__reply"]);
     expect(calls[0]?.systemPrompt).toEqual({ type: "preset", preset: "claude_code", append: "あなたは番頭です", snapshot: false });
@@ -118,7 +118,7 @@ describe("MainSession", () => {
     expect(calls[0]?.env.HOME).toBe("/home/someone");
   });
 
-  it("確認が要る操作では、いま扱っている投稿のスレッドで主人の承認を求める", async () => {
+  it("確認が要る操作は承認の受付に回し、その判断を待たずにそのまま返す", async () => {
     const decisions: unknown[] = [];
     const { query } = fakeQuery(async ({ options }) => {
       decisions.push(await options.canUseTool("Bash", { command: "ls" }, { signal: new AbortController().signal }));
@@ -132,8 +132,8 @@ describe("MainSession", () => {
     session.stop();
     await running;
 
-    expect(approvals).toEqual([{ toolName: "Bash", threadId: "thread-7" }]);
-    expect(decisions).toEqual([{ behavior: "allow" }]);
+    expect(approvals).toEqual([{ toolName: "Bash", input: { command: "ls" } }]);
+    expect(decisions).toEqual([{ behavior: "deny", message: "主人に承認を求めました" }]);
   });
 
   it("サブスクリプションのログイン以外で動き始めたら、止めて再起動させない", async () => {
@@ -289,12 +289,13 @@ describe("MainSession", () => {
         query,
         env: {},
         cwd: "/state/main",
+        stateDir: "/state",
         state: { sessionId: undefined, saveSessionId: async () => {} },
         newSessionId: () => "session-new",
         mcpServers: {},
         allowedTools: [],
         appendSystemPrompt: "あなたは番頭です",
-        askApproval: async (): Promise<ApprovalOutcome> => ({ kind: "allow", by: "owner-1" }),
+        requestApproval: async () => ({ behavior: "allow" }),
         sandbox,
       });
     }
@@ -308,7 +309,7 @@ describe("MainSession", () => {
       session.stop();
       await running;
 
-      expect(calls[0]?.settings).toEqual({ ...mainPermissionSettings(), sandbox: sandboxFor("/a/.env.local") });
+      expect(calls[0]?.settings).toEqual({ ...mainPermissionSettings({ stateDir: "/state" }), sandbox: sandboxFor("/a/.env.local") });
     });
 
     it("投稿を渡す前に sandbox の設定を組み立て直して差し替え、あとからできた .env*.local も隠す", async () => {

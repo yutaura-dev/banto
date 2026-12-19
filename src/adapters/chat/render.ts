@@ -1,11 +1,13 @@
 import { Actions, Button, Card, CardText, type CardElement } from "chat";
 import type { ApprovalRequest } from "../../worker/agent";
-import type { ApprovalOutcome } from "../../worker/approval";
+import { GRANT_TTL_MS, type ApprovalOutcome } from "../../worker/approval-desk";
 
 export const APPROVE_ACTION_ID = "banto-approve";
 export const DENY_ACTION_ID = "banto-deny";
 
 const INPUT_PREVIEW_LIMIT = 1500;
+
+export const RUNS_ONCE_AS_SHOWN = `承認すると、この内容がそのまま 1 回だけ実行されます（許可は ${GRANT_TTL_MS / 60_000} 分で切れます）`;
 
 export function describeOutcome(outcome: ApprovalOutcome): string {
   switch (outcome.kind) {
@@ -15,8 +17,6 @@ export function describeOutcome(outcome: ApprovalOutcome): string {
       return "❌ 主人が拒否しました";
     case "expired":
       return "⌛ 判断がないまま期限が切れました（実行していません）";
-    case "cancelled":
-      return "🔁 banto の再起動のため取り消しました（実行していません）";
   }
 }
 
@@ -27,8 +27,10 @@ export function approvalCard(request: ApprovalRequest, ownerId: string): CardEle
       // カードそのものでメンションする理由: 通知からカードへ直接飛べるようにするため。別の投稿でリンクを渡すと、iPhone ではスレッドの先頭で開いてしまう
       CardText(`<@${ownerId}>`),
       CardText(inputPreview(request)),
+      // 書く理由: 許可が「この道具をしばらく使ってよい」ではなく、見えている中身の 1 回だけに効くことを、押す前に分かるようにするため（ADR-0027）
+      CardText(RUNS_ONCE_AS_SHOWN),
       Actions([
-        // visibleTo は見た目を絞るだけで、押せる人の判定は ApprovalBook が持つ
+        // visibleTo は見た目を絞るだけで、押せる人の判定は ApprovalDesk が持つ
         Button({ id: APPROVE_ACTION_ID, label: "許可", style: "primary", value: request.id, visibleTo: [ownerId] }),
         Button({ id: DENY_ACTION_ID, label: "拒否", style: "danger", value: request.id, visibleTo: [ownerId] }),
       ]),

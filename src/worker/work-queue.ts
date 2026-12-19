@@ -18,7 +18,7 @@ export class WorkQueue {
     return result;
   }
 
-  /** そのキーの仕事が動いているか、順番を待っているか。承認や相談を待つ手代も、仕事の中で待つので busy になる。 */
+  /** そのキーの仕事が動いているか、順番を待っているか。相談を待つ手代は、仕事の中で待つので busy になる。承認は待たずに run を終えるので、承認待ちだけの手代は busy ではない（ADR-0027）。 */
   isBusy(key: string): boolean {
     return this.tails.has(key);
   }

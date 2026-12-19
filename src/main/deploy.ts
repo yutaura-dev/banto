@@ -1,4 +1,5 @@
-import { denialMessage, type ApprovalOutcome } from "../worker/approval";
+import { pendingDenial, type RequestResult } from "../worker/approval-desk";
+import { retryWithSameShaFollowUp } from "./approval-result";
 import type { ToolResult } from "./tools";
 
 export type DeployDeps = {
@@ -13,8 +14,11 @@ export type DeployDeps = {
     /** sha の中身に入れ替え、入れ替えたファイルを返す */
     install: (sha: string) => Promise<readonly string[]>;
   };
-  /** 主人に #main のカードで、この sha を入れてよいか尋ねる。監督役が変わるなら、そのファイルもカードに書く */
-  askOwner: (sha: string, supervisorChanges: readonly string[]) => Promise<ApprovalOutcome>;
+  /**
+   * 主人の許可を求める。待たずに返し、同じカードの入力への許可があれば granted、無ければ #main にカードを出す（ADR-0027）。
+   * 入力は deployCardInput で、監督役が変わるならそのファイルもカードに書く
+   */
+  requestApproval: (cardInput: Record<string, unknown>) => Promise<RequestResult>;
 };
 
 const FULL_SHA = /^[0-9a-f]{40}$/;
@@ -26,8 +30,11 @@ const FULL_SHA = /^[0-9a-f]{40}$/;
  *
  * 監督役が変わる sha では、同じカードで監督役の入れ替えも尋ねる（ADR-0017）。監督役は banto が壊れても
  * 外から巻き戻す安全網なので、主人がカードで変わるファイルを見て許したときだけ入れ替える
+ *
+ * 主人の答えは待たない（ADR-0027）。許可が届いたら番頭が同じ sha で呼び直し、そのときに main の先頭と監督役の変わり方を
+ * 確かめ直してから許可と突き合わせる。承認を待つあいだに main が進んでも、古い sha を入れないため
  */
-export function createDeployHandler({ mainHead, startDeploy, supervisor, askOwner }: DeployDeps) {
+export function createDeployHandler({ mainHead, startDeploy, supervisor, requestApproval }: DeployDeps) {
   return async ({ sha }: { sha: string }): Promise<ToolResult> => {
     if (!FULL_SHA.test(sha)) return failure(`sha は 40 桁の 16 進数で指定してください: ${sha}`);
     // 先頭に限る理由: 主人が承認したのは「いまの main を入れる」ことで、古いコミットへの巻き戻しや、main に無いコミットを入れる道にしないため
@@ -40,8 +47,8 @@ export function createDeployHandler({ mainHead, startDeploy, supervisor, askOwne
     } catch (error) {
       return failure(`監督役が変わるかを確かめられなかったので、デプロイしませんでした: ${errorText(error)}`);
     }
-    const outcome = await askOwner(sha, supervisorChanges);
-    if (outcome.kind !== "allow") return failure(denialMessage(outcome));
+    const approval = await requestApproval(deployCardInput(sha, supervisorChanges));
+    if (approval.kind !== "granted") return failure(pendingDenial(approval, retryWithSameShaFollowUp("deploy")));
     let replaced: readonly string[] = [];
     if (supervisorChanges.length > 0) {
       try {

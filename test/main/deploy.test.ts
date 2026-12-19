@@ -1,22 +1,23 @@
 import { describe, expect, it } from "bun:test";
 import { createDeployHandler, deployCardInput } from "../../src/main/deploy";
-import type { ApprovalOutcome } from "../../src/worker/approval";
+import type { RequestResult } from "../../src/worker/approval-desk";
 
 const HEAD = "a".repeat(40);
 
 type SetupOptions = {
   head?: string;
-  outcome?: ApprovalOutcome;
+  result?: RequestResult;
   supervisorChanges?: string[] | Error;
   installFails?: boolean;
 };
 
-function setup({ head = HEAD, outcome = { kind: "allow", by: "owner-1" }, supervisorChanges = [], installFails = false }: SetupOptions = {}) {
+function setup({ head = HEAD, result = { kind: "granted", id: "a-1" }, supervisorChanges = [], installFails = false }: SetupOptions = {}) {
   const events: string[] = [];
   const started: string[] = [];
-  const asked: { sha: string; supervisorChanges: readonly string[] }[] = [];
+  const asked: Record<string, unknown>[] = [];
+  const state = { head, result };
   const deploy = createDeployHandler({
-    mainHead: async () => head,
+    mainHead: async () => state.head,
     startDeploy: async (sha) => {
       events.push("start");
       started.push(sha);
@@ -32,23 +33,49 @@ function setup({ head = HEAD, outcome = { kind: "allow", by: "owner-1" }, superv
         return supervisorChanges instanceof Error ? [] : supervisorChanges;
       },
     },
-    askOwner: async (sha, supervisorChanges) => {
-      asked.push({ sha, supervisorChanges });
-      return outcome;
+    requestApproval: async (input) => {
+      asked.push(input);
+      return state.result;
     },
   });
-  return { deploy, started, asked, events };
+  return { deploy, started, asked, events, state };
 }
 
 describe("createDeployHandler", () => {
-  it("origin/main の先頭の sha で、主人が許可したら、監督役にデプロイを頼む", async () => {
+  it("origin/main の先頭の sha で、主人の許可があれば、監督役にデプロイを頼む", async () => {
     const { deploy, started, asked } = setup();
 
     const result = await deploy({ sha: HEAD });
 
-    expect(asked).toEqual([{ sha: HEAD, supervisorChanges: [] }]);
+    expect(asked).toEqual([{ sha: HEAD }]);
     expect(started).toEqual([HEAD]);
     expect(result.isError).toBeUndefined();
+  });
+
+  it("許可が無ければ、待たずにカードを出したことと、許可が届いたら同じ sha で呼び直すことを返し、デプロイしない", async () => {
+    const { deploy, started } = setup({ result: { kind: "asked", id: "a-1" } });
+
+    const result = await deploy({ sha: HEAD });
+
+    expect(started).toEqual([]);
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.content)).toContain("主人に承認を求めました");
+    expect(JSON.stringify(result.content)).toContain("<approval-result>");
+    expect(JSON.stringify(result.content)).toContain("同じ sha");
+  });
+
+  it("許可のあとに呼び直したとき、main の先頭が動いていれば、許可を使わずに断る", async () => {
+    const { deploy, started, asked, state } = setup({ result: { kind: "asked", id: "a-1" } });
+    await deploy({ sha: HEAD });
+    state.head = "b".repeat(40);
+    state.result = { kind: "granted", id: "a-1" };
+
+    const result = await deploy({ sha: HEAD });
+
+    expect(asked).toHaveLength(1);
+    expect(started).toEqual([]);
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.content)).toContain("b".repeat(40));
   });
 
   it("監督役が変わらないなら、監督役を入れ替えずにデプロイを頼む", async () => {
@@ -64,13 +91,13 @@ describe("createDeployHandler", () => {
 
     const result = await deploy({ sha: HEAD });
 
-    expect(asked).toEqual([{ sha: HEAD, supervisorChanges: ["deploy/banto-deploy"] }]);
+    expect(asked).toEqual([deployCardInput(HEAD, ["deploy/banto-deploy"])]);
     expect(events).toEqual(["install", "start"]);
     expect(JSON.stringify(result.content)).toContain("deploy/banto-deploy");
   });
 
-  it("監督役が変わっても、主人が断ったら入れ替えもデプロイもしない", async () => {
-    const { deploy, events } = setup({ supervisorChanges: ["deploy/banto-deploy"], outcome: { kind: "deny", by: "owner-1" } });
+  it("監督役が変わっても、許可が無ければ入れ替えもデプロイもしない", async () => {
+    const { deploy, events } = setup({ supervisorChanges: ["deploy/banto-deploy"], result: { kind: "asked", id: "a-1" } });
 
     await deploy({ sha: HEAD });
 
@@ -106,14 +133,14 @@ describe("createDeployHandler", () => {
     expect(JSON.stringify(result.content)).toContain("<deploy-report>");
   });
 
-  it("主人が断ったら、デプロイせずに断られたことを返す", async () => {
-    const { deploy, started } = setup({ outcome: { kind: "deny", by: "owner-1" } });
+  it("承認待ちが上限に達していてカードを出せなかったら、デプロイせずに理由を返す", async () => {
+    const { deploy, started } = setup({ result: { kind: "too-many", limit: 20 } });
 
     const result = await deploy({ sha: HEAD });
 
     expect(started).toEqual([]);
     expect(result.isError).toBe(true);
-    expect(JSON.stringify(result.content)).toContain("主人が拒否しました");
+    expect(JSON.stringify(result.content)).toContain("20 件");
   });
 
   it("origin/main の先頭と違う sha は、主人に尋ねずにエラーとして返す", async () => {
