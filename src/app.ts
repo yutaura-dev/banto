@@ -61,6 +61,7 @@ import { REVIEWER_PLUGIN_NAME } from "./worker/reviewer-guard";
 import { WorkerRouter, type RecoveredRun } from "./worker/router";
 import { backfillDelegatedRuns } from "./worker/backfill";
 import { FileRunJournal } from "./worker/run-journal";
+import type { MainStateLocations } from "./worker/file-access";
 import { FileSessionStore, sessionStoreCorruptionNotice, type SessionStoreCorruption } from "./worker/session-store";
 import { WorkQueue } from "./worker/work-queue";
 import { WorkspacePreparer } from "./worker/workspace";
@@ -93,6 +94,36 @@ if (config.bashSandbox !== undefined) {
   const missing = missingSandboxCommands((name) => Bun.which(name));
   if (missing.length > 0) throw new Error(sandboxUnavailableMessage(missing));
 }
+/**
+ * 番頭に書き換えさせない banto の置き場所（ADR-0028）。
+ * XDG の値と、unit が使う %h 決め打ちの場所の両方を並べる理由: XDG_* を既定以外にすると、unit が実際に使う場所とずれるため
+ */
+function mainStateLocations(): MainStateLocations {
+  const home = homedir();
+  const env = process.env;
+  const userUnitDirs = (root: string) => [join(root, "systemd", "user"), join(root, "systemd", "user.control")];
+  return {
+    stateDir: dirname(config.sessionStorePath),
+    supervisorDir: config.supervisor.dir,
+    installDir: dirname(config.supervisor.dir),
+    // unitsDir は <XDG_CONFIG_HOME>/systemd/user。env ファイルは unit と同じく <XDG_CONFIG_HOME>/banto/env
+    configDir: join(dirname(dirname(config.supervisor.unitsDir)), "banto"),
+    unitsDirs: [
+      ...userUnitDirs(dirname(dirname(config.supervisor.unitsDir))),
+      ...userUnitDirs(join(home, ".config")),
+      join(env.XDG_DATA_HOME || join(home, ".local", "share"), "systemd", "user"),
+      join(home, ".local", "share", "systemd", "user"),
+      ...(env.XDG_RUNTIME_DIR ? userUnitDirs(env.XDG_RUNTIME_DIR) : []),
+      // ユーザーマネージャ全体の環境。unit の環境を変えられるため
+      join(dirname(dirname(config.supervisor.unitsDir)), "environment.d"),
+      join(home, ".config", "environment.d"),
+      // unit が %h で決め打ちしている env ファイルと bun の置き場
+      join(home, ".config", "banto"),
+      join(home, ".local", "state", "banto", "tools"),
+    ],
+  };
+}
+
 // 退避したことを覚える理由: 起動は正常に見えるので、番頭が動き出したあとに知らせ、主人が気づけるようにするため
 let sessionStoreCorruption: SessionStoreCorruption | undefined;
 const sessions = await FileSessionStore.open(config.sessionStorePath, {
@@ -466,14 +497,8 @@ const mainSession = new MainSession({
   query: query as unknown as MainQuery,
   env: process.env,
   cwd: config.main.cwd,
-  stateLocations: {
-    stateDir: dirname(config.sessionStorePath),
-    supervisorDir: config.supervisor.dir,
-    installDir: dirname(config.supervisor.dir),
-    // unitsDir は <XDG_CONFIG_HOME>/systemd/user。env ファイルは unit と同じく <XDG_CONFIG_HOME>/banto/env
-    configDir: join(dirname(dirname(config.supervisor.unitsDir)), "banto"),
-    unitsDirs: [config.supervisor.unitsDir, `${config.supervisor.unitsDir}.control`, join(homedir(), ".local", "share", "systemd", "user")],
-  },
+  stateLocations: mainStateLocations(),
+
   state: { sessionId: mainState.sessionId, saveSessionId: (sessionId) => mainState.saveSessionId(sessionId) },
   newSessionId: () => crypto.randomUUID(),
   mcpServers: { banto: bantoTools },

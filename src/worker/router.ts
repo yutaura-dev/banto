@@ -220,6 +220,9 @@ export class WorkerRouter {
       reply.push({ kind: "text", text: RESTARTING });
       return reply.finish();
     }
+    // 引き取ったことをキューに積む前に覚える理由: 先に積まれた再開や continue が、この返信より先に動いても、
+    // 主人が引き取ったスレッドとして番頭の文を渡し直さないため。メモリの印は同期で外れる
+    if (!message.startsThread && this.deps.sessions.get(message.threadId) !== undefined) this.record(this.deps.sessions.forgetDelegated(message.threadId));
     // 始めるか続けるかをキューの中で決める理由: worktree を用意している間に届いた返信も、
     // 対応を保存したあとに同じスレッドの続きとして扱えるようにするため
     await this.deps.queue.run(message.threadId, async () => {

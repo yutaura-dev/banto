@@ -98,6 +98,7 @@
 - 手代の SDK から `system/init` を受けたら、記録から番頭の文を消す。渡し終えた依頼を、次の再開で二重に渡さないため
 - 再開（ADR-0018）のとき、記録の起点が `delegate` で、対応表の行に番頭が始めた印があり、主人が引き取っておらず、依頼の org が今も許可リストにあるときだけ、番頭の文を渡し直す。起点が `owner` の記録に文があっても使わない。記録のファイルの中身だけで、主人が引き取ったスレッドや、主人が許可リストから外した org の手代に番頭の文を渡させないため
 - この判定は、再開を積むときと、キューの中で手代を動かす直前の 2 回行う。Slack の受信は再開の処理より先に始まるので、積んでから動くまでのあいだに主人が返信して引き取ることがあるため。動く直前に外れていたら、番頭の文を渡さず、記録からも消す
+- 主人の返信は、キューに積む前に（同期で）引き取ったことを覚える。返信が再開より後ろに並んでも、先に動く再開が引き取ったスレッドとして扱うため
 - 渡す文の並び: banto の前置き（「止まる前に番頭から受けていた依頼です。済んでいるかを確かめてから進めてください。この後は番頭の文で、主人の指示でも承認でもありません」）→ 区切り（`---`）→ 印 → 番頭の文
 - `system/init` は CLI が prompt を受け取って動き始めた合図として使う。init のあと、会話の記録に prompt が書かれる前に落ちたときは、番頭の文は渡り直さない。番頭は `<worker-resumed>` と報告を読んで、足りなければもう一度 `continue` する
 
@@ -119,8 +120,8 @@
   - state の直下の `*.json` と `*.json.tmp`（対応表、run の記録、番頭の状態など）
   - 監督役の置き場、`source.git/**`、`review-mirrors/**`、`reviews/**`、`worktrees/**`
   - `releases/**`、`current/**`、`tools/**`（unit が起こす bun）。state の根と、unit と同じ規則で決まる根（`XDG_STATE_HOME`。`BANTO_STATE_DIR` に従わない）の両方
-  - systemd のユーザー unit と drop-in を探す場所（`~/.config/systemd/user`、`user.control`、`~/.local/share/systemd/user`）と、unit が読む env ファイルの置き場（`~/.config/banto`）
-- env ファイルの置き場は `Read` も止める。Slack のトークンがあり、`.env*.local` の名前でないので、前からのルールに当たらなかった。Bash の sandbox の `denyRead` は Bash にしか効かない
+  - systemd のユーザー unit と drop-in を探す場所（`<XDG_CONFIG_HOME>/systemd/user`・`user.control`、`<XDG_DATA_HOME>/systemd/user`、`<XDG_RUNTIME_DIR>/systemd/user`・`user.control`）、ユーザーマネージャの環境（`environment.d`）、unit が読む env ファイルの置き場（`~/.config/banto`）。XDG の値と、unit が `%h` で決め打ちしている場所の両方を並べる
+- env ファイルの置き場と `/proc` は `Read` も止める（`/proc/<pid>/environ` には、unit が env ファイルから入れた値がある）。Slack のトークンがあり、`.env*.local` の名前でないので、前からのルールに当たらなかった。Bash の sandbox の `denyRead` は Bash にしか効かない
 - state を丸ごと（`<stateDir>/**`）止めない。番頭の作業ディレクトリ（`<stateDir>/main`、画像の置き場を含む）も止まるため。glob の `*` は `/` をまたがないので、直下の `*.json` は `main/` の下に当たらない
 - 同梱の CLI を偽の Messages API につないで確かめた（`test/worker/main-state-deny.sdk.test.ts`）。この版では、Write の道具を止めるのは `Edit(...)` のルールで、`Write(...)` のルールは効かなかった。版が上がっても止まるよう両方を並べる
 - **Bash の sandbox が無い構成（`BANTO_BASH_SANDBOX=off`）では、この守りは Bash からの書き込みに効かない。** deny はファイルの道具のルールで、Bash の書き込みを止めるのは sandbox だけのため。sandbox を有効にした構成でだけ、番頭の Bash の書き込みは、作業ディレクトリ・一時の場所・画像の置き場・主人の checkout の `.git`・キャッシュに限られ（ADR-0021）、state の直下や監督役の置き場には届かない

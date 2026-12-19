@@ -60,7 +60,7 @@ export function workerPermissionSettings({
  * 番頭に書き換えさせない banto の置き場所。
  * stateDir は banto が状態ファイルを置く根（BANTO_STATE_DIR に従う）、supervisorDir は監督役の置き場所（ADR-0017）、
  * installDir は unit が bun とリリースを起こす根（unit と install.sh と同じく XDG_STATE_HOME から決まり、BANTO_STATE_DIR に従わない）、
- * configDir は unit が読む env ファイルの置き場所、unitsDirs は systemd のユーザー unit と drop-in を探す場所
+ * configDir は unit が読む env ファイルの置き場所、unitsDirs は systemd のユーザー unit・drop-in・ユーザーマネージャの環境を探す場所
  */
 export type MainStateLocations = { stateDir: string; supervisorDir: string; installDir: string; configDir: string; unitsDirs: string[] };
 
@@ -76,7 +76,8 @@ export function mainPermissionSettings(locations: MainStateLocations): Permissio
   // env ファイルの置き場を読ませない理由: Slack のトークンがあり、.env*.local の名前でないので既存のルールに当たらないため。
   // Bash の sandbox の denyRead は Bash にしか効かず、Read の道具は権限のルールで決まる
   const secretConfig = `Read(/${resolve(locations.configDir)}/**)`;
-  return { permissions: { deny: [...SECRET_ENV_FILE_DENY_RULES, secretConfig, ...stateWriteDenyRules(locations)] } };
+  // /proc を読ませない理由: banto 本体の /proc/<pid>/environ に、unit が env ファイルから入れたトークンがあるため
+  return { permissions: { deny: [...SECRET_ENV_FILE_DENY_RULES, secretConfig, "Read(//proc/**)", ...stateWriteDenyRules(locations)] } };
 }
 
 /**

@@ -120,6 +120,10 @@ describe("mainPermissionSettings", () => {
     }
   });
 
+  it("プロセスの環境（/proc）を Read で読ませない", () => {
+    expect(settings.permissions.deny).toContain("Read(//proc/**)");
+  });
+
   it("banto の env ファイルの置き場を、読ませも書き換えさせもしない", () => {
     expect(settings.permissions.deny).toContain("Read(//home/someone/.config/banto/**)");
     expect(settings.permissions.deny).toContain("Edit(//home/someone/.config/banto/**)");

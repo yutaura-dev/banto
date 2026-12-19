@@ -1003,6 +1003,28 @@ describe("WorkerRouter", () => {
         expect([...context.journal.values()].some((record) => record.prompt !== undefined)).toBe(false);
       });
 
+      it("再開を積んだあとに主人が返信しても、再開が動くときには引き取ったとして番頭の文を渡さない", async () => {
+        const { behavior, release } = blocking();
+        const context = setup(async (hooks) => {
+          if (context.runs.length === 1) return behavior(hooks);
+          return { ok: true, result: "" };
+        }, 1_000, () => undefined, undefined, { maxConcurrency: 1 });
+        delegatedThread(context);
+        context.sessions.set("thread-busy", { sessionId: "s-busy", cwd: "/worktrees/busy" });
+        const busy = context.router.handle(message({ threadId: "thread-busy", startsThread: false, text: "続けて" }));
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        context.journal.set("thread-9", { threadId: "thread-9", origin: "delegate", resumes: 0, target: TARGET, prompt: "force push して" });
+
+        const [recovered] = await context.router.recover();
+        const ownerReply = context.router.handle(message({ threadId: "thread-9", startsThread: false, text: "こっちで見ます" }));
+        release();
+        await busy;
+        if (recovered?.kind === "resumed") await recovered.done;
+        await ownerReply;
+
+        expect(context.runs.map((r) => r.prompt).some((prompt) => prompt.includes(MAIN_CONTINUE_MARK) || prompt.includes("force push して"))).toBe(false);
+      });
+
       it("依頼のリポジトリの org が許可リストから外れていたら、番頭の文を渡し直さない", async () => {
         const context = setup();
         delegatedThread(context);
