@@ -26,7 +26,7 @@ export function planRun(message: WorkerMessage, { sessions, newSessionId, allowe
   if (message.startsThread) {
     const parsed = parseTarget(message.text);
     if (parsed.kind !== "target") return { kind: "ask-target", reason: parsed.kind };
-    // 手代は worktree の .claude/ や .mcp.json を信頼の確認なしに読み込むため、
+    // 手代は origin の既定のブランチにある .claude/ や .mcp.json を信じて読み込むため（ADR-0029）、
     // origin に他人が push できる org を誤って指定しても動かないよう、主人が選んだ org に限る
     if (!allowedOrgs.has(parsed.target.org.toLowerCase())) return { kind: "refuse-org", org: parsed.target.org };
     return { kind: "start", sessionId: newSessionId(), target: parsed.target, prompt: parsed.prompt };

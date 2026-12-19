@@ -257,3 +257,13 @@ describe("WorkspacePreparer.checkoutOf", () => {
     expect(preparer.checkoutOf(join(root, "elsewhere"))).toBeUndefined();
   });
 });
+
+describe("WorkspacePreparer.locate", () => {
+  it("worktree の場所から、依頼のリポジトリの org と repo を引く", () => {
+    const location = preparer.locate(join(root, "worktrees", "some-org", "some-repo", "thread-1"));
+
+    expect(location?.org).toBe("some-org");
+    expect(location?.repo).toBe("some-repo");
+    expect(location?.id).toBe("thread-1");
+  });
+});

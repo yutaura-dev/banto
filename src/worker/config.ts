@@ -26,6 +26,11 @@ export type WorkerConfig = {
    * reviewsRoot と分ける理由: reviewsRoot は起動のたびに中身をすべて消すが、bare clone は取り直しを減らすために残すため
    */
   reviewMirrorsRoot: string;
+  /**
+   * 手代のプロジェクト設定と比べる、既定のブランチを取る banto 専用の bare clone を置く場所（ADR-0029）。手代の sandbox から書けない state の下。
+   * reviewMirrorsRoot と分ける理由: こちらは履歴も中身も取らない浅い clone で、レビューの材料の取得（履歴と中身が要る）と混ぜられないため
+   */
+  configMirrorsRoot: string;
   main: { cwd: string; statePath: string };
   /** 起動して接続できたことを監督役に知らせるファイル（ADR-0009） */
   readyPath: string;
@@ -94,6 +99,7 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
     worktreesRoot: join(stateDir(env), "worktrees"),
     reviewsRoot: join(stateDir(env), "reviews"),
     reviewMirrorsRoot: join(stateDir(env), "review-mirrors"),
+    configMirrorsRoot: join(stateDir(env), "config-mirrors"),
     // 番頭の作業ディレクトリをリポジトリの外の動かない場所に置く理由: セッションの記録は作業ディレクトリごとに保存され、同じ場所でないと再開できないため
     main: { cwd: join(stateDir(env), "main"), statePath: join(stateDir(env), "main-state.json") },
     readyPath: join(stateDir(env), "ready.json"),

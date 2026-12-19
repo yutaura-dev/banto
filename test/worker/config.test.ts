@@ -32,6 +32,7 @@ describe("loadWorkerConfig", () => {
       worktreesRoot: "/home/someone/.local/state/banto/worktrees",
       reviewsRoot: "/home/someone/.local/state/banto/reviews",
       reviewMirrorsRoot: "/home/someone/.local/state/banto/review-mirrors",
+      configMirrorsRoot: "/home/someone/.local/state/banto/config-mirrors",
       main: {
         cwd: "/home/someone/.local/state/banto/main",
         statePath: "/home/someone/.local/state/banto/main-state.json",

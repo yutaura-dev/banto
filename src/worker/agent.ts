@@ -4,6 +4,7 @@ import { workerEnv } from "./env";
 import type { BashSandboxSettings } from "./bash-sandbox";
 import { workerPermissionSettings, type SessionSettings, type WorkerFileAccessOptions } from "./file-access";
 import type { WorkerRun } from "./plan";
+import type { ProjectConfigCheck } from "./project-config";
 import { WORKER_INSTRUCTIONS } from "./instructions";
 import { ProgressTracker, type WorkerEvent } from "./progress";
 import { ASK_USER_QUESTION, parseQuestions, unansweredMessage, type QuestionOutcome, type QuestionRequest } from "./question";
@@ -55,6 +56,12 @@ export type AgentRunnerOptions = {
    * run ごとにする理由: 隠す .env*.local を、run を始めるときの worktree と checkout から探すため
    */
   sandbox?: (run: WorkerRun) => Promise<BashSandboxSettings>;
+  /**
+   * セッションを起動する前に、作業場所のプロジェクト設定が既定のブランチの版と同じかを確かめる（ADR-0029）。
+   * router ではなくここで確かめる理由: 始める・続ける・再起動のあとの再開・レビューの直しは、どれもここを通って起動するので、
+   * 経路を足しても確かめ漏れが出ないため
+   */
+  projectConfig: (run: WorkerRun) => Promise<ProjectConfigCheck>;
   claudeExecutable?: string;
 };
 
@@ -66,6 +73,13 @@ export function createAgentRunner(options: AgentRunnerOptions) {
   const settings = workerPermissionSettings({ ...options.fileAccess, bashSandboxed: options.sandbox !== undefined });
 
   return async (run: WorkerRun, prompt: string, hooks: RunHooks): Promise<WorkerOutcome> => {
+    let config: ProjectConfigCheck;
+    try {
+      config = await options.projectConfig(run);
+    } catch (error) {
+      return { ok: false, error: `作業場所のプロジェクト設定を確かめられなかったので、手代を起動しませんでした: ${error instanceof Error ? error.message : String(error)}` };
+    }
+    if (!config.ok) return { ok: false, error: config.error };
     let sandbox: BashSandboxSettings | undefined;
     try {
       sandbox = await options.sandbox?.(run);

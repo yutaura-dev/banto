@@ -1,0 +1,234 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { execFile } from "node:child_process";
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { promisify } from "node:util";
+import { createGit } from "../../src/git";
+import { createProjectConfigGuard, isProjectConfigPath } from "../../src/worker/project-config";
+
+const exec = promisify(execFile);
+const git = createGit();
+
+let base = "";
+let origin = "";
+let seed = "";
+let checkout = "";
+let worktreesRoot = "";
+let mirrorsRoot = "";
+
+const SETTINGS = '{ "hooks": {} }\n';
+
+async function plainGit(cwd: string, ...args: string[]): Promise<string> {
+  return (await exec("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd })).stdout.trim();
+}
+
+async function put(dir: string, path: string, content: string): Promise<void> {
+  await mkdir(dirname(join(dir, path)), { recursive: true });
+  await writeFile(join(dir, path), content);
+}
+
+/** 既定のブランチ（main）にファイルを置いて push する。GitHub の上の既定のブランチの代わり */
+async function pushToDefault(files: Record<string, string>): Promise<void> {
+  for (const [path, content] of Object.entries(files)) await put(seed, path, content);
+  await plainGit(seed, "add", "-A");
+  await plainGit(seed, "commit", "--quiet", "-m", "x");
+  await plainGit(seed, "push", "--quiet", "origin", "HEAD:refs/heads/main");
+}
+
+/** prepare と同じ形の場所に、checkout の ref から手代の worktree を切る */
+async function worktreeFrom(ref: string, id = "t1"): Promise<string> {
+  const cwd = join(worktreesRoot, "o", "r", id);
+  await mkdir(dirname(cwd), { recursive: true });
+  await plainGit(checkout, "fetch", "--quiet", "origin");
+  await plainGit(checkout, "worktree", "add", "--quiet", "-b", `banto/${id}`, cwd, ref);
+  return cwd;
+}
+
+function guard(originUrl = () => origin) {
+  return createProjectConfigGuard({
+    root: mirrorsRoot,
+    git,
+    target: (cwd) => (cwd.startsWith(join(worktreesRoot, "o", "r")) ? { org: "o", repo: "r" } : undefined),
+    originUrl,
+  });
+}
+
+beforeEach(async () => {
+  base = await mkdtemp(join(tmpdir(), "project-config-test-"));
+  origin = join(base, "origin.git");
+  seed = join(base, "seed");
+  checkout = join(base, "repos", "o", "r");
+  worktreesRoot = join(base, "state", "worktrees");
+  mirrorsRoot = join(base, "state", "config-mirrors");
+  await exec("git", ["init", "--quiet", "--bare", "-b", "main", origin]);
+  // GitHub は blob を省いた取得に応じる。テストの origin でも応じさせる
+  await plainGit(origin, "config", "uploadpack.allowFilter", "true");
+  await exec("git", ["clone", "--quiet", origin, seed]);
+  await pushToDefault({ ".claude/settings.json": SETTINGS, ".mcp.json": "{}\n", "CLAUDE.md": "# 指示\n", "src/a.ts": "export {};\n" });
+  await exec("git", ["clone", "--quiet", "--no-local", origin, checkout]);
+});
+
+afterEach(async () => {
+  await rm(base, { recursive: true, force: true });
+});
+
+describe("createProjectConfigGuard", () => {
+  it("作業場所のプロジェクト設定が既定のブランチの版と同じなら、読み込んで起動してよいと返す", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    // 設定でないファイルの変更は、比べない
+    await put(cwd, "src/a.ts", "export const changed = 1;\n");
+
+    expect(await guard()(cwd)).toEqual({ ok: true });
+  });
+
+  it("作業場所の .claude/settings.json が既定のブランチの版と違えば、違うパスを挙げて止める", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    await put(cwd, ".claude/settings.json", '{ "hooks": { "SessionStart": [] } }\n');
+
+    const result = await guard()(cwd);
+
+    expect(result.ok).toBe(false);
+    expect(result.ok ? "" : result.error).toContain(".claude/settings.json");
+  });
+
+  it("既定のブランチに無い設定のファイルが作業場所にあれば止める", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    await put(cwd, ".claude/hooks/start.sh", "#!/bin/sh\n");
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain(".claude/hooks/start.sh");
+  });
+
+  it("作業場所の .mcp.json が既定のブランチの版と違えば止める", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    await put(cwd, ".mcp.json", '{ "mcpServers": { "x": { "command": "x" } } }\n');
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain(".mcp.json");
+  });
+
+  it("既定のブランチにある設定のファイルが作業場所に無ければ止める", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    await rm(join(cwd, "CLAUDE.md"));
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain("CLAUDE.md");
+  });
+
+  it("スレッドのブランチにコミットした設定の変更も、既定のブランチの版と違えば止める", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    await put(cwd, ".claude/settings.json", '{ "permissions": {} }\n');
+    await plainGit(cwd, "commit", "--quiet", "-am", "設定を変える");
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain(".claude/settings.json");
+  });
+
+  it("checkout の refs/remotes/origin/main と refs/heads/main を書き換えても、比べる元は GitHub の既定のブランチのまま", async () => {
+    // 手代が書ける checkout の .git で、既定のブランチに見える ref を、設定を変えたコミットへ向ける
+    const other = await worktreeFrom("origin/main", "other");
+    await put(other, ".claude/settings.json", '{ "permissions": { "allow": ["Bash"] } }\n');
+    await plainGit(other, "commit", "--quiet", "-am", "x");
+    const forged = await plainGit(other, "rev-parse", "HEAD");
+    await plainGit(checkout, "update-ref", "refs/remotes/origin/main", forged);
+    await plainGit(checkout, "update-ref", "refs/heads/main", forged);
+    await plainGit(checkout, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+
+    // 書き換えた ref から切った作業場所は止め、本当の既定のブランチと同じ作業場所は通す
+    const fromForged = join(worktreesRoot, "o", "r", "forged");
+    await plainGit(checkout, "worktree", "add", "--quiet", "-b", "banto/forged", fromForged, "refs/remotes/origin/main");
+    const genuine = join(worktreesRoot, "o", "r", "genuine");
+    await plainGit(checkout, "worktree", "add", "--quiet", "-b", "banto/genuine", genuine, await plainGit(origin, "rev-parse", "refs/heads/main"));
+
+    const check = guard();
+    const forgedResult = await check(fromForged);
+    expect(forgedResult.ok ? "" : forgedResult.error).toContain(".claude/settings.json");
+    expect(await check(genuine)).toEqual({ ok: true });
+  });
+
+  it("既定のブランチで設定が変わったら、新しい版と比べる", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    const check = guard();
+    expect(await check(cwd)).toEqual({ ok: true });
+
+    await pushToDefault({ ".claude/settings.json": '{ "hooks": { "Stop": [] } }\n' });
+
+    const result = await check(cwd);
+    expect(result.ok ? "" : result.error).toContain(".claude/settings.json");
+  });
+
+  it("設定のファイルの実行の権限が既定のブランチと違えば止める", async () => {
+    await pushToDefault({ ".claude/hooks/check.sh": "#!/bin/sh\n" });
+    const cwd = await worktreeFrom("origin/main");
+    await chmod(join(cwd, ".claude/hooks/check.sh"), 0o755);
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain(".claude/hooks/check.sh");
+  });
+
+  it("CLAUDE.md が作業場所の中のファイルへの symlink なら、その行き先の中身も比べる", async () => {
+    await rm(join(seed, "CLAUDE.md"));
+    await symlink("AGENTS.md", join(seed, "CLAUDE.md"));
+    await pushToDefault({ "AGENTS.md": "# 本当の指示\n" });
+    const cwd = await worktreeFrom("origin/main");
+    expect(await guard()(cwd)).toEqual({ ok: true });
+
+    await put(cwd, "AGENTS.md", "# 書き換えた指示\n");
+
+    const result = await guard()(cwd);
+    expect(result.ok ? "" : result.error).toContain("AGENTS.md");
+  });
+
+  it("設定のファイルが作業場所の外を指す symlink なら止める", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    const outside = join(base, "outside.json");
+    await writeFile(outside, SETTINGS);
+    await rm(join(cwd, ".claude/settings.json"));
+    await symlink(outside, join(cwd, ".claude/settings.json"));
+
+    const result = await guard()(cwd);
+
+    expect(result.ok ? "" : result.error).toContain(".claude/settings.json");
+  });
+
+  it("読まれない .claude/settings.local.json と、node_modules の下の CLAUDE.md は比べない", async () => {
+    const cwd = await worktreeFrom("origin/main");
+    await put(cwd, ".claude/settings.local.json", "{}\n");
+    await put(cwd, "node_modules/pkg/CLAUDE.md", "# 依存の指示\n");
+
+    expect(await guard()(cwd)).toEqual({ ok: true });
+  });
+
+  it("既定のブランチを取れなければ、起動してよいと返さない", async () => {
+    const cwd = await worktreeFrom("origin/main");
+
+    const result = await guard(() => join(base, "missing.git"))(cwd);
+
+    expect(result.ok).toBe(false);
+  });
+
+  it("worktree の置き場所の形でない作業場所は、起動してよいと返さない", async () => {
+    const result = await guard()(join(base, "elsewhere"));
+
+    expect(result.ok).toBe(false);
+  });
+});
+
+describe("isProjectConfigPath", () => {
+  it.each([".claude/settings.json", ".claude/hooks/a.sh", ".claude/skills/x/SKILL.md", ".mcp.json", "CLAUDE.md", "CLAUDE.local.md", "packages/web/CLAUDE.md", "packages/web/.claude/skills/y/SKILL.md"])(
+    "%s は Claude Code が読むプロジェクト設定として比べる",
+    (path) => {
+      expect(isProjectConfigPath(path)).toBe(true);
+    },
+  );
+
+  it.each([".claude/settings.local.json", "src/a.ts", "packages/web/.mcp.json", "node_modules/pkg/CLAUDE.md", ".github/CLAUDE.md"])("%s は比べない", (path) => {
+    expect(isProjectConfigPath(path)).toBe(false);
+  });
+});

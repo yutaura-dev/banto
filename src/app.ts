@@ -54,6 +54,7 @@ import type { WorkerRun } from "./worker/plan";
 import { createGit, remoteMainHead } from "./git";
 import { fetchReviewMaterials, findPullRequest, isBranchPushed, type CommandRunner, type WorkerWorktree } from "./worker/pull-request";
 import { createReviewRunner, type ReviewQuery } from "./worker/review-agent";
+import { createProjectConfigGuard } from "./worker/project-config";
 import { onReviewMirror, syncReviewMirror } from "./worker/review-mirror";
 import { cleanupReviewLeftovers, createReviewWorkspace, installedPluginPath, listReviewLeftovers, removeReviewWorkspace } from "./worker/review-workspace";
 import { REVIEWER_PLUGIN_NAME } from "./worker/reviewer-guard";
@@ -169,6 +170,8 @@ const delegatedWorkers = new DelegatedWorkers({
 const git = createGit();
 const workspaces = new WorkspacePreparer({ reposRoot: config.reposRoot, worktreesRoot: config.worktreesRoot, git });
 const workQueue = new WorkQueue(config.maxConcurrency);
+// 手代のセッションが読むプロジェクト設定を、banto が取った既定のブランチの版と比べてから起動する（ADR-0029）
+const projectConfigGuard = createProjectConfigGuard({ root: config.configMirrorsRoot, git, target: (cwd) => workspaces.locate(cwd) });
 
 function workerTools(run: WorkerRun): WorkerTools {
   const checkout = workspaces.checkoutOf(run.cwd);
@@ -253,6 +256,7 @@ const router = new WorkerRouter({
     claudeExecutable: config.claudeExecutable,
     fileAccess: { reposRoot: config.reposRoot, home: homedir() },
     tools: workerTools,
+    projectConfig: (run) => projectConfigGuard(run.cwd),
     ...(workerSandbox === undefined ? {} : { sandbox: workerSandbox }),
   }),
   conversation,

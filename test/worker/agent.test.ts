@@ -7,9 +7,10 @@ import type { WorkerRun } from "../../src/worker/plan";
 import type { WorkerEvent } from "../../src/worker/progress";
 import { MAIN_ANSWER_MARK, type QuestionOutcome, type QuestionRequest } from "../../src/worker/question";
 
-const ACCESS: Pick<AgentRunnerOptions, "fileAccess" | "tools"> = {
+const ACCESS: Pick<AgentRunnerOptions, "fileAccess" | "tools" | "projectConfig"> = {
   fileAccess: { reposRoot: "/home/someone/work", home: "/home/someone" },
   tools: () => ({ mcpServers: {}, allowedTools: [] }),
+  projectConfig: async () => ({ ok: true }),
 };
 
 const INIT = { type: "system", subtype: "init", apiKeySource: "none", session_id: "s-1" };
@@ -75,6 +76,58 @@ async function* finishes() {
 }
 
 describe("createAgentRunner", () => {
+  it("作業場所のプロジェクト設定が既定のブランチの版と違えば、セッションを起動せずに理由を返す", async () => {
+    const { query, calls } = fakeQuery(finishes);
+    const run = createAgentRunner({ ...ACCESS, env: {}, query, projectConfig: async () => ({ ok: false, error: "違います: .claude/settings.json" }) });
+
+    const outcome = await run({ kind: "resume", sessionId: "s-1", cwd: "/work" }, "続けて", recordingHooks().hooks);
+
+    expect(calls).toHaveLength(0);
+    expect(outcome).toEqual({ ok: false, error: "違います: .claude/settings.json" });
+  });
+
+  it("始めるときも続けるときも、起動する前にその作業場所のプロジェクト設定を確かめる", async () => {
+    const { query, calls } = fakeQuery(finishes);
+    const checked: WorkerRun[] = [];
+    const run = createAgentRunner({
+      ...ACCESS,
+      env: {},
+      query,
+      projectConfig: async (worker) => {
+        checked.push(worker);
+        return { ok: true };
+      },
+    });
+
+    await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
+    await run({ kind: "resume", sessionId: "s-1", cwd: "/work" }, "続けて", recordingHooks().hooks);
+
+    expect(checked).toEqual([
+      { kind: "start", sessionId: "s-1", cwd: "/work" },
+      { kind: "resume", sessionId: "s-1", cwd: "/work" },
+    ]);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.options.settingSources).toEqual(["user", "project"]);
+  });
+
+  it("プロジェクト設定を確かめられずに投げたら、セッションを起動しない", async () => {
+    const { query, calls } = fakeQuery(finishes);
+    const run = createAgentRunner({
+      ...ACCESS,
+      env: {},
+      query,
+      projectConfig: async () => {
+        throw new Error("取れません");
+      },
+    });
+
+    const outcome = await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
+
+    expect(calls).toHaveLength(0);
+    expect(outcome.ok).toBe(false);
+    expect(outcome.ok ? "" : outcome.error).toContain("取れません");
+  });
+
 
   it("新しいセッションは、指定した ID で始める", async () => {
     const { query, calls } = fakeQuery(finishes);

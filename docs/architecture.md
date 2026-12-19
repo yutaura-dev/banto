@@ -1,6 +1,6 @@
 > **Stability**: 🌊 living
 > **最終更新**: 2026-12-19
-> **直近の変更 ADR**: [ADR-0026](decisions/0026-review-worker-pr-in-harness.md)
+> **直近の変更 ADR**: [ADR-0029](decisions/0029-worker-reads-default-branch-project-config.md)
 
 # Architecture — banto
 
@@ -82,6 +82,7 @@
 - [ADR-0024: Bash が sandbox の中で動くとき、手代の Bash の可否をパスの読み解きではなく分類器に任せる](decisions/0024-worker-bash-to-classifier-when-sandboxed.md)
 - [ADR-0025: 手代の PR は、主人に見せる前とマージする前に必ず webapp-review を通す](decisions/0025-webapp-review-before-showing-pr.md)
 - [ADR-0026: 番頭が頼んだ手代の PR は、banto が webapp-review にかけ、直させてから番頭に渡す](decisions/0026-review-worker-pr-in-harness.md)
+- [ADR-0029: 手代のセッションが読むプロジェクト設定を、banto が取った既定のブランチの版に限る](decisions/0029-worker-reads-default-branch-project-config.md)
 
 ## 外部依存
 
@@ -101,6 +102,7 @@
   - 手代のファイルの道具（Read / Write / Edit / Grep / Glob）は、書き込みを自分の worktree の中に、読み込みを worktree と主人の作業場所（`BANTO_WORKER_REPOS_ROOT`）と `~/.claude/skills`・`~/.claude/plugins` に限る。Agent SDK の `settings` で渡し、主人の設定ファイルは書き換えない（`src/worker/file-access.ts`。ADR-0019）。sandbox が無効なときは同じ範囲で Bash も縛り、触るパスを読み解けない Bash は主人に尋ねる。sandbox が有効なときはファイルの道具だけを縛り、Bash の可否は分類器に任せる（ADR-0024）
   - 番頭が書いてよいのは画像の置き場（作業ディレクトリの下の `images/`）だけで、役割の文で伝える。置き場への書き込みに allow ルールは付けない（置き場の中の symlink を通じて外へ書けてしまうため）。`mcp__banto__post_image` は置き場の中の画像だけを上げ、外を指すパス・symlink・画像でない中身を断る（`src/main/images.ts`。ADR-0023）
   - 番頭が頼んだ手代の PR をレビューするレビュー役は、Read・Grep・Glob・Skill（webapp-review）・Agent（専門レビュワー）と構造化の結果を返す道具だけを使え、Bash も banto の MCP の道具も持たない。作業ディレクトリは、banto の state の下に PR の head を切り出した使い捨ての checkout で、読めるのはその置き場所の中だけ。差分と PR の情報は banto が `gh` と `git` で取り、読むだけのファイルとして渡す。ファイルの設定は一つも読まず（主人の hook と plugin、PR のブランチの `.claude` や CLAUDE.md を読み込まない）、webapp-review と専門レビュワーだけを写した plugin を明示で渡す（`src/worker/review-agent.ts`、`src/worker/review-workspace.ts`。ADR-0026）
+  - 手代のセッションは作業するリポジトリのプロジェクト設定（`.claude/`、`.mcp.json`、`CLAUDE.md`）を読み込むが、起動する前に、その中身が banto 専用の bare clone（`$XDG_STATE_HOME/banto/config-mirrors/`）に取った GitHub 上の既定のブランチの版と同じかを確かめ、違えば起動せずにスレッドと番頭に知らせる。checkout の `.git` の refs や index は比べる元にしない（`src/worker/project-config.ts`。ADR-0029）
   - 番頭と手代は `.env*.local` を読めない（Read と Edit の deny ルール）。手代は key の一覧と値が空かどうかだけを `mcp__banto__env_keys` で確かめられる。値は返さず、worktree と元の checkout の中のファイルに限る
   - Bash は、`BANTO_BASH_SANDBOX=on` のときだけ Claude Code の sandbox（bubblewrap）で動く。既定は off で、そのあいだは `cat` や `head` のように Claude Code が読み解ける形だけが deny ルールで止まり、`python3` や `grep -r` で `.env*.local` を読むこと、worktree の外を読み書きすることは、分類器と役割の文に頼る（ADR-0019）
   - sandbox は番頭と手代で別々の設定を Agent SDK の `settings.sandbox` で渡す（`src/worker/bash-sandbox.ts`。ADR-0021）。手代の Bash は worktree（と元の checkout の `.git`、bun のキャッシュ、一時の場所）にだけ書け、ホームの下では作業場所・worktree・skill と plugin・git と gh の設定などだけを読める。番頭の Bash は作業ディレクトリ（画像の置き場を含む）と checkout の `.git` などにだけ書け、読み込みは広いまま。どちらも `.env*.local` の実際のパス（とよく作られる名前）と、番頭は `~/.config/banto` を読めない。ネットワークは許可ドメイン（GitHub と npm のレジストリ。env で足せる）の外を、auto の分類器がコマンドごとに審査する

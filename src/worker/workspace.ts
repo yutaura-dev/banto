@@ -21,8 +21,8 @@ export type RemoveResult =
 /** git は banto の固めた git（src/git.ts）。テストで差し替えられるようにする */
 export type WorkspacePreparerOptions = { reposRoot: string; worktreesRoot: string; git?: Git };
 
-/** スレッドの worktree の場所。checkout は元の checkout、id はスレッドの ID（.git/worktrees の下の名前でもある） */
-export type WorktreeLocation = { cwd: string; checkout: string; id: string };
+/** スレッドの worktree の場所。checkout は元の checkout、id はスレッドの ID（.git/worktrees の下の名前でもある）。org と repo は依頼のリポジトリ */
+export type WorktreeLocation = { cwd: string; checkout: string; id: string; org: string; repo: string };
 
 const WORKTREE_INCLUDE_FILE = ".worktreeinclude";
 
@@ -121,7 +121,7 @@ export class WorkspacePreparer {
     const parts = path.split(sep);
     if (isAbsolute(path) || parts.length !== 3 || parts.some((part) => part === "" || part === "..")) return undefined;
     const [org, repo, id] = parts as [string, string, string];
-    return { cwd: resolve(cwd), checkout: join(this.options.reposRoot, org, repo), id };
+    return { cwd: resolve(cwd), checkout: join(this.options.reposRoot, org, repo), id, org, repo };
   }
 
   /**

@@ -108,7 +108,7 @@ async function sync(root: string, mirror: string, url: string, pr: PullRequestRe
     // 毎回設定し直す理由: 書き換えられた URL を使い続けず、確かめた PR の URL から組み立てた URL で取るため
     await git(["config", "remote.origin.url", url], local);
   } else {
-    if (broken !== MISSING) console.warn("review mirror recreated", { mirror, reason: broken });
+    if (broken !== MISSING_MIRROR) console.warn("review mirror recreated", { mirror, reason: broken });
     await createMirror(mirror, url, git, signal);
   }
   await removeInterruptedFetchLeftovers(mirror);
@@ -164,7 +164,7 @@ const TRASH_INFIX = ".trash-";
  * その場で init しない理由: 途中で止まると、origin の無い mirror や半端なディレクトリが残るため。
  * 古い mirror をその場で rm しない理由: 消すあいだに止まると、半分消えた mirror が残るため。いったん脇へ rename してから消す
  */
-async function createMirror(mirror: string, url: string, git: Git, signal?: AbortSignal): Promise<void> {
+export async function createMirror(mirror: string, url: string, git: Git, signal?: AbortSignal): Promise<void> {
   const parent = dirname(mirror);
   await mkdir(parent, { recursive: true, mode: 0o700 });
   const creating = await mkdtemp(join(parent, `.${basename(mirror)}${CREATING_INFIX}`));
@@ -191,7 +191,7 @@ async function createMirror(mirror: string, url: string, git: Git, signal?: Abor
 }
 
 /** createMirror が止まって残した、作りかけの場所と退けた古い mirror を消す。名前の形まで確かめ、似た名前の別のものは消さない */
-async function removeAbandonedCreations(mirror: string): Promise<void> {
+export async function removeAbandonedCreations(mirror: string): Promise<void> {
   const parent = dirname(mirror);
   const leftover = new RegExp(`^\\.${escapeRegExp(basename(mirror))}(?:${escapeRegExp(CREATING_INFIX)}[A-Za-z0-9]{6}|${escapeRegExp(TRASH_INFIX)}[0-9a-f]{6})$`);
   const entries = await readdir(parent).catch(() => []);
@@ -209,7 +209,7 @@ function escapeRegExp(text: string): string {
  */
 export const FETCH_LEFTOVER_MIN_AGE_MS = 60 * 60 * 1000;
 
-async function removeInterruptedFetchLeftovers(mirror: string): Promise<void> {
+export async function removeInterruptedFetchLeftovers(mirror: string): Promise<void> {
   const objects = join(mirror, "objects");
   const pack = join(objects, "pack");
   const leftovers = [
@@ -223,7 +223,7 @@ async function removeInterruptedFetchLeftovers(mirror: string): Promise<void> {
   }
 }
 
-const MISSING = "mirror がありません";
+export const MISSING_MIRROR = "mirror がありません";
 
 /**
  * mirror を作り直すべきなら、その理由を返す。使えるなら undefined。
@@ -231,8 +231,8 @@ const MISSING = "mirror がありません";
  * 期限切れ・中断・起動の失敗では投げ直す理由: 壊れていない mirror を消すと、長い初回の取得をやり直し、
  * 同じ mirror から作った、走っている別のレビューの checkout も壊すため
  */
-async function brokenMirrorReason(mirror: string, git: Git, options: Parameters<Git>[1]): Promise<string | undefined> {
-  if (!(await exists(mirror))) return MISSING;
+export async function brokenMirrorReason(mirror: string, git: Git, options: Parameters<Git>[1]): Promise<string | undefined> {
+  if (!(await exists(mirror))) return MISSING_MIRROR;
   if (!(await exists(join(mirror, "config")))) return "config がありません";
   try {
     return (await git(["config", "--get", "remote.origin.url"], options)).trim() === "" ? "origin の URL が空です" : undefined;
