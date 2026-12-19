@@ -272,6 +272,11 @@ export class WorkerRouter {
           reply.push({ kind: "text", text: UNKNOWN_REPO });
           return reply.finish();
         case "resume":
+          // 保留を解くのは起動のときの recover だけにする理由: その場で begin すると保留の記録（review・target）を上書きし、立ち上げ直したあとの recover とも重なるため
+          if (this.deps.runs?.list().some((run) => run.threadId === message.threadId && run.held === true) === true) {
+            reply.push({ kind: "text", text: HELD_CONTINUE });
+            return reply.finish();
+          }
           // 印は外さず回数だけ数え直す理由: 主人の返信のあとも番頭が続けられるようにし、上限は主人を挟まずに続けた回数として数えるため（ADR-0036）。
           // 待たない理由: メモリの数は同期で変わり、ファイルに書けなくても主人の run は止めないため
           this.record(this.deps.sessions.ownerReplied(message.threadId));

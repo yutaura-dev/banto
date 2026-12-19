@@ -304,6 +304,24 @@ describe("WorkerRouter", () => {
     expect(replies[0]?.events).toEqual([{ kind: "text", text: expect.stringContaining("some-org/some-repo") }]);
   });
 
+  it("保留した run のスレッドに主人が返信しても、その場で再開せず、記録も変えずに保留していると伝える", async () => {
+    const { router, runs, replies, sessions, journal, continueCounts } = setup(undefined, undefined, undefined, undefined, {
+      allowsRepo: () => true,
+      sessionTarget: () => ({ org: "some-org", repo: "some-repo" }),
+    });
+    sessions.set("thread-1", { sessionId: "session-1", cwd: WORKTREE });
+    continueCounts.set("thread-1", 2);
+    const held = { threadId: "thread-1", origin: "delegate" as const, resumes: 0, held: true as const, target: { org: "some-org", repo: "some-repo" } };
+    journal.set("thread-1", held);
+
+    await router.handle(message({ startsThread: false, text: "続けて" }));
+
+    expect(runs).toEqual([]);
+    expect(journal.get("thread-1")).toEqual(held);
+    expect(continueCounts.get("thread-1")).toBe(2);
+    expect(replies[0]?.events).toEqual([{ kind: "text", text: expect.stringContaining("保留") }]);
+  });
+
   it("担当の定義の repos に無いリポジトリを指定されたら、worktree を用意せず、断る理由をスレッドに返す", async () => {
     const { router, prepared, replies } = setup(undefined, undefined, undefined, undefined, { allowsRepo: () => false });
 
