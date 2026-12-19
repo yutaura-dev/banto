@@ -52,4 +52,6 @@
 - claude-marketplace の PR（webapp-review 自身を直す PR）も、main にある今の webapp-review でレビューされる。PR の側の直しは、マージされるまでレビューの手順にならない
 - レビューのたびに GitHub へ main を取りに行く。GitHub に届かないあいだは、PR の mirror も取れないので、どちらにしてもレビューは `failed` になる。増える失敗は無い
 - 主人の Claude Code に入っている yutaura-toolkit の版と、banto のレビューの版はずれうる。どちらの版でレビューしたかは `webapp_review_commit` で分かる
-- `BANTO_REVIEWER_PLUGIN_REPO` は `.env` にあり、リリース（`git archive`）に入り、bun が作業ディレクトリから読む。主人の env ファイル（`~/.config/banto/env`）に書き足さなくても効く。形が違う値なら起動をやめる
+- `BANTO_REVIEWER_PLUGIN_REPO` は `.env` にあり、リリース（`git archive`）に入り、bun が作業ディレクトリから読む。主人の env ファイル（`~/.config/banto/env`）に書き足さなくても効く。形が違う値のときと、レビューが on なのに値が無いか空のときは、起動をやめる
+- 取ったあとに失敗した回は、その回の commit だけを載せる。取る前に失敗した回は、前の回の commit を載せない。各回のログ（journald の `worker review` の round）にも使った commit を出す
+- レビューの置き場所の plugin は読むだけにしてあるので、この変更より前の版にロールバックすると、前の版は起動時の片付けで消せないことがある。そのときは `<state>/reviews` を `chmod -R u+w` してから消す

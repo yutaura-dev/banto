@@ -63,7 +63,8 @@ export async function removeReviewWorkspace(dir: string, git: Git): Promise<void
   try {
     const source = await readFile(join(dir, SOURCE_FILE), "utf8").catch(() => undefined);
     await chmod(join(dir, MATERIALS_DIR), 0o700).catch(() => {});
-    await makeDirectoriesWritable(join(dir, PLUGIN_DIR));
+    // 失敗しても先へ進む理由: rm と git の登録の片付けまで飛ばさず、残りは消しにいくため
+    await makeDirectoriesWritable(join(dir, PLUGIN_DIR)).catch((error: unknown) => console.warn("making reviewer plugin writable failed", { dir, error }));
     await rm(dir, { recursive: true, force: true });
     if (source === undefined) return;
     // remove ではなく prune にする理由: ディレクトリはもう消したので、残った登録だけを片付ければよいため

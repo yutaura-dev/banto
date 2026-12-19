@@ -555,6 +555,7 @@ export class WorkerRouter {
         outcome: roundOutcome,
         ...(roundFailure === undefined ? {} : { reason: roundFailure.reason }),
         elapsedMs: this.now() - roundStartedAt,
+        ...(result.pluginCommit === undefined ? {} : { pluginCommit: result.pluginCommit }),
         deniedTools: result.deniedTools ?? [],
       });
       if (!result.ok) {
@@ -563,7 +564,9 @@ export class WorkerRouter {
           ...(result.alerts === undefined || result.alerts.length === 0 ? {} : { alerts: result.alerts }),
           ...(result.pluginCommit === undefined ? {} : { pluginCommit: result.pluginCommit }),
         };
-        return end({ ...progress, pr, ...known }, roundFailure);
+        // 前の回の pluginCommit を消す理由: この回に使った版と取り違えさせないため。この回で取れていれば known が載せ直す
+        const { pluginCommit: _previous, ...rest } = progress;
+        return end({ ...rest, pr, ...known }, roundFailure);
       }
       progress = {
         ...progress,

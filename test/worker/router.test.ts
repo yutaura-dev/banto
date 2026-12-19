@@ -1563,6 +1563,30 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
     expect(texts.some((text) => text.includes("要修正") && text.includes("直してもらいます"))).toBe(true);
   });
 
+  it("2 回目に webapp-review を取れずに失敗したら、1 回目の commit を番頭に渡す結果に残さない", async () => {
+    const { reviewer } = fakeReviewer([
+      { ok: true, verdict: MUST_FIX, pluginCommit: "0123456789abcdef0123456789abcdef01234567" },
+      { ok: false, reason: "plugin-fetch-failed", error: "取れませんでした", files: FILES },
+    ]);
+    const { router, observed } = setup(async () => ({ ok: true, result: "済みました" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+
+    const [finished] = observed as { review?: Record<string, unknown> }[];
+    expect(finished?.review).toMatchObject({ reason: "plugin-fetch-failed" });
+    expect(finished?.review).not.toHaveProperty("pluginCommit");
+  });
+
+  it("各回のログに、使った webapp-review の commit を出す", async () => {
+    const commit = "0123456789abcdef0123456789abcdef01234567";
+    const { reviewer } = fakeReviewer([{ ok: true, verdict: CLEAN, pluginCommit: commit }]);
+    const { router, reviewLogs } = setup(async () => ({ ok: true, result: "済みました" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+
+    expect(reviewLogs[0]).toMatchObject({ event: "round", fields: { pluginCommit: commit } });
+  });
+
   it("レビューの各回と段の終わりに、構造化したログを出す", async () => {
     const { reviewer } = fakeReviewer([
       { ok: true, verdict: MUST_FIX, deniedTools: ["Bash"] },

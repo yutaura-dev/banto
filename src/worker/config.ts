@@ -30,7 +30,7 @@ export type WorkerConfig = {
   reviewMirrorsRoot: string;
   /**
    * レビュー役に渡す webapp-review を取るリポジトリ（owner/name）と、その main を取る bare clone の置き場所（ADR-0030）。
-   * repo が無ければ、レビューは webapp-review を取れずに失敗する。
+   * repo が無いのは、レビューが off のときだけ。
    * mirrorsRoot を reviewMirrorsRoot の下の . で始まる名前にする理由: GitHub の owner は . で始まらないので、
    * レビューする PR の mirror と場所が重ならず、番頭の書き込みを断る review-mirrors の規則がそのまま効くため
    */
@@ -104,7 +104,7 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
     reviewsRoot: join(stateDir(env), "reviews"),
     reviewMirrorsRoot: join(stateDir(env), "review-mirrors"),
     reviewerPlugin: {
-      ...reviewerPluginRepo(env.BANTO_REVIEWER_PLUGIN_REPO),
+      ...reviewerPluginRepo(env.BANTO_REVIEWER_PLUGIN_REPO, parseReviewSwitch(env.BANTO_WORKER_REVIEW)),
       mirrorsRoot: join(stateDir(env), "review-mirrors", ".reviewer-plugin"),
     },
     // 番頭の作業ディレクトリをリポジトリの外の動かない場所に置く理由: セッションの記録は作業ディレクトリごとに保存され、同じ場所でないと再開できないため
@@ -126,9 +126,12 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
   };
 }
 
-// 形の違う値で起動をやめる理由: 打ち間違いのまま動くと、レビューがすべて失敗になってから気づくことになるため
-function reviewerPluginRepo(value: string | undefined): { repo?: MirrorRepo } {
-  if (!value) return {};
+// 無いか形の違う値で起動をやめる理由: そのまま動くと、レビューがすべて失敗になってから気づくことになるため
+function reviewerPluginRepo(value: string | undefined, reviewEnabled: boolean): { repo?: MirrorRepo } {
+  if (!value) {
+    if (reviewEnabled) throw new Error("BANTO_REVIEWER_PLUGIN_REPO is required while BANTO_WORKER_REVIEW is on");
+    return {};
+  }
   const repo = parseReviewerPluginRepo(value);
   if (repo === undefined) throw new Error(`BANTO_REVIEWER_PLUGIN_REPO must be owner/name: ${value}`);
   return { repo };

@@ -9,6 +9,7 @@ const REQUIRED = {
   BANTO_MAIN_SLACK_CHANNEL_ID: "C-main",
   BANTO_WORKER_REPOS_ROOT: "/home/someone/work/github.com",
   BANTO_WORKER_ALLOWED_ORGS: "some-org",
+  BANTO_REVIEWER_PLUGIN_REPO: "some-owner/some-marketplace",
   HOME: "/home/someone",
 };
 
@@ -32,7 +33,7 @@ describe("loadWorkerConfig", () => {
       worktreesRoot: "/home/someone/.local/state/banto/worktrees",
       reviewsRoot: "/home/someone/.local/state/banto/reviews",
       reviewMirrorsRoot: "/home/someone/.local/state/banto/review-mirrors",
-      reviewerPlugin: { mirrorsRoot: "/home/someone/.local/state/banto/review-mirrors/.reviewer-plugin" },
+      reviewerPlugin: { repo: { owner: "some-owner", name: "some-marketplace" }, mirrorsRoot: "/home/someone/.local/state/banto/review-mirrors/.reviewer-plugin" },
       main: {
         cwd: "/home/someone/.local/state/banto/main",
         statePath: "/home/someone/.local/state/banto/main-state.json",
@@ -61,6 +62,19 @@ describe("loadWorkerConfig", () => {
       repo: { owner: "some-owner", name: "some-marketplace" },
       mirrorsRoot: "/home/someone/.local/state/banto/review-mirrors/.reviewer-plugin",
     });
+  });
+
+  it("レビューが on なのに BANTO_REVIEWER_PLUGIN_REPO が無いか空なら、起動をやめる", () => {
+    const { BANTO_REVIEWER_PLUGIN_REPO, ...rest } = REQUIRED;
+
+    expect(() => loadWorkerConfig(rest)).toThrow("BANTO_REVIEWER_PLUGIN_REPO");
+    expect(() => loadWorkerConfig({ ...rest, BANTO_REVIEWER_PLUGIN_REPO: "" })).toThrow("BANTO_REVIEWER_PLUGIN_REPO");
+  });
+
+  it("レビューが off なら、BANTO_REVIEWER_PLUGIN_REPO が無くても起動する", () => {
+    const { BANTO_REVIEWER_PLUGIN_REPO, ...rest } = REQUIRED;
+
+    expect(loadWorkerConfig({ ...rest, BANTO_WORKER_REVIEW: "off" }).reviewerPlugin.repo).toBeUndefined();
   });
 
   it("BANTO_REVIEWER_PLUGIN_REPO が owner/name の形でなければエラーにする", () => {
