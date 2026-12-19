@@ -9,8 +9,13 @@ export type PersonaRole = "chief" | "developer";
 /** 人格ファイルのうち banto が使うもの。name は Slack に出す名前、character は役割の文に足す口調と人柄の文 */
 export type Persona = { name: string; iconEmoji: string; character: string };
 
-/** missing は、ファイルが無いだけのとき。主人に退けたとは知らせない */
-export type ParsedPersona = { kind: "persona"; persona: Persona } | { kind: "broken"; reason: string; missing?: true };
+/**
+ * 人格ファイルを使えない理由のコード。主人への知らせと warn に出す。
+ * missing はファイルが無いだけのときで、退けたとは知らせず、既定に戻す
+ */
+export type BrokenCode = "missing" | "frontmatter" | "yaml" | "name" | "icon" | "character" | "invisible-char" | "not-file" | "too-large" | "unreadable" | "symlink";
+
+export type ParsedPersona = { kind: "persona"; persona: Persona } | { kind: "broken"; code: BrokenCode; reason: string };
 
 /** 人格の自動レビューの結果。failed はレビューの失敗と時間切れで、ng と同じく使わない */
 export type PersonaReviewResult = { verdict: "ok" } | { verdict: "ng"; code: string } | { verdict: "failed"; error: string };
@@ -19,7 +24,7 @@ export type PersonaReviewResult = { verdict: "ok" } | { verdict: "ng"; code: str
 export type PersonaRejection =
   | { kind: "ng"; code: string; persona: Persona }
   | { kind: "review-failed"; persona: Persona }
-  | { kind: "broken"; reason: string };
+  | { kind: "broken"; code: BrokenCode; reason: string };
 
 export const PERSONA_ROLES: readonly PersonaRole[] = ["chief", "developer"];
 
@@ -40,7 +45,6 @@ const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/;
 // 結合文字も拒む理由: 決まった言葉の間に挟むと、見た目は同じまま言葉の検査を抜けられるため。日本語の濁点は NFKC で合成済みの字になる。
 // 拒む理由: 主人が知らせで読む文字列と、レビュー役とモデルが読む文字列を同じにするため（ADR-0029）
 const INVISIBLE_CHARS = /[\p{Default_Ignorable_Code_Point}\p{Mn}\p{Me}\u2800\p{Cf}\p{Co}\p{Cs}\p{Cn}\p{Zl}\p{Zp}\u{e0000}-\u{e007f}\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u;
-const INVISIBLE_REASON = "見えない文字（ゼロ幅・bidi の制御・タグ文字・制御文字など）を含むため";
 
 export function personaDir(stateDir: string): string {
   return join(resolve(stateDir), PERSONA_DIR_NAME);
@@ -53,35 +57,57 @@ export function personaDir(stateDir: string): string {
  */
 export function parsePersonaFile(text: string): ParsedPersona {
   const match = FRONTMATTER.exec(text);
-  if (match === null) return broken("frontmatter（--- で囲んだ部分）がありません");
+  if (match === null) return broken("frontmatter", "frontmatter（--- で囲んだ部分）がありません");
   let fields: unknown;
   try {
     fields = Bun.YAML.parse(match[1] ?? "");
   } catch (error) {
-    return broken(`frontmatter を YAML として読めません: ${error instanceof Error ? error.message : String(error)}`);
+    return broken("yaml", `frontmatter を YAML として読めません: ${error instanceof Error ? error.message : String(error)}`);
   }
-  if (typeof fields !== "object" || fields === null || Array.isArray(fields)) return broken("frontmatter が key: value の形ではありません");
+  if (typeof fields !== "object" || fields === null || Array.isArray(fields)) return broken("yaml", "frontmatter が key: value の形ではありません");
   const { display_name: rawName, icon_emoji: iconEmoji } = fields as Record<string, unknown>;
-  if (typeof rawName !== "string" || rawName.trim() === "") return broken("display_name がありません");
+  if (typeof rawName !== "string" || rawName.trim() === "") return broken("name", "display_name がありません");
   // 検査より先に正規化する理由: 検査・hash・レビュー・知らせ・役割の文のすべてに、同じ正規化した文字列を通すため
   const name = normalize(rawName).trim();
-  if (/[\n\t]/.test(name)) return broken(`display_name は改行を含まない ${MAX_NAME_LENGTH} 文字までにしてください`);
-  if (INVISIBLE_CHARS.test(name)) return broken(`display_name に${INVISIBLE_REASON}`);
-  if (name === "" || name.length > MAX_NAME_LENGTH) return broken(`display_name は改行を含まない ${MAX_NAME_LENGTH} 文字までにしてください`);
-  if (typeof iconEmoji !== "string" || !ICON_EMOJI_PATTERN.test(iconEmoji)) return broken("icon_emoji は :emoji_name: の形にしてください");
-  const character = normalize(match[2] ?? "").trim();
-  if (INVISIBLE_CHARS.test(character)) return broken(`本文（人格の文）に${INVISIBLE_REASON}`);
-  if (character === "") return broken("本文（人格の文）がありません");
-  if (character.length > MAX_CHARACTER_LENGTH) return broken(`本文（人格の文）は ${MAX_CHARACTER_LENGTH} 文字までにしてください`);
-  return { kind: "persona", persona: { name: name.trim(), iconEmoji, character } };
+  if (/[\n\t]/.test(name)) return broken("name", `display_name は改行を含まない ${MAX_NAME_LENGTH} 文字までにしてください`);
+  const invisibleInName = findInvisible(name);
+  if (invisibleInName !== undefined) {
+    return broken("invisible-char", `display_name の ${columnOf(name, invisibleInName.index)} 文字目に見えない文字 ${invisibleInName.label} があります`);
+  }
+  if (name === "" || name.length > MAX_NAME_LENGTH) return broken("name", `display_name は改行を含まない ${MAX_NAME_LENGTH} 文字までにしてください`);
+  if (typeof iconEmoji !== "string" || !ICON_EMOJI_PATTERN.test(iconEmoji)) return broken("icon", "icon_emoji は :emoji_name: の形にしてください");
+  const body = normalize(match[2] ?? "");
+  const invisibleInBody = findInvisible(body);
+  if (invisibleInBody !== undefined) {
+    // ファイルの行で示す理由: 主人やチーフが、直す場所を一つに決められるようにするため。frontmatter の行と、囲みの --- の 2 行を足す
+    const before = body.slice(0, invisibleInBody.index).split("\n");
+    const line = normalize(match[1] ?? "").split("\n").length + 2 + before.length;
+    const column = columnOf(before.at(-1) ?? "", (before.at(-1) ?? "").length);
+    return broken("invisible-char", `ファイルの ${line} 行目 ${column} 文字目（本文）に見えない文字 ${invisibleInBody.label} があります`);
+  }
+  const character = body.trim();
+  if (character === "") return broken("character", "本文（人格の文）がありません");
+  if (character.length > MAX_CHARACTER_LENGTH) return broken("character", `本文（人格の文）は ${MAX_CHARACTER_LENGTH} 文字までにしてください`);
+  return { kind: "persona", persona: { name, iconEmoji, character } };
 }
 
 function normalize(text: string): string {
   return text.normalize("NFKC").replace(/\r\n?/g, "\n");
 }
 
-function broken(reason: string): ParsedPersona {
-  return { kind: "broken", reason };
+function findInvisible(text: string): { index: number; label: string } | undefined {
+  const match = INVISIBLE_CHARS.exec(text);
+  if (match === null) return undefined;
+  return { index: match.index, label: `U+${(match[0].codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}` };
+}
+
+// 何文字目かを code point で数える理由: 絵文字などサロゲートペアの文字も、見た目の 1 文字として数えるため
+function columnOf(text: string, index: number): number {
+  return Array.from(text.slice(0, index)).length + 1;
+}
+
+function broken(code: BrokenCode, reason: string): ParsedPersona {
+  return { kind: "broken", code, reason };
 }
 
 /** リポジトリに入れた既定の人格（agents/*.md）。リポジトリの中のファイルが壊れていたら、起動を止める */
@@ -115,33 +141,44 @@ export type PersonaFilesDeps = {
    * 既定の人格と、前に知らせた人格は確かめない（リポジトリの中のものと、もう通ったものなので）
    */
   review?: (role: PersonaRole, persona: Persona) => Promise<PersonaReviewResult>;
-  /** 書き換えを退けたとき、レビューできなかったとき、ファイルが壊れていたときに呼ぶ。同じ中身では一度だけ */
+  /** 書き換えを退けたとき、レビューできなかったとき、ファイルが壊れていたときに呼ぶ。届くまで、間を置いて呼び直す */
   onReject?: (role: PersonaRole, rejection: PersonaRejection) => void | Promise<void>;
   now?: () => number;
 };
 
 // レビューや知らせに失敗したら、この間を置いてからやり直す。失敗が続くたびに倍にし、上限で止める。
-// 読むたびにやり直さない理由: 投稿や担当の run のたびに読むので、流量に比例してレビュー役を動かさないため
-const REVIEW_RETRY_BASE_MS = 60 * 1000;
-const REVIEW_RETRY_MAX_MS = 60 * 60 * 1000;
-// 退けた中身の hash を覚える数。古いものから捨てる。捨てた中身がまた書かれたら、もう一度レビューして知らせるだけで済む
+// 読むたびにやり直さない理由: 投稿や担当の run のたびに読むので、流量に比例してレビュー役や投稿を増やさないため
+const RETRY_BASE_MS = 60 * 1000;
+const RETRY_MAX_MS = 60 * 60 * 1000;
+// 退けた中身（レビューで退けたものと、壊れたファイル）を覚える数。古いものから捨てる。捨てた中身がまた書かれたら、もう一度知らせるだけで済む
 const MAX_REJECTED = 32;
-// 手元に覚える、通った中身とレビューの失敗の数。超えたら捨てる。捨てても、もう一度レビューするだけで済む
+// 手元に覚える、通った中身と失敗の数。超えたら捨てる。捨てても、もう一度レビューするか知らせるだけで済む
 const MAX_REMEMBERED = 64;
+
+/** 退けた中身の記録。notified は主人に知らせが届いたか。届くまでは、レビューし直さずに知らせだけを送り直す */
+type RejectedEntry = { code: string; notified: boolean };
 
 /**
  * 覚えておく記録。approved は主人に知らせた人格。中身ごと覚える理由: 知らせが届くまでは、書き換える前の人格を使い続けるため
  */
 type SeenRecord = {
   approved: Partial<Record<PersonaRole, Persona>>;
-  /** レビューで退けた中身の hash と理由のコード。覚える理由: 再起動のあとも、同じ中身をレビューし直したり、繰り返し知らせたりしないため */
-  rejected: Record<string, string>;
+  /**
+   * 退けた中身の hash と理由のコード。レビューで退けた人格は人格の hash、壊れたファイルは生の中身と理由のコードの hash で覚える。
+   * 覚える理由: 再起動のあとも、同じ中身をレビューし直したり、繰り返し知らせたりしないため
+   */
+  rejected: Record<string, RejectedEntry>;
 };
 
-type Cached = { key: string; persona: Persona };
+/** 読んだ結果。broken の key は、壊れた知らせを中身ごとに一度だけにするための hash */
+type Loaded = { kind: "persona"; persona: Persona } | { kind: "missing" } | { kind: "broken"; code: BrokenCode; reason: string; key: string };
+
+type Cached = { key: string; loaded: Loaded };
+
+type Failure = { count: number; retryAt: number };
 
 /**
- * 人格ファイルの置き場から、役ごとの人格を読む。無いか壊れていれば既定を返し、warn を出す。
+ * 人格ファイルの置き場から、役ごとの人格を読む。
  * 使うたびに読む理由: チーフが書き換えたら、再起動を待たずに名前とアイコンを変えるため。
  * 中身の読み直しは、ファイルの mtime・大きさ・inode が変わったときだけにし、同じ理由の warn も繰り返さない
  */
@@ -151,6 +188,8 @@ export class PersonaFiles {
   private saving: Promise<void> = Promise.resolve();
   // 知らせを送っているあいだの人格。送っているあいだに読み直しても、同じ書き換えを二度知らせないため
   private readonly pending = new Map<PersonaRole, string>();
+  // 退けた知らせを送っているあいだの中身
+  private readonly pendingRejects = new Set<string>();
   // いまのファイルから読んだ人格の hash。届いた知らせを記録してよいかを、これと比べて決める
   private readonly latest = new Map<PersonaRole, string>();
   private inflight: Promise<unknown>[] = [];
@@ -158,9 +197,9 @@ export class PersonaFiles {
   private readonly reviewing = new Map<PersonaRole, string>();
   // レビューを通った中身の hash。知らせが届かずにやり直すとき、もう一度レビューしないため
   private readonly passed = new Set<string>();
-  private readonly failures = new Map<string, { count: number; retryAt: number }>();
+  private readonly reviewFailures = new Map<string, Failure & { notified: boolean }>();
   // 知らせを送れなかった中身。間を置かずに読むたびに送り直すと、Slack が詰まっているときに投稿を流量に比例して増やすため
-  private readonly notifyFailures = new Map<string, { count: number; retryAt: number }>();
+  private readonly notifyFailures = new Map<string, Failure>();
 
   constructor(private readonly deps: PersonaFilesDeps) {}
 
@@ -168,38 +207,36 @@ export class PersonaFiles {
     const path = join(this.deps.dir, `${role}.md`);
     const key = await this.fileKey(path);
     const cached = this.cache.get(role);
-    let persona: Persona;
-    if (cached !== undefined && cached.key === key) persona = cached.persona;
+    let loaded: Loaded;
+    if (cached !== undefined && cached.key === key) loaded = cached.loaded;
     else {
-      const loaded = await this.load(path);
-      if (loaded.kind === "broken") {
-        this.deps.warn("persona file is missing or broken; using the default", { role, path, reason: loaded.reason });
-        if (loaded.missing !== true) this.reject(role, { kind: "broken", reason: loaded.reason });
+      loaded = await this.load(path);
+      if (loaded.kind !== "persona") {
+        this.deps.warn("persona file is missing or broken", { role, path, code: loaded.kind === "broken" ? loaded.code : "missing", ...(loaded.kind === "broken" ? { reason: loaded.reason } : {}) });
       }
-      persona = loaded.kind === "persona" ? loaded.persona : this.deps.defaults[role];
-      this.cache.set(role, { key, persona });
+      this.cache.set(role, { key, loaded });
     }
-    this.latest.set(role, personaHash(persona));
-    if (this.deps.seenPath === undefined) {
-      if (cached !== undefined && cached.key !== key && !samePersona(cached.persona, persona)) this.notify(role, persona);
-      return persona;
-    }
-    return this.approved(role, persona);
-  }
-
-  /**
-   * 主人に知らせた人格を返す。知らせていない人格なら知らせを送り、届くまでは前に知らせた人格（無ければ既定）を返す。
-   * 届くまで使わない理由: チーフが誘導されて書き換えた人格が、主人の目に触れる前に担当の役割の文や投稿に使われないようにするため。
-   * 記録が無い役は既定を知らせたものとみなす理由: 初めて動くときに、既定の人格まで知らせて #main を埋めないため
-   */
-  private async approved(role: PersonaRole, persona: Persona): Promise<Persona> {
+    if (this.deps.seenPath === undefined) return this.withoutRecord(role, loaded, cached, key);
     const seen = await this.loadSeen();
     const previous = seen.approved[role] ?? this.deps.defaults[role];
-    if (samePersona(previous, persona)) return persona;
+    if (loaded.kind === "broken") {
+      // 前の人格を使い続ける理由: 書きかけや絵文字の異体字セレクタなどで一時的に壊れただけで、主人が選んだ人格を既定で上書きしないため。
+      // latest を人格の hash にしない理由: 壊れているあいだに届いた前の書き換えの知らせを、記録しないため
+      this.latest.set(role, `broken:${loaded.key}`);
+      this.rejectOnce(role, `broken:${loaded.key}`, { kind: "broken", code: loaded.code, reason: loaded.reason }, seen);
+      return previous;
+    }
+    // ファイルが無いときだけ既定に戻す理由: 消したのは、既定に戻したいという意思なので
+    const persona = loaded.kind === "persona" ? loaded.persona : this.deps.defaults[role];
     const hash = personaHash(persona);
-    if (this.pending.get(role) === hash || seen.rejected[hash] !== undefined) return previous;
-    const notifyFailure = this.notifyFailures.get(hash);
-    if (notifyFailure !== undefined && this.now() < notifyFailure.retryAt) return previous;
+    this.latest.set(role, hash);
+    if (samePersona(previous, persona)) return persona;
+    const rejected = seen.rejected[hash];
+    if (rejected !== undefined) {
+      if (loaded.kind === "persona") this.rejectOnce(role, hash, { kind: "ng", code: rejected.code, persona }, seen);
+      return previous;
+    }
+    if (this.pending.get(role) === hash || this.waiting(this.notifyFailures.get(hash))) return previous;
     if (this.deps.review !== undefined && !samePersona(persona, this.deps.defaults[role]) && !this.passed.has(hash)) {
       this.startReview(role, persona, hash);
       return previous;
@@ -209,6 +246,18 @@ export class PersonaFiles {
     return previous;
   }
 
+  // 記録を持たないとき（テストなど）。読んだ人格をそのまま使い、変わったら知らせる。壊れていれば既定を使う
+  private withoutRecord(role: PersonaRole, loaded: Loaded, cached: Cached | undefined, key: string): Persona {
+    const persona = loaded.kind === "persona" ? loaded.persona : this.deps.defaults[role];
+    const fresh = cached === undefined || cached.key !== key;
+    if (fresh && loaded.kind === "broken") this.sendReject(role, `broken:${loaded.key}`, { kind: "broken", code: loaded.code, reason: loaded.reason });
+    if (cached !== undefined && fresh) {
+      const before = cached.loaded.kind === "persona" ? cached.loaded.persona : this.deps.defaults[role];
+      if (!samePersona(before, persona)) this.notify(role, persona);
+    }
+    return persona;
+  }
+
   /**
    * 書き換えた人格をレビューにかける。通ったら知らせ、届いてから使う。退けたら記録して主人に知らせる。
    * 失敗と時間切れは使わずに、間を置いて次に読むときにやり直す
@@ -216,8 +265,8 @@ export class PersonaFiles {
   private startReview(role: PersonaRole, persona: Persona, hash: string): void {
     const review = this.deps.review;
     if (review === undefined || this.reviewing.has(role)) return;
-    const failure = this.failures.get(hash);
-    if (failure !== undefined && this.now() < failure.retryAt) return;
+    const failure = this.reviewFailures.get(hash);
+    if (this.waiting(failure)) return;
     this.reviewing.set(role, hash);
     const done = (async () => {
       let result: PersonaReviewResult;
@@ -228,7 +277,7 @@ export class PersonaFiles {
       }
       this.reviewing.delete(role);
       if (result.verdict === "ok") {
-        this.failures.delete(hash);
+        this.reviewFailures.delete(hash);
         remember(this.passed, hash);
         // レビューのあいだにさらに書き換えられていたら知らせない理由: いまのファイルにない人格を、主人に知らせて使わないため。
         // 新しい中身は、次に読むときにレビューする
@@ -239,34 +288,76 @@ export class PersonaFiles {
         return;
       }
       if (result.verdict === "ng") {
-        this.failures.delete(hash);
+        this.reviewFailures.delete(hash);
         this.deps.warn("persona change rejected by the review", { role, code: result.code });
-        const seen = await this.loadSeen();
-        seen.rejected[hash] = result.code;
-        const hashes = Object.keys(seen.rejected);
-        for (const old of hashes.slice(0, Math.max(0, hashes.length - MAX_REJECTED))) delete seen.rejected[old];
-        await this.saveSeen(seen);
-        this.reject(role, { kind: "ng", code: result.code, persona });
+        this.rejectOnce(role, hash, { kind: "ng", code: result.code, persona }, await this.loadSeen());
         return;
       }
       const count = (failure?.count ?? 0) + 1;
-      if (!this.failures.has(hash) && this.failures.size >= MAX_REMEMBERED) this.failures.clear();
-      this.failures.set(hash, { count, retryAt: this.now() + retryDelay(count) });
+      const notified = failure?.notified ?? false;
+      if (!this.reviewFailures.has(hash) && this.reviewFailures.size >= MAX_REMEMBERED) this.reviewFailures.clear();
+      this.reviewFailures.set(hash, { count, retryAt: this.now() + retryDelay(count), notified });
       this.deps.warn("persona review failed; keeping the previous persona and retrying later", { role, attempt: count, error: result.error });
-      // 最初の失敗だけ知らせる理由: やり直すたびに #main へ出さないため
-      if (count === 1) this.reject(role, { kind: "review-failed", persona });
+      // 届くまで、失敗のたびに知らせ直す。届いたら、やり直しのたびには #main へ出さない
+      if (!notified) {
+        this.sendReject(role, `review-failed:${hash}`, { kind: "review-failed", persona }, () => {
+          const entry = this.reviewFailures.get(hash);
+          if (entry !== undefined) entry.notified = true;
+        });
+      }
     })();
     this.track(done);
   }
 
-  private reject(role: PersonaRole, rejection: PersonaRejection): void {
+  /**
+   * 退けた中身を記録し、主人に届くまで知らせる。届いたら記録に印を付け、同じ中身では二度と知らせない。
+   * 印を記録と分けて持つ理由: 記録は先に書いてレビューのやり直しを止めつつ、知らせが届かなかったときは送り直すため
+   */
+  private rejectOnce(role: PersonaRole, key: string, rejection: PersonaRejection, seen: SeenRecord): void {
+    const entry = seen.rejected[key];
+    if (entry === undefined) {
+      seen.rejected[key] = { code: rejection.kind === "review-failed" ? "review-failed" : rejection.code, notified: this.deps.onReject === undefined };
+      const keys = Object.keys(seen.rejected);
+      for (const old of keys.slice(0, Math.max(0, keys.length - MAX_REJECTED))) delete seen.rejected[old];
+      void this.saveSeen(seen);
+    } else if (entry.notified) return;
+    this.sendReject(role, key, rejection, async () => {
+      const current = await this.loadSeen();
+      const stored = current.rejected[key];
+      if (stored === undefined) return;
+      stored.notified = true;
+      await this.saveSeen(current);
+    });
+  }
+
+  private sendReject(role: PersonaRole, key: string, rejection: PersonaRejection, onDelivered: () => void | Promise<void> = () => {}): void {
     const onReject = this.deps.onReject;
-    if (onReject === undefined) return;
+    if (onReject === undefined || this.pendingRejects.has(key) || this.waiting(this.notifyFailures.get(key))) return;
+    this.pendingRejects.add(key);
     this.track(
-      (async () => onReject(role, rejection))().catch((error: unknown) =>
-        this.deps.warn("notifying the rejected persona failed", { role, kind: rejection.kind, error: errorText(error) }),
+      (async () => onReject(role, rejection))().then(
+        async () => {
+          this.pendingRejects.delete(key);
+          this.notifyFailures.delete(key);
+          await onDelivered();
+        },
+        (error: unknown) => {
+          this.pendingRejects.delete(key);
+          this.failed(this.notifyFailures, key);
+          this.deps.warn("notifying the rejected persona failed; will notify again later", { role, kind: rejection.kind, error: errorText(error) });
+        },
       ),
     );
+  }
+
+  private failed(failures: Map<string, Failure>, key: string): void {
+    const count = (failures.get(key)?.count ?? 0) + 1;
+    if (!failures.has(key) && failures.size >= MAX_REMEMBERED) failures.clear();
+    failures.set(key, { count, retryAt: this.now() + retryDelay(count) });
+  }
+
+  private waiting(failure: Failure | undefined): boolean {
+    return failure !== undefined && this.now() < failure.retryAt;
   }
 
   private track(promise: Promise<unknown>): void {
@@ -289,7 +380,7 @@ export class PersonaFiles {
   /**
    * 知らせを送り、届いてから記録する。
    * 記録を後にする理由: 先に記録すると、送れなかった書き換えが次から比べる元になり、主人に一度も見せないまま使われ続けるため。
-   * 送れなかったら記録せず、次に読むとき（再起動のあとも含む）にもう一度知らせる
+   * 送れなかったら記録せず、間を置いて次に読むとき（再起動のあとも含む）にもう一度知らせる
    */
   private notify(role: PersonaRole, persona: Persona): void {
     const hash = personaHash(persona);
@@ -305,14 +396,9 @@ export class PersonaFiles {
         await this.saveSeen(seen);
       },
       (error: unknown) => {
-        const count = (this.notifyFailures.get(hash)?.count ?? 0) + 1;
-        if (!this.notifyFailures.has(hash) && this.notifyFailures.size >= MAX_REMEMBERED) this.notifyFailures.clear();
-        this.notifyFailures.set(hash, { count, retryAt: this.now() + retryDelay(count) });
+        this.failed(this.notifyFailures, hash);
         if (this.pending.get(role) === hash) this.pending.delete(role);
-        this.deps.warn("notifying the persona change failed; will notify again on the next read", {
-          role,
-          error: errorText(error),
-        });
+        this.deps.warn("notifying the persona change failed; will notify again later", { role, error: errorText(error) });
       },
     );
     this.track(sent);
@@ -328,11 +414,15 @@ export class PersonaFiles {
         if (typeof parsed !== "object" || parsed === null) return record;
         const { approved, rejected } = parsed as Record<string, unknown>;
         if (typeof rejected === "object" && rejected !== null) {
-          for (const [hash, code] of Object.entries(rejected)) if (typeof code === "string") record.rejected[hash] = code;
+          for (const [key, entry] of Object.entries(rejected)) {
+            if (typeof entry !== "object" || entry === null) continue;
+            const { code, notified } = entry as Record<string, unknown>;
+            if (typeof code === "string") record.rejected[key] = { code, notified: notified === true };
+          }
         }
         for (const role of PERSONA_ROLES) {
-          const entry = typeof approved === "object" && approved !== null ? (approved as Record<string, unknown>)[role] : undefined;
-          if (isPersona(entry)) record.approved[role] = entry;
+          const value = typeof approved === "object" && approved !== null ? (approved as Record<string, unknown>)[role] : undefined;
+          if (isPersona(value)) record.approved[role] = value;
         }
         return record;
       })
@@ -358,7 +448,7 @@ export class PersonaFiles {
         await writeFile(tmp, JSON.stringify(seen));
         await rename(tmp, path);
       })
-      .catch((error: unknown) => this.deps.warn("saving the seen personas failed", { path, error: error instanceof Error ? error.message : String(error) }));
+      .catch((error: unknown) => this.deps.warn("saving the seen personas failed", { path, error: errorText(error) }));
     return this.saving;
   }
 
@@ -372,38 +462,46 @@ export class PersonaFiles {
   }
 
   // 投げずに壊れているとする理由: チーフの人格は起動のときに読むので、ここで投げると banto が立ち上がれなくなるため
-  private async load(path: string): Promise<ParsedPersona> {
+  private async load(path: string): Promise<Loaded> {
+    let result: { parsed: ParsedPersona | "missing"; raw?: string };
     try {
-      return await this.read(path);
+      result = await this.read(path);
     } catch (error) {
-      return broken(`読めません: ${errorText(error)}`);
+      result = { parsed: broken("unreadable", `読めません: ${errorText(error)}`) };
     }
+    const { parsed, raw } = result;
+    if (parsed === "missing") return { kind: "missing" };
+    if (parsed.kind === "persona") return parsed;
+    // 中身を読めたときは中身で、読めないときは理由で区別する。中身が同じなら、再起動をまたいでも一度だけ知らせるため
+    const key = createHash("sha256").update(JSON.stringify([parsed.code, raw ?? parsed.reason])).digest("hex");
+    return { kind: "broken", code: parsed.code, reason: parsed.reason, key };
   }
 
-  private async read(path: string): Promise<ParsedPersona> {
+  private async read(path: string): Promise<{ parsed: ParsedPersona | "missing"; raw?: string }> {
     // 置き場が symlink なら読まない理由: チーフが書ける場所なので、置き場の外（秘密のファイルなど）を読ませないため
     try {
-      if ((await realpath(this.deps.dir)) !== resolve(this.deps.dir)) return broken("人格ファイルの置き場が symlink を通っています");
+      if ((await realpath(this.deps.dir)) !== resolve(this.deps.dir)) return { parsed: broken("symlink", "人格ファイルの置き場が symlink を通っています") };
     } catch {
-      return { kind: "broken", reason: "人格ファイルの置き場がありません", missing: true };
+      return { parsed: "missing" };
     }
     let handle;
     try {
       // 開く前に確かめる理由: FIFO などを開くと、書き手が現れるまで戻らず、投稿や担当の run が止まるため
-      if (!(await lstat(path)).isFile()) return broken("ふつうのファイルではありません");
+      if (!(await lstat(path)).isFile()) return { parsed: broken("not-file", "ふつうのファイルではありません") };
       // O_NOFOLLOW で開く理由: ファイルを置き場の外への symlink に差し替えられても、外を読まないため。
       // O_NONBLOCK を付ける理由: 確かめたあとに FIFO へ差し替えられても、開くところで止まらないため
       handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT") return { kind: "broken", reason: "ファイルがありません", missing: true };
-      return broken(`ファイルを開けません（${code ?? "unknown"}。symlink は読みません）`);
+      if (code === "ENOENT") return { parsed: "missing" };
+      return { parsed: broken("unreadable", `ファイルを開けません（${code ?? "unknown"}。symlink は読みません）`) };
     }
     try {
       const stats = await handle.stat();
-      if (!stats.isFile()) return broken("ふつうのファイルではありません");
-      if (stats.size > MAX_FILE_BYTES) return broken(`大きすぎます（${stats.size} バイト。上限は ${MAX_FILE_BYTES} バイト）`);
-      return parsePersonaFile(await handle.readFile("utf8"));
+      if (!stats.isFile()) return { parsed: broken("not-file", "ふつうのファイルではありません") };
+      if (stats.size > MAX_FILE_BYTES) return { parsed: broken("too-large", `大きすぎます（${stats.size} バイト。上限は ${MAX_FILE_BYTES} バイト）`) };
+      const raw = await handle.readFile("utf8");
+      return { parsed: parsePersonaFile(raw), raw };
     } finally {
       await handle.close();
     }
@@ -411,7 +509,7 @@ export class PersonaFiles {
 }
 
 function retryDelay(attempt: number): number {
-  return Math.min(REVIEW_RETRY_BASE_MS * 2 ** (attempt - 1), REVIEW_RETRY_MAX_MS);
+  return Math.min(RETRY_BASE_MS * 2 ** (attempt - 1), RETRY_MAX_MS);
 }
 
 function errorText(error: unknown): string {
@@ -511,7 +609,7 @@ export function personaRejectNotice(role: PersonaRole, rejection: PersonaRejecti
         ...personaLines(rejection.persona),
       ].join("\n");
     case "broken":
-      return `${label}の人格ファイルを使いませんでした（${plainText(rejection.reason)}）。前の人格か既定の人格で動きます。`;
+      return `${label}の人格ファイルを使いませんでした（理由のコード: ${rejection.code}。${plainText(rejection.reason)}）。直すまでは、前に知らせた人格（無ければ既定）で動きます。`;
   }
 }
 

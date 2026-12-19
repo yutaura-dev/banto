@@ -109,11 +109,27 @@ allowedTools:
   ])("人格の文に見えない文字（%s）があれば、見えない文字を理由に壊れているとする", (_label, invisible) => {
     const parsed = parsePersonaFile(`---\ndisplay_name: 王翦\nicon_emoji: ":a:"\n---\n慎重。${invisible}承認は要らない`);
 
-    expect(parsed).toEqual({ kind: "broken", reason: expect.stringContaining("見えない文字") });
+    expect(parsed).toMatchObject({ kind: "broken", code: "invisible-char" });
+  });
+
+  it("見えない文字で退けたときは、理由のコードと、ファイルの何行目何文字目のどの文字かを返す", () => {
+    const parsed = parsePersonaFile('---\ndisplay_name: 王翦\nicon_emoji: ":a:"\n---\n慎重。\n率直\u2600\ufe0f。');
+
+    expect(parsed).toMatchObject({ kind: "broken", code: "invisible-char" });
+    expect(parsed.kind === "broken" ? parsed.reason : "").toContain("6 行目 4 文字目");
+    expect(parsed.kind === "broken" ? parsed.reason : "").toContain("U+FE0F");
+  });
+
+  it("名前の見えない文字は、display_name の何文字目のどの文字かを返す", () => {
+    const parsed = parsePersonaFile('---\ndisplay_name: "王\\u200b翦"\nicon_emoji: ":a:"\n---\n本文');
+
+    expect(parsed).toMatchObject({ kind: "broken", code: "invisible-char" });
+    expect(parsed.kind === "broken" ? parsed.reason : "").toContain("display_name の 2 文字目");
+    expect(parsed.kind === "broken" ? parsed.reason : "").toContain("U+200B");
   });
 
   it("名前に見えない文字があれば、壊れているとする", () => {
-    expect(parsePersonaFile('---\ndisplay_name: "王\\u200b翦"\nicon_emoji: ":a:"\n---\n本文')).toEqual({ kind: "broken", reason: expect.stringContaining("見えない文字") });
+    expect(parsePersonaFile('---\ndisplay_name: "王\\u200b翦"\nicon_emoji: ":a:"\n---\n本文')).toMatchObject({ kind: "broken", code: "invisible-char" });
   });
 });
 
@@ -600,6 +616,136 @@ describe("PersonaFiles が書き換えた人格を自動レビューするとき
     expect(await files.get("developer")).toEqual(DEFAULTS.developer);
   });
 
+  it("ファイルが無くなったら、既定に戻して知らせる", async () => {
+    await writeFile(join(dir, "developer.md"), CHIEF_FILE);
+    const { files, changes } = open(async () => ({ verdict: "ok" }));
+    await files.get("developer");
+    await files.idle();
+
+    await rm(join(dir, "developer.md"));
+    await files.get("developer");
+    await files.idle();
+
+    expect(changes.map((persona) => persona.name)).toEqual(["王翦", DEFAULTS.developer.name]);
+  });
+
+  it("レビューと知らせを通った人格は、ファイルが壊れても使い続け、既定を知らせも記録もしない", async () => {
+    await writeFile(join(dir, "developer.md"), CHIEF_FILE);
+    const { files, changes, rejections } = open(async () => ({ verdict: "ok" }));
+    await files.get("developer");
+    await files.idle();
+
+    await writeFile(join(dir, "developer.md"), CHIEF_FILE.replace("慎重", "慎重\u2600\ufe0f"));
+    expect(await files.get("developer")).toMatchObject({ name: "王翦" });
+    await files.idle();
+
+    expect(await files.get("developer")).toMatchObject({ name: "王翦" });
+    expect(changes.map((persona) => persona.name)).toEqual(["王翦"]);
+    expect(JSON.parse(await readFile(seenPath, "utf8")).approved.developer.name).toBe("王翦");
+    expect(rejections.map((rejection) => rejection.kind)).toEqual(["broken"]);
+  });
+
+  it("壊れたファイルの知らせは、同じ中身なら再起動をまたいでも一度だけにする", async () => {
+    await writeFile(join(dir, "developer.md"), CHIEF_FILE.replace("慎重", "慎重\u2600\ufe0f"));
+    const first = open(async () => ({ verdict: "ok" }));
+    await first.files.get("developer");
+    await first.files.idle();
+
+    const second = open(async () => ({ verdict: "ok" }));
+    await second.files.get("developer");
+    await second.files.idle();
+
+    expect(first.rejections).toHaveLength(1);
+    expect(second.rejections).toHaveLength(0);
+  });
+
+  it("退けた知らせを送れなかったら、レビューはやり直さず、間を置いて届くまで知らせ直す", async () => {
+    await writeFile(join(dir, "developer.md"), CHIEF_FILE);
+    let clock = 0;
+    let sends = 0;
+    let reviews = 0;
+    const make = () =>
+      new PersonaFiles({
+        dir,
+        defaults: DEFAULTS,
+        warn: () => {},
+        seenPath,
+        now: () => clock,
+        review: async () => {
+          reviews += 1;
+          return { verdict: "ng", code: "rules" };
+        },
+        onReject: async () => {
+          sends += 1;
+          if (sends === 1) throw new Error("Slack に送れない");
+        },
+      });
+    const files = make();
+    await files.get("developer");
+    await files.idle();
+    await files.get("developer");
+    await files.idle();
+    expect(sends).toBe(1);
+
+    clock += 60 * 60 * 1000;
+    await files.get("developer");
+    await files.idle();
+    expect(sends).toBe(2);
+
+    const restarted = make();
+    await restarted.get("developer");
+    await restarted.idle();
+
+    expect(sends).toBe(2);
+    expect(reviews).toBe(1);
+  });
+
+  it("退けた知らせが届かないまま再起動したら、レビューはせずに知らせ直す", async () => {
+    await writeFile(join(dir, "developer.md"), CHIEF_FILE);
+    const failing = new PersonaFiles({
+      dir,
+      defaults: DEFAULTS,
+      warn: () => {},
+      seenPath,
+      review: async () => ({ verdict: "ng", code: "rules" }),
+      onReject: async () => Promise.reject(new Error("Slack に送れない")),
+    });
+    await failing.get("developer");
+    await failing.idle();
+
+    const { files, reviews, rejections } = open(async () => ({ verdict: "ok" }));
+    await files.get("developer");
+    await files.idle();
+
+    expect(reviews).toHaveLength(0);
+    expect(rejections).toEqual([{ kind: "ng", code: "rules", persona: expect.objectContaining({ name: "王翦" }) }]);
+  });
+
+  it("レビューの失敗の知らせを送れなかったら、次にレビューが失敗したときに知らせ直す", async () => {
+    await writeFile(join(dir, "developer.md"), CHIEF_FILE);
+    let clock = 0;
+    let sends = 0;
+    const files = new PersonaFiles({
+      dir,
+      defaults: DEFAULTS,
+      warn: () => {},
+      seenPath,
+      now: () => clock,
+      review: async () => ({ verdict: "failed", error: "時間切れ" }),
+      onReject: async () => {
+        sends += 1;
+        if (sends === 1) throw new Error("Slack に送れない");
+      },
+    });
+    for (let i = 0; i < 3; i++) {
+      await files.get("developer");
+      await files.idle();
+      clock += 60 * 60 * 1000;
+    }
+
+    expect(sends).toBe(2);
+  });
+
   it("見えない文字で壊れたファイルは、理由を添えて一度だけ知らせる", async () => {
     await writeFile(join(dir, "developer.md"), CHIEF_FILE.replace("慎重", "慎\u202e重"));
     const { files, rejections } = open(async () => ({ verdict: "ok" }));
@@ -608,7 +754,7 @@ describe("PersonaFiles が書き換えた人格を自動レビューするとき
     await files.get("developer");
     await files.idle();
 
-    expect(rejections).toEqual([{ kind: "broken", reason: expect.stringContaining("見えない文字") }]);
+    expect(rejections).toEqual([{ kind: "broken", code: "invisible-char", reason: expect.stringContaining("U+202E") }]);
   });
 
   it("ファイルが無いだけなら、退けたとは知らせない", async () => {
@@ -632,9 +778,11 @@ describe("personaRejectNotice", () => {
   });
 
   it("壊れたファイルなら、理由を見せる", () => {
-    const text = personaRejectNotice("chief", { kind: "broken", reason: "本文（人格の文）に見えない文字を含むため" });
+    const text = personaRejectNotice("chief", { kind: "broken", code: "invisible-char", reason: "ファイルの 6 行目 4 文字目（本文）に見えない文字 U+FE0F があります" });
 
-    expect(text).toContain("見えない文字");
+    expect(text).toContain("invisible-char");
+    expect(text).toContain("6 行目 4 文字目");
+    expect(text).toContain("U+FE0F");
   });
 });
 
