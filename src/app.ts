@@ -236,8 +236,9 @@ const reviewPullRequest = createReviewRunner({
       createReviewWorkspace(config.reviewsRoot, await syncReviewMirror(config.reviewMirrorsRoot, pr, git, signal === undefined ? {} : { signal }), pr.headSha, git),
     remove: (dir) => removeReviewWorkspace(dir, git),
   },
-  // mirror の鎖に並べる理由: base の fetch が、同じ mirror の sync が消す fetch の残骸と取り違えられないようにするため
-  materials: (source, pr) => onReviewMirror(source, () => fetchReviewMaterials(source, pr, runGh, git)),
+  // git の操作を mirror の鎖に並べる理由: base の fetch が、同じ mirror の sync が消す fetch の残骸と取り違えられないようにするため
+  materials: (source, pr, signal) =>
+    fetchReviewMaterials(source, pr, runGh, git, { ...(signal === undefined ? {} : { signal }), onMirror: (task) => onReviewMirror(source, task, signal) }),
   pluginSource: () => installedPluginPath(join(homedir(), ".claude", "plugins", "installed_plugins.json"), REVIEWER_PLUGIN_NAME),
 });
 const router = new WorkerRouter({

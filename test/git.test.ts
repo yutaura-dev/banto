@@ -207,8 +207,31 @@ describe("withSubmoduleBoundary", () => {
     expect(() => withSubmoduleBoundary(["diff", "--ignore-submodules=untracked"])).toThrow("submodule");
   });
 
+  it("略した形や打ち消す形の --ignore-submodules は、受け付ける形でなければ投げる", () => {
+    for (const option of ["--ignore-sub=none", "--ign=none", "--ignore-submodule=untracked", "--no-ignore-submodules", "--no-ign"]) {
+      expect(() => withSubmoduleBoundary(["diff", option])).toThrow("submodule");
+    }
+    expect(withSubmoduleBoundary(["status", "--ignore-submodules=dirty"])).toEqual(["status", "--ignore-submodules=dirty", "--ignore-submodules=dirty"]);
+  });
+
+  it("-C と -c のほかの全体の option は、= の形だけを受け付ける", () => {
+    expect(withSubmoduleBoundary(["--git-dir=/x", "status"])).toEqual(["--git-dir=/x", "status", "--ignore-submodules=dirty"]);
+    expect(() => withSubmoduleBoundary(["--git-dir", "/x", "status"])).toThrow("全体の option");
+    expect(() => withSubmoduleBoundary(["--no-pager", "status"])).toThrow("全体の option");
+    expect(() => defaultGitTimeout(["--work-tree", "/x", "fetch"])).toThrow("全体の option");
+  });
+
   it("-- のあとのパスは指定として読まない", () => {
     expect(withSubmoduleBoundary(["diff", "--", "--ignore-submodules=none"])).toEqual(["diff", "--ignore-submodules=dirty", "--", "--ignore-submodules=none"]);
+  });
+});
+
+describe("createGit の失敗", () => {
+  it("git が失敗したら、どの repo で失敗したかをエラーに入れる", async () => {
+    const error = await rejection(createGit()(["rev-parse", "--verify", "refs/heads/no-such-branch"], { cwd: checkout, repo: checkoutRepo(checkout) }));
+
+    expect(error.message).toContain("git rev-parse が失敗しました");
+    expect(error.message).toContain(checkout);
   });
 });
 
@@ -244,10 +267,45 @@ describe("createGit の期限", () => {
     await expect(slow(["status"], { cwd: base, timeout: 600 })).rejects.toThrow();
   });
 
-  it("期限切れなら、どの git がどれだけの期限で切れたかの分かるエラーにする", async () => {
+  it("本体が期限切れなら、どの git がどの repo でどれだけの期限で切れたかの分かるエラーにする", async () => {
+    // 前段の config の読み取りはすぐ終わり、本体だけ遅い git
+    await writeFile(join(fakeBin, "git"), '#!/bin/sh\ncase "$*" in *--get-regexp*) exit 1;; esac\nsleep 0.4\n');
     const slow = createGit({ env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ""}` } });
 
-    await expect(slow(["fetch", "origin"], { cwd: base, timeout: 300 })).rejects.toThrow("git fetch が 300ms で期限切れ");
+    const error = await rejection(slow(["fetch", "origin"], { cwd: base, timeout: 300 }));
+
+    expect(error.message).toContain("git fetch が 300ms で期限切れ");
+    expect(error.message).toContain(base);
+    expect(error.message).not.toContain("前段");
+  });
+
+  it("前段の config の読み取りが期限切れなら、本体の期限切れと見分けられるエラーにする", async () => {
+    const slow = createGit({ env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ""}` } });
+
+    const error = await rejection(slow(["fetch", "origin"], { cwd: base, timeout: 300 }));
+
+    expect(error.message).toContain("git fetch の前段");
+    expect(error.message).toContain("期限切れ");
+    expect(error.message).toContain(base);
+  });
+
+  it("期限で止めた git が抜けたら、猶予のあとの SIGKILL を送らない", async () => {
+    const slow = createGit({ env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ""}` }, killGraceMs: 100 });
+    const sent: unknown[] = [];
+    const originalKill = process.kill;
+    process.kill = ((pid: number, signal?: string | number) => {
+      sent.push(signal);
+      return originalKill(pid, signal);
+    }) as typeof process.kill;
+    try {
+      await expect(slow(["status"], { cwd: base, timeout: 200 })).rejects.toThrow();
+      await Bun.sleep(300);
+    } finally {
+      process.kill = originalKill;
+    }
+
+    expect(sent).toContain("SIGTERM");
+    expect(sent).not.toContain("SIGKILL");
   });
 
   it("期限切れなら、git が起こした子のプロセス（ssh など）も止める", async () => {
@@ -264,6 +322,16 @@ describe("createGit の期限", () => {
     for (const pid of children) expect(await isRunning(pid)).toBe(false);
   });
 });
+
+async function rejection(promise: Promise<unknown>): Promise<Error> {
+  try {
+    await promise;
+  } catch (error) {
+    if (error instanceof Error) return error;
+    throw new Error(`Error でないものが投げられました: ${String(error)}`);
+  }
+  throw new Error("投げられませんでした");
+}
 
 /** ps で見て、止まっていない（無い・ゾンビでない）か */
 async function isRunning(pid: string): Promise<boolean> {
@@ -296,7 +364,7 @@ describe("createGit が git に渡す環境", () => {
   it("HTTP と ssh で、応えない相手から git が自分でも抜けるようにする", async () => {
     const seen = await envSeenByGit({});
 
-    expect(Number(seen.GIT_HTTP_LOW_SPEED_LIMIT)).toBeGreaterThan(0);
+    expect(seen.GIT_HTTP_LOW_SPEED_LIMIT).toBe("1");
     expect(Number(seen.GIT_HTTP_LOW_SPEED_TIME)).toBeGreaterThan(0);
     expect(seen.GIT_SSH_COMMAND).toContain("ConnectTimeout=");
     expect(seen.GIT_SSH_COMMAND).toContain("ServerAliveInterval=");

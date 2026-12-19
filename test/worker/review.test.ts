@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
+  redactUrlCredentials,
   escalationReasons,
   fixPrompt,
   isSensitivePath,
@@ -393,6 +394,24 @@ describe("confineLocations", () => {
       "（場所の形が読めません）",
       "（場所の形が読めません）",
     ]);
+  });
+});
+
+describe("redactUrlCredentials", () => {
+  it("URL の scheme から host の前の最後の @ までを伏せる", () => {
+    expect(redactUrlCredentials("fatal: unable to access 'https://someone:t0ken@github.com/o/r.git/': timeout")).toBe("fatal: unable to access 'https://***@github.com/o/r.git/': timeout");
+  });
+
+  it("userinfo に / ' \" @ が入っていても伏せる", () => {
+    for (const secret of ["us/er:p@ss", "a'b:c\"d", "x:y@z@w", "p/a'th\"@q"]) {
+      const redacted = redactUrlCredentials(`remote https://${secret}@github.com/o/r.git failed`);
+
+      expect(redacted).toBe("remote https://***@github.com/o/r.git failed");
+    }
+  });
+
+  it("認証情報の無い URL は変えない", () => {
+    expect(redactUrlCredentials("see https://github.com/o/r/pull/1 and ssh://github.com/o/r")).toBe("see https://github.com/o/r/pull/1 and ssh://github.com/o/r");
   });
 });
 

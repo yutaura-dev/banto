@@ -284,8 +284,10 @@ export class WorkerRouter {
   private async start(threadId: string, sessionId: string, target: RepoTarget, prompt: string, reply: LazyReply, record: RunRecord): Promise<RunEnd> {
     const workspace = await this.deps.workspaces.prepare(target, sessionId);
     if (!workspace.ok) {
-      reply.push({ kind: "text", text: `手代を動かせませんでした: ${workspace.error}` });
-      this.deps.observer?.finished(threadId, { ok: false, error: workspace.error });
+      // 伏字を通す理由: git の失敗の文は remote の URL をそのまま含み、スレッドと番頭に出るため
+      const error = errorLine(workspace.error);
+      reply.push({ kind: "text", text: `手代を動かせませんでした: ${error}` });
+      this.deps.observer?.finished(threadId, { ok: false, error });
       await reply.finish();
       return "finished";
     }
@@ -298,8 +300,9 @@ export class WorkerRouter {
   private async resume(threadId: string, session: WorkerSession, prompt: string, reply: LazyReply, record: RunRecord): Promise<RunEnd> {
     const restored = await this.deps.workspaces.restore(session.cwd);
     if (!restored.ok) {
-      reply.push({ kind: "text", text: `手代を動かせませんでした: ${restored.error}` });
-      this.deps.observer?.finished(threadId, { ok: false, error: restored.error });
+      const error = errorLine(restored.error);
+      reply.push({ kind: "text", text: `手代を動かせませんでした: ${error}` });
+      this.deps.observer?.finished(threadId, { ok: false, error });
       await reply.finish();
       return "finished";
     }
@@ -311,7 +314,7 @@ export class WorkerRouter {
   private async continueReview(threadId: string, session: WorkerSession, reply: LazyReply, record: RunRecord, progress: ReviewProgress): Promise<RunEnd> {
     const restored = await this.deps.workspaces.restore(session.cwd);
     if (!restored.ok) {
-      return this.endStage(threadId, progress, new Set(), { reason: "restore-failed", error: `作業場所を戻せず、レビューを続けられませんでした: ${restored.error}` });
+      return this.endStage(threadId, progress, new Set(), { reason: "restore-failed", error: `作業場所を戻せず、レビューを続けられませんでした: ${errorLine(restored.error)}` });
     }
     if (restored.recreated) await this.note(reply, recreatedNote(session.sessionId));
     return this.reviewStage(threadId, session, reply, record, progress, CONTINUE_AFTER_RESTART);

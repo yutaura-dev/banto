@@ -298,7 +298,8 @@ export function errorLine(text: string): string {
   return clip(oneLine(redactUrlCredentials(text)), MAX_ERROR_CHARS);
 }
 
-const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@'"]+@/gi;
+// host の前で止めずに最後の @ まで伏せる理由: userinfo に / ' " @ が入りうるため。パスの @ で伏せすぎても、漏らすよりよい
+const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]*:\/\/)\S*@/gi;
 
 export function redactUrlCredentials(text: string): string {
   return text.replace(URL_CREDENTIALS, "$1***@");

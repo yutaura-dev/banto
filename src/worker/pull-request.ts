@@ -2,7 +2,7 @@ import { bareRepo, checkoutRepo, type Git, type GitRepo } from "../git";
 import type { PullRequestRef } from "./review";
 import type { RepoTarget } from "./target";
 
-export type CommandRunner = (command: string, args: string[], options: { cwd: string; timeout: number }) => Promise<{ stdout: string }>;
+export type CommandRunner = (command: string, args: string[], options: { cwd: string; timeout: number; signal?: AbortSignal }) => Promise<{ stdout: string }>;
 
 /**
  * 手代の worktree。checkout は元の checkout、repo は worktree を名指した git の場所（src/git.ts）。
@@ -103,28 +103,34 @@ const REGULAR_FILE_MODES = new Set(["100644", "100755"]);
  * 引用の要る名前まで、-z の出力で漏れなく取るため。
  * 取れなければ投げる。差分を読めないまま「問題なし」にさせないため
  */
-export async function fetchReviewMaterials(mirror: string, pr: PullRequestRef, run: CommandRunner, git: Git): Promise<ReviewMaterials> {
+export async function fetchReviewMaterials(mirror: string, pr: PullRequestRef, run: CommandRunner, git: Git, options: ReviewMaterialsOptions = {}): Promise<ReviewMaterials> {
   assertPullRequestNumber(pr.number);
-  const inCheckout = (args: string[]) => gitOrThrow(git, args, mirror, bareRepo(mirror));
+  const { signal } = options;
+  const inCheckout = (args: string[]) => gitOrThrow(git, args, mirror, bareRepo(mirror), signal);
   const [, owner, name] = PR_URL.exec(pr.url) ?? [];
   if (owner === undefined || name === undefined) throw new Error(`PR の URL の形を読めませんでした: ${pr.url}`);
   // --repo で名指す理由: gh に checkout の remote を git で読ませないため
-  const detailsText = await runOrThrow(run, "gh", ["pr", "view", String(pr.number), "--repo", `${owner}/${name}`, "--json", "title,body,baseRefName,baseRefOid,headRefName,headRefOid"], mirror);
+  const detailsText = await runOrThrow(run, "gh", ["pr", "view", String(pr.number), "--repo", `${owner}/${name}`, "--json", "title,body,baseRefName,baseRefOid,headRefName,headRefOid"], mirror, signal);
   const details = JSON.parse(detailsText) as Record<string, unknown>;
   if (details.headRefOid !== pr.headSha) throw new Error(`差分を取るあいだに PR の head が ${pr.headSha} から動きました`);
   const { baseRefName, baseRefOid } = details;
   if (typeof baseRefName !== "string" || !BRANCH_NAME.test(baseRefName) || typeof baseRefOid !== "string" || !SHA.test(baseRefOid)) {
     throw new Error("PR の base の名前か SHA の形を読めませんでした");
   }
-  // base を取ってくる理由: worktree を作ったあとに base が進んでいると、手元に base の SHA が無く merge-base を引けないため。
-  // --no-write-fetch-head にする理由: 使うのは object だけで、FETCH_HEAD を同じ mirror の別の fetch と書き合わないため
-  await inCheckout(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", `refs/heads/${baseRefName}`]);
-  const mergeBase = (await inCheckout(["merge-base", baseRefOid, pr.headSha])).trim();
-  const files = parseNameStatus(await inCheckout(["diff", "--name-status", "-z", "--find-renames", "--no-ext-diff", mergeBase, pr.headSha]));
-  if (files.length === 0) throw new Error(`PR #${pr.number} に変えたファイルがありません`);
-  // --no-ext-diff と --no-textconv を付ける理由: PR の .gitattributes から、主人の設定にある外部の diff を動かさせないため
-  const diff = await inCheckout(["diff", "--patch", "--find-renames", "--no-ext-diff", "--no-textconv", mergeBase, pr.headSha]);
-  const projectInstructions = await readProjectInstructions(pr.headSha, inCheckout);
+  // gh を鎖の外で呼ぶ理由: mirror に触らない GitHub の API の待ちで、同じ mirror の sync や別のレビューを止めないため
+  const onMirror = options.onMirror ?? ((task) => task());
+  const { files, diff, projectInstructions } = await onMirror(async () => {
+    // base を取ってくる理由: worktree を作ったあとに base が進んでいると、手元に base の SHA が無く merge-base を引けないため。
+    // --no-write-fetch-head にする理由: 使うのは object だけで、FETCH_HEAD を同じ mirror の別の fetch と書き合わないため。
+    // gc と maintenance を走らせない理由は review-mirror.ts の sync と同じ
+    await inCheckout(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-gc", "--no-auto-maintenance", "origin", `refs/heads/${baseRefName}`]);
+    const mergeBase = (await inCheckout(["merge-base", baseRefOid, pr.headSha])).trim();
+    const files = parseNameStatus(await inCheckout(["diff", "--name-status", "-z", "--find-renames", "--no-ext-diff", mergeBase, pr.headSha]));
+    if (files.length === 0) throw new Error(`PR #${pr.number} に変えたファイルがありません`);
+    // --no-ext-diff と --no-textconv を付ける理由: PR の .gitattributes から、主人の設定にある外部の diff を動かさせないため
+    const diff = await inCheckout(["diff", "--patch", "--find-renames", "--no-ext-diff", "--no-textconv", mergeBase, pr.headSha]);
+    return { files, diff, projectInstructions: await readProjectInstructions(pr.headSha, inCheckout) };
+  });
   return {
     diff,
     details: JSON.stringify({ ...details, changedFiles: files }, null, 2),
@@ -133,6 +139,9 @@ export async function fetchReviewMaterials(mirror: string, pr: PullRequestRef, r
     ...(projectInstructions === undefined ? {} : { projectInstructions }),
   };
 }
+
+/** signal は banto を止めるときの合図。onMirror は git の操作を mirror の鎖に並べる口（review-mirror.ts の onReviewMirror） */
+export type ReviewMaterialsOptions = { signal?: AbortSignal; onMirror?: <T>(task: () => Promise<T>) => Promise<T> };
 
 /** git diff --name-status -z の出力から、変えたファイルを拾う。名前を変えたものとコピーしたものは、元の名前と新しい名前の両方 */
 export function parseNameStatus(output: string): string[] {
@@ -165,17 +174,17 @@ async function readProjectInstructions(headSha: string, inCheckout: (args: strin
   return inCheckout(["cat-file", "blob", blob]);
 }
 
-async function gitOrThrow(git: Git, args: string[], cwd: string, repo: GitRepo): Promise<string> {
+async function gitOrThrow(git: Git, args: string[], cwd: string, repo: GitRepo, signal?: AbortSignal): Promise<string> {
   try {
-    return await git(args, { cwd, repo, timeout: GH_TIMEOUT_MS });
+    return await git(args, { cwd, repo, timeout: GH_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }) });
   } catch (error) {
     throw new Error(commandError(error));
   }
 }
 
-async function runOrThrow(run: CommandRunner, command: string, args: string[], cwd: string): Promise<string> {
+async function runOrThrow(run: CommandRunner, command: string, args: string[], cwd: string, signal?: AbortSignal): Promise<string> {
   try {
-    return (await run(command, args, { cwd, timeout: GH_TIMEOUT_MS })).stdout;
+    return (await run(command, args, { cwd, timeout: GH_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }) })).stdout;
   } catch (error) {
     throw new Error(commandError(error));
   }

@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { deflateSync } from "node:zlib";
 import { createGit, type Git, type GitOptions } from "../../src/git";
 import { GH_TIMEOUT_MS } from "../../src/worker/pull-request";
-import { githubOriginUrl, MIRROR_FIRST_FETCH_TIMEOUT_MS, onReviewMirror, syncReviewMirror } from "../../src/worker/review-mirror";
+import { FETCH_LEFTOVER_MIN_AGE_MS, githubOriginUrl, MIRROR_FIRST_FETCH_RETRY_AFTER_MS, MIRROR_FIRST_FETCH_TIMEOUT_MS, onReviewMirror, syncReviewMirror } from "../../src/worker/review-mirror";
 
 const exec = promisify(execFile);
 const git = createGit();
@@ -28,8 +28,25 @@ function pr(headSha = head) {
 }
 
 /** テストの origin を GitHub の代わりにする */
-function sync(pullRequest = pr(), options: { git?: Git; signal?: AbortSignal } = {}) {
-  return syncReviewMirror(root, pullRequest, options.git ?? git, { originUrl: () => origin, ...(options.signal === undefined ? {} : { signal: options.signal }) });
+function sync(pullRequest = pr(), options: { git?: Git; signal?: AbortSignal; now?: () => number } = {}) {
+  return syncReviewMirror(root, pullRequest, options.git ?? git, {
+    originUrl: () => origin,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    ...(options.now === undefined ? {} : { now: options.now }),
+  });
+}
+
+/** console の出力を拾う。拾うあいだは出さない */
+async function capture(kind: "log" | "warn", body: () => Promise<unknown>): Promise<unknown[][]> {
+  const seen: unknown[][] = [];
+  const original = console[kind];
+  console[kind] = (...args: unknown[]) => void seen.push(args);
+  try {
+    await body();
+  } finally {
+    console[kind] = original;
+  }
+  return seen;
 }
 
 beforeEach(async () => {
@@ -137,24 +154,109 @@ describe("syncReviewMirror", () => {
     expect(await plainGit(mirror, "config", "--get", "remote.origin.url")).toBe(origin);
   });
 
-  it("作りかけで残った一時の置き場所を、次の sync で片付ける", async () => {
-    await mkdir(join(root, "o", ".r.git.creating-abc"), { recursive: true });
+  it("作りかけで残った一時の置き場所と、退けた古い mirror を、次の sync で片付ける", async () => {
+    await mkdir(join(root, "o", ".r.git.creating-abc123"), { recursive: true });
+    await mkdir(join(root, "o", ".r.git.trash-a1b2c3"), { recursive: true });
 
     await sync();
 
     expect(await readdir(join(root, "o"))).toEqual(["r.git"]);
   });
 
-  it("止められた fetch の残骸を、次の fetch の前に消す", async () => {
+  it("接頭辞が同じでも、一時の名前の形でないものは消さない", async () => {
+    await mkdir(join(root, "o", ".r.git.creating-abc"), { recursive: true });
+    await mkdir(join(root, "o", ".r.git.creating-abc123-other"), { recursive: true });
+
+    await sync();
+
+    expect((await readdir(join(root, "o"))).sort()).toEqual([".r.git.creating-abc", ".r.git.creating-abc123-other", "r.git"]);
+  });
+
+  it("origin を読む git が中断や期限切れで失敗したら、mirror を作り直さずに投げる", async () => {
     const mirror = await sync();
-    await writeFile(join(mirror, "objects", "pack", "tmp_pack_abc"), "x");
-    await writeFile(join(mirror, "objects", "pack", "tmp_idx_abc"), "x");
+    const failing: Git = async (args, options) => {
+      if (args[0] === "config" && args[1] === "--get") throw new Error("git config が 30000ms で期限切れになりました");
+      return git(args, options);
+    };
+
+    await expect(sync(pr(), { git: failing })).rejects.toThrow("期限切れ");
+
+    expect(await plainGit(mirror, "rev-parse", "refs/banto/pull/7/head")).toBe(head);
+  });
+
+  it("作り直したら、理由をログに出す", async () => {
+    const mirror = join(root, "o", "r.git");
+    await mkdir(join(root, "o"), { recursive: true });
+    await exec("git", ["init", "--quiet", "--bare", mirror]);
+    const warned: unknown[][] = [];
+    const original = console.warn;
+    console.warn = (...args: unknown[]) => void warned.push(args);
+    try {
+      await sync();
+    } finally {
+      console.warn = original;
+    }
+
+    expect(warned).toContainEqual(["review mirror recreated", { mirror, reason: expect.any(String) }]);
+  });
+
+  it("作り直す途中で中断されたら、元の mirror を消さない", async () => {
+    const mirror = join(root, "o", "r.git");
+    await mkdir(join(root, "o"), { recursive: true });
+    await exec("git", ["init", "--quiet", "--bare", mirror]);
+    await writeFile(join(mirror, "marker"), "x");
+    const controller = new AbortController();
+    const abortingAfterSetup: Git = async (args, options) => {
+      const output = await git(args, options);
+      if (args[0] === "config" && args[1] === "remote.origin.url" && options.cwd.includes(".creating-")) controller.abort();
+      return output;
+    };
+
+    await expect(sync(pr(), { git: abortingAfterSetup, signal: controller.signal })).rejects.toThrow();
+    await onReviewMirror(mirror, async () => {});
+
+    expect(await readFile(join(mirror, "marker"), "utf8")).toBe("x");
+  });
+
+  it("止められた fetch の古い残骸を、次の fetch の前に消す", async () => {
+    const mirror = await sync();
+    const old = new Date(Date.now() - FETCH_LEFTOVER_MIN_AGE_MS - 60_000);
+    for (const path of [join(mirror, "objects", "pack", "tmp_pack_abc"), join(mirror, "objects", "pack", "tmp_idx_abc")]) {
+      await writeFile(path, "x");
+      await utimes(path, old, old);
+    }
     await mkdir(join(mirror, "objects", "incoming-abc"));
+    await utimes(join(mirror, "objects", "incoming-abc"), old, old);
 
     await sync();
 
     expect((await readdir(join(mirror, "objects", "pack"))).filter((name) => name.startsWith("tmp_"))).toEqual([]);
     expect((await readdir(join(mirror, "objects"))).filter((name) => name.startsWith("incoming-"))).toEqual([]);
+  });
+
+  it("新しい残骸は、別のプロセスが書いている途中かもしれないので消さない", async () => {
+    const mirror = await sync();
+    await writeFile(join(mirror, "objects", "pack", "tmp_pack_new"), "x");
+    await mkdir(join(mirror, "objects", "incoming-new"));
+
+    await sync();
+
+    expect((await readdir(join(mirror, "objects", "pack"))).filter((name) => name.startsWith("tmp_"))).toEqual(["tmp_pack_new"]);
+    expect((await readdir(join(mirror, "objects"))).filter((name) => name.startsWith("incoming-"))).toEqual(["incoming-new"]);
+  });
+
+  it("fetch のあとに gc や maintenance を走らせない", async () => {
+    const fetches: string[][] = [];
+    const recording: Git = (args, options) => {
+      if (args[0] === "fetch") fetches.push(args);
+      return git(args, options);
+    };
+
+    await sync(pr(), { git: recording });
+
+    expect(fetches.length).toBe(1);
+    expect(fetches[0]).toContain("--no-auto-gc");
+    expect(fetches[0]).toContain("--no-auto-maintenance");
   });
 
   it("まだ何も取れていない mirror の fetch だけ、初回の長い期限にする", async () => {
@@ -170,6 +272,34 @@ describe("syncReviewMirror", () => {
     expect(timeouts).toEqual([MIRROR_FIRST_FETCH_TIMEOUT_MS, GH_TIMEOUT_MS]);
     expect(MIRROR_FIRST_FETCH_TIMEOUT_MS).toBeGreaterThanOrEqual(15 * 60 * 1000);
     expect(MIRROR_FIRST_FETCH_TIMEOUT_MS).toBeLessThanOrEqual(30 * 60 * 1000);
+  });
+
+  it("最初の取得が失敗した repo は、しばらく取り直さずに理由を添えてすぐ投げる", async () => {
+    let now = 1_000_000;
+    const realOrigin = origin;
+    origin = join(base, "missing.git");
+    await expect(sync(pr(), { now: () => now })).rejects.toThrow();
+    origin = realOrigin;
+    const fetches: string[][] = [];
+    const recording: Git = (args, options) => {
+      if (args[0] === "fetch") fetches.push(args);
+      return git(args, options);
+    };
+
+    now += MIRROR_FIRST_FETCH_RETRY_AFTER_MS - 1;
+    await expect(sync(pr(), { git: recording, now: () => now })).rejects.toThrow(/最初の取得.*失敗.*missing\.git/);
+    expect(fetches).toEqual([]);
+
+    now += 1;
+    expect(await plainGit(await sync(pr(), { git: recording, now: () => now }), "rev-parse", "refs/banto/pull/7/head")).toBe(head);
+    expect(MIRROR_FIRST_FETCH_RETRY_AFTER_MS).toBe(30 * 60 * 1000);
+  });
+
+  it("最初の取得の始まりと終わりを、かかった時間とともにログに出す", async () => {
+    const logged = await capture("log", () => sync());
+
+    expect(logged).toContainEqual(["review mirror: first fetch", expect.objectContaining({ mirror: join(root, "o", "r.git") })]);
+    expect(logged).toContainEqual(["review mirror: first fetch done", { mirror: join(root, "o", "r.git"), elapsedMs: expect.any(Number) }]);
   });
 
   it("PR の番号が正の安全な整数でなければ、git を呼ばずに投げる", async () => {
@@ -205,6 +335,41 @@ describe("syncReviewMirror", () => {
 });
 
 describe("onReviewMirror", () => {
+  it("前の task を待ったときは、待ち始めと抜けたときを、経った時間とともにログに出す", async () => {
+    const mirror = join(root, "o", "r.git");
+    let release = () => {};
+    const blocked = new Promise<void>((resolve) => (release = resolve));
+
+    const logged = await capture("log", async () => {
+      const first = onReviewMirror(mirror, () => blocked);
+      const second = onReviewMirror(mirror, async () => {});
+      await Bun.sleep(20);
+      release();
+      await Promise.all([first, second]);
+    });
+
+    expect(logged).toContainEqual(["review mirror: waiting", { mirror }]);
+    expect(logged).toContainEqual(["review mirror: left", { mirror, waitedMs: expect.any(Number), heldMs: expect.any(Number) }]);
+  });
+
+  it("待つあいだに中断されたら、待った時間をログに出して抜ける", async () => {
+    const mirror = join(root, "o", "r.git");
+    let release = () => {};
+    const blocked = new Promise<void>((resolve) => (release = resolve));
+    const controller = new AbortController();
+
+    const logged = await capture("log", async () => {
+      const first = onReviewMirror(mirror, () => blocked);
+      const second = onReviewMirror(mirror, async () => {}, controller.signal);
+      controller.abort();
+      await expect(second).rejects.toThrow();
+      release();
+      await first;
+    });
+
+    expect(logged).toContainEqual(["review mirror: gave up waiting", { mirror, waitedMs: expect.any(Number) }]);
+  });
+
   it("同じ mirror の sync と並べずに走らせる", async () => {
     const order: string[] = [];
     let release = () => {};

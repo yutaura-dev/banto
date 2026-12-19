@@ -43,7 +43,7 @@ afterEach(async () => {
 });
 
 type Extra = {
-  materials?: (checkout: string, pr: typeof PR) => Promise<ReviewMaterials>;
+  materials?: (checkout: string, pr: typeof PR, signal?: AbortSignal) => Promise<ReviewMaterials>;
   timeoutMs?: number;
   createWorkspace?: (cwd: string, pr: typeof PR, signal?: AbortSignal) => Promise<never>;
   pluginSource?: string | undefined;
@@ -206,6 +206,25 @@ describe("createReviewRunner", () => {
 
     expect(calls).toEqual([]);
     expect(outcome).toEqual({ ok: false, reason: "materials-failed", error: expect.stringContaining("HTTP 502") });
+  });
+
+  it("差分を取るあいだに止める合図が来たら、差分の失敗でなく止めたことを返す", async () => {
+    const stop = new AbortController();
+    let received: AbortSignal | undefined;
+    const { review, calls } = runner(reviews({ structured_output: CLEAN }), {
+      materials: (_source, _pr, signal) => {
+        received = signal;
+        return new Promise<never>((_resolve, reject) => signal?.addEventListener("abort", () => reject(new Error("git fetch を中断しました"))));
+      },
+    });
+
+    const outcome = review(CWD, PR, () => {}, stop.signal);
+    await Bun.sleep(10);
+    stop.abort();
+
+    expect(await outcome).toEqual({ ok: false, reason: "aborted", error: expect.any(String) });
+    expect(received).toBe(stop.signal);
+    expect(calls).toEqual([]);
   });
 
   it("checkout を作れなければ、レビュー役を起こさずに失敗として返す", async () => {

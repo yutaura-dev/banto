@@ -19,7 +19,7 @@ const TARGET = { org: "o", repo: "r" };
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
 const PR_VIEW = { number: 12, url: "https://github.com/o/r/pull/12", state: "OPEN", headRefOid: HEAD, isCrossRepository: false };
 
-type Call = { command: string; args: string[]; cwd: string; timeout: number | undefined; repo?: GitRepo };
+type Call = { command: string; args: string[]; cwd: string; timeout: number | undefined; repo?: GitRepo; signal?: AbortSignal };
 
 /** コマンドと最初の 2 つの引数（gh pr view、git rev-parse HEAD など）で、返す結果を決める */
 function runner(results: Record<string, { stdout: string } | Error>) {
@@ -31,12 +31,12 @@ function runner(results: Record<string, { stdout: string } | Error>) {
     if (result instanceof Error) throw result;
     return result;
   };
-  const run: CommandRunner = async (command, args, { cwd, timeout }) => {
-    calls.push({ command, args, cwd, timeout });
+  const run: CommandRunner = async (command, args, { cwd, timeout, signal }) => {
+    calls.push({ command, args, cwd, timeout, ...(signal === undefined ? {} : { signal }) });
     return answer(command, args);
   };
-  const git: Git = async (args, { cwd, timeout, repo }) => {
-    calls.push({ command: "git", args, cwd, timeout, ...(repo === undefined ? {} : { repo }) });
+  const git: Git = async (args, { cwd, timeout, repo, signal }) => {
+    calls.push({ command: "git", args, cwd, timeout, ...(repo === undefined ? {} : { repo }), ...(signal === undefined ? {} : { signal }) });
     return answer("git", args).stdout;
   };
   return { run, git, calls };
@@ -223,7 +223,7 @@ describe("fetchReviewMaterials", () => {
 
     expect(calls.map(({ command, args }) => [command, ...args].join(" "))).toEqual([
       "gh pr view 12 --repo o/r --json title,body,baseRefName,baseRefOid,headRefName,headRefOid",
-      "git fetch --quiet --no-tags --no-write-fetch-head origin refs/heads/main",
+      "git fetch --quiet --no-tags --no-write-fetch-head --no-auto-gc --no-auto-maintenance origin refs/heads/main",
       `git merge-base ${BASE} ${HEAD}`,
       `git diff --name-status -z --find-renames --no-ext-diff ${MERGE_BASE} ${HEAD}`,
       `git diff --patch --find-renames --no-ext-diff --no-textconv ${MERGE_BASE} ${HEAD}`,
@@ -236,6 +236,32 @@ describe("fetchReviewMaterials", () => {
     expect(materials.diffLines).toBe(DIFF.split("\n").length);
     expect(JSON.parse(materials.details)).toEqual({ ...DETAILS, changedFiles: ["src/a.ts", "old.ts", ".github/new.yml"] });
     expect(materials.projectInstructions).toBeUndefined();
+  });
+
+  it("gh は mirror の鎖の外で呼び、git だけを鎖に並べる", async () => {
+    const { run, git, calls } = materialsRunner();
+    const order: string[] = [];
+    const onMirror = async <T>(task: () => Promise<T>): Promise<T> => {
+      order.push(`enter after ${calls.length} calls`);
+      const result = await task();
+      order.push(`leave after ${calls.length} calls`);
+      return result;
+    };
+
+    await fetchReviewMaterials(CHECKOUT, PR, run, git, { onMirror });
+
+    expect(calls[0]?.command).toBe("gh");
+    expect(order).toEqual(["enter after 1 calls", `leave after ${calls.length} calls`]);
+  });
+
+  it("止める合図を gh と git のすべての呼び出しに渡す", async () => {
+    const { run, git, calls } = materialsRunner();
+    const signal = new AbortController().signal;
+
+    await fetchReviewMaterials(CHECKOUT, PR, run, git, { signal });
+
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls.every((call) => call.signal === signal)).toBe(true);
   });
 
   it("PR の番号が正の安全な整数でなければ、gh も git も呼ばずに投げる", async () => {

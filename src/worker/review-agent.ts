@@ -58,7 +58,7 @@ export type ReviewRunnerOptions = {
   /** create の signal は banto を止めるときの合図。来たら、mirror の取得を待たずに投げる */
   workspaces: { create(cwd: string, pr: PullRequestRef, signal?: AbortSignal): Promise<ReviewWorkspace>; remove(dir: string): Promise<void> };
   /** レビュー役に読ませる差分と PR の情報を、banto の側で取る。source は使い捨ての checkout を切り出した元（banto 専用の bare clone） */
-  materials: (source: string, pr: PullRequestRef) => Promise<ReviewMaterials>;
+  materials: (source: string, pr: PullRequestRef, signal?: AbortSignal) => Promise<ReviewMaterials>;
   /** 主人の入れた yutaura-toolkit の plugin のディレクトリ。見つからなければ undefined */
   pluginSource: () => Promise<string | undefined>;
   timeoutMs?: number;
@@ -134,8 +134,9 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
     try {
       let materials: ReviewMaterials;
       try {
-        materials = await options.materials(workspace.source, pr);
+        materials = await options.materials(workspace.source, pr, signal);
       } catch (error) {
+        if (signal?.aborted) return { ok: false, reason: "aborted", error: "差分を取るあいだに banto が止まりました" };
         // レビュー役を起こさない理由: 差分を読めないまま「問題なし」と返されるのを防ぐため
         return { ok: false, reason: "materials-failed", error: `PR の差分を取れませんでした: ${errorLine(errorMessage(error))}` };
       }

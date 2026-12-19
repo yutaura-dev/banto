@@ -1,6 +1,7 @@
-import { chmod, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { chmod, lstat, mkdir, mkdtemp, readdir, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { bareRepo, LOCAL_GIT_TIMEOUT_MS, type Git } from "../git";
+import { bareRepo, GitExitError, LOCAL_GIT_TIMEOUT_MS, type Git } from "../git";
 import { assertPullRequestNumber, GH_TIMEOUT_MS } from "./pull-request";
 import type { PullRequestRef } from "./review";
 
@@ -17,30 +18,50 @@ export function githubOriginUrl(owner: string, name: string): string {
   return `https://github.com/${owner}/${name}.git`;
 }
 
-/** originUrl はテストで GitHub の代わりを名指すための口。signal は banto を止めるときの合図 */
-export type ReviewMirrorOptions = { originUrl?: (owner: string, name: string) => string; signal?: AbortSignal };
+/**
+ * 最初の取得が失敗した repo を、取り直さずにすぐ失敗させる長さ。
+ * すぐ取り直さない理由: 届かない・大きすぎる repo では、レビューを頼まれるたびに最初の取得の長い期限まで待たされ、
+ * そのあいだ同じ mirror の鎖に並んだ別のレビューも止まるため
+ */
+export const MIRROR_FIRST_FETCH_RETRY_AFTER_MS = 30 * 60 * 1000;
+
+/** originUrl と now はテストで GitHub と時計の代わりを名指すための口。signal は banto を止めるときの合図 */
+export type ReviewMirrorOptions = { originUrl?: (owner: string, name: string) => string; signal?: AbortSignal; now?: () => number };
 
 // 同じ bare clone に、作る・取る・材料を取るを並べて走らせないための鎖。
 // 並べない理由: 次の sync が消す fetch の残骸を、走っている別の fetch のものと見分けられないため
 const chains = new Map<string, Promise<unknown>>();
+
+// 最初の取得が失敗した mirror と、その時刻と理由。banto を立ち上げ直せば忘れてよい（立ち上げ直しは取り直してよい合図とみなす）
+const failedFirstFetches = new Map<string, { at: number; reason: string }>();
 
 /**
  * mirror に触る task を、同じ mirror の sync や他の task と並べずに走らせる。
  * signal が来たら、前の task を待たずに抜ける。抜けても鎖の順番は崩さない（task は前が終わってから、中断されていなければ動く）
  */
 export function onReviewMirror<T>(mirror: string, task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-  const previous = chains.get(mirror) ?? Promise.resolve();
-  const current = previous
+  const previous = chains.get(mirror);
+  const queuedAt = Date.now();
+  let startedAt: number | undefined;
+  if (previous !== undefined) console.log("review mirror: waiting", { mirror });
+  const current = (previous ?? Promise.resolve())
     .catch(() => {})
     .then(() => {
       signal?.throwIfAborted();
+      startedAt = Date.now();
       return task();
     });
   chains.set(mirror, current);
-  const forget = () => {
-    if (chains.get(mirror) === current) chains.delete(mirror);
+  const onAbort = () => {
+    if (startedAt === undefined) console.log("review mirror: gave up waiting", { mirror, waitedMs: Date.now() - queuedAt });
   };
-  current.then(forget, forget);
+  if (previous !== undefined) signal?.addEventListener("abort", onAbort, { once: true });
+  const settle = () => {
+    signal?.removeEventListener("abort", onAbort);
+    if (chains.get(mirror) === current) chains.delete(mirror);
+    if (previous !== undefined && startedAt !== undefined) console.log("review mirror: left", { mirror, waitedMs: startedAt - queuedAt, heldMs: Date.now() - startedAt });
+  };
+  current.then(settle, settle);
   return signal === undefined ? current : raceAbort(current, signal);
 }
 
@@ -58,78 +79,161 @@ export async function syncReviewMirror(root: string, pr: PullRequestRef, git: Gi
   if (owner === undefined || name === undefined || owner.startsWith(".") || name.startsWith(".")) throw new Error(`PR の URL の形を読めませんでした: ${pr.url}`);
   const mirror = join(root, owner, `${name}.git`);
   const url = (options.originUrl ?? githubOriginUrl)(owner, name);
-  return onReviewMirror(mirror, () => sync(root, mirror, url, pr, git, options.signal), options.signal);
+  return onReviewMirror(mirror, () => sync(root, mirror, url, pr, git, options.now ?? Date.now, options.signal), options.signal);
 }
 
-async function sync(root: string, mirror: string, url: string, pr: PullRequestRef, git: Git, signal?: AbortSignal): Promise<string> {
+async function sync(root: string, mirror: string, url: string, pr: PullRequestRef, git: Git, now: () => number, signal?: AbortSignal): Promise<string> {
+  throwIfFirstFetchFailedRecently(mirror, now());
   await mkdir(root, { recursive: true, mode: 0o700 });
   await chmod(root, 0o700);
   const repo = bareRepo(mirror);
   const local = { cwd: mirror, repo, timeout: LOCAL_GIT_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }) };
   await removeAbandonedCreations(mirror);
-  // origin の有無で判定する理由: init のあと origin を設定する前に止まった mirror や、repository でなくなった mirror も、作り直す側に倒すため
-  if (await hasOrigin(git, local)) {
+  const broken = await brokenMirrorReason(mirror, git, local);
+  if (broken === undefined) {
     // 毎回設定し直す理由: 前の版の banto が主人の checkout から写した URL や、書き換えられた URL を使い続けないため
     await git(["config", "remote.origin.url", url], local);
   } else {
-    await createMirror(mirror, url, git);
+    if (broken !== MISSING) console.warn("review mirror recreated", { mirror, reason: broken });
+    await createMirror(mirror, url, git, signal);
   }
   await removeInterruptedFetchLeftovers(mirror);
   const first = !(await hasAnyRef(git, local));
   const timeout = first ? MIRROR_FIRST_FETCH_TIMEOUT_MS : GH_TIMEOUT_MS;
   if (first) console.log("review mirror: first fetch", { mirror, timeoutMs: timeout });
   const ref = `refs/banto/pull/${pr.number}/head`;
-  // refs/pull/<n>/head を取る理由: PR の head のブランチの名前を、手代や gh の出力から引かずに済むため
-  await git(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", `+refs/pull/${pr.number}/head:${ref}`], { ...local, timeout });
+  const fetchStartedAt = Date.now();
+  try {
+    // refs/pull/<n>/head を取る理由: PR の head のブランチの名前を、手代や gh の出力から引かずに済むため
+    // gc と maintenance を走らせない理由: 切り離して動く gc は鎖の外で pack を書き、次の sync の残骸の片付けと重なるため
+    await git(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-gc", "--no-auto-maintenance", "origin", `+refs/pull/${pr.number}/head:${ref}`], { ...local, timeout });
+  } catch (error) {
+    // 止める合図で切れたものは覚えない理由: repo の側の問題ではなく、立ち上げ直したあとすぐ取り直してよいため
+    if (first && !signal?.aborted) {
+      const reason = error instanceof Error ? error.message : String(error);
+      failedFirstFetches.set(mirror, { at: now(), reason });
+      console.warn("review mirror: first fetch failed", { mirror, elapsedMs: Date.now() - fetchStartedAt, reason });
+    }
+    throw error;
+  }
+  failedFirstFetches.delete(mirror);
+  if (first) console.log("review mirror: first fetch done", { mirror, elapsedMs: Date.now() - fetchStartedAt });
   const fetched = (await git(["rev-parse", "--verify", `${ref}^{commit}`], local)).trim();
   if (fetched !== pr.headSha) throw new Error(`GitHub から取った PR の head（${fetched}）が、確かめた head（${pr.headSha}）と違います`);
   await logMirrorSize(mirror, git, local);
   return mirror;
 }
 
-const CREATING_SUFFIX = ".creating-";
+function throwIfFirstFetchFailedRecently(mirror: string, now: number): void {
+  const failed = failedFirstFetches.get(mirror);
+  if (failed === undefined) return;
+  const elapsed = now - failed.at;
+  if (elapsed >= MIRROR_FIRST_FETCH_RETRY_AFTER_MS) {
+    failedFirstFetches.delete(mirror);
+    return;
+  }
+  const minutes = (ms: number) => Math.ceil(ms / 60_000);
+  throw new Error(
+    `この repo の最初の取得が ${minutes(elapsed)} 分前に失敗したので、あと ${minutes(MIRROR_FIRST_FETCH_RETRY_AFTER_MS - elapsed)} 分は取り直しません。失敗の理由: ${failed.reason}`,
+  );
+}
+
+const CREATING_INFIX = ".creating-";
+const TRASH_INFIX = ".trash-";
 
 /**
  * 一時の場所で init と origin の設定まで済ませてから、rename で置く。
- * その場で init しない理由: 途中で止まると、origin の無い mirror や半端なディレクトリが残るため
+ * その場で init しない理由: 途中で止まると、origin の無い mirror や半端なディレクトリが残るため。
+ * 古い mirror をその場で rm しない理由: 消すあいだに止まると、半分消えた mirror が残るため。いったん脇へ rename してから消す
  */
-async function createMirror(mirror: string, url: string, git: Git): Promise<void> {
+async function createMirror(mirror: string, url: string, git: Git, signal?: AbortSignal): Promise<void> {
   const parent = dirname(mirror);
   await mkdir(parent, { recursive: true, mode: 0o700 });
-  const creating = await mkdtemp(join(parent, `.${basename(mirror)}${CREATING_SUFFIX}`));
+  const creating = await mkdtemp(join(parent, `.${basename(mirror)}${CREATING_INFIX}`));
+  const withSignal = signal === undefined ? {} : { signal };
   try {
-    await git(["init", "--quiet", "--bare", creating], { cwd: parent, timeout: LOCAL_GIT_TIMEOUT_MS });
-    await git(["config", "remote.origin.url", url], { cwd: creating, repo: bareRepo(creating), timeout: LOCAL_GIT_TIMEOUT_MS });
-    await rm(mirror, { recursive: true, force: true });
+    await git(["init", "--quiet", "--bare", creating], { cwd: parent, timeout: LOCAL_GIT_TIMEOUT_MS, ...withSignal });
+    await git(["config", "remote.origin.url", url], { cwd: creating, repo: bareRepo(creating), timeout: LOCAL_GIT_TIMEOUT_MS, ...withSignal });
+    // 退ける前に確かめる理由: 止める合図のあとに、古い mirror を退けてしまわないため
+    signal?.throwIfAborted();
+    const trash = join(parent, `.${basename(mirror)}${TRASH_INFIX}${randomBytes(3).toString("hex")}`);
+    const moved = await rename(mirror, trash).then(
+      () => true,
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return false;
+        throw error;
+      },
+    );
     await rename(creating, mirror);
+    if (moved) await rm(trash, { recursive: true, force: true });
   } catch (error) {
     await rm(creating, { recursive: true, force: true });
     throw error;
   }
 }
 
-/** createMirror が rename の前に止まって残した一時の場所を消す */
+/** createMirror が止まって残した、作りかけの場所と退けた古い mirror を消す。名前の形まで確かめ、似た名前の別のものは消さない */
 async function removeAbandonedCreations(mirror: string): Promise<void> {
   const parent = dirname(mirror);
-  const prefix = `.${basename(mirror)}${CREATING_SUFFIX}`;
+  const leftover = new RegExp(`^\\.${escapeRegExp(basename(mirror))}(?:${escapeRegExp(CREATING_INFIX)}[A-Za-z0-9]{6}|${escapeRegExp(TRASH_INFIX)}[0-9a-f]{6})$`);
   const entries = await readdir(parent).catch(() => []);
-  for (const entry of entries.filter((name) => name.startsWith(prefix))) await rm(join(parent, entry), { recursive: true, force: true });
+  for (const entry of entries.filter((name) => leftover.test(name))) await rm(join(parent, entry), { recursive: true, force: true });
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /**
- * 止められた fetch が残した、受け取りかけの pack と隔離の置き場所を消す。
- * 消せる理由: 同じ mirror の fetch は onReviewMirror の鎖で並ばないので、ここにあるのは走っていない fetch のものだけのため
+ * 消してよい fetch の残骸の古さ。これより新しいものは消さない。
+ * 新しいものを残す理由: 鎖は banto のプロセスの中でしか並ばないので、外で走る git（前の版の banto の fetch が切り離して起こした gc など）が
+ * いま書いている pack を消しうるため
  */
+export const FETCH_LEFTOVER_MIN_AGE_MS = 60 * 60 * 1000;
+
 async function removeInterruptedFetchLeftovers(mirror: string): Promise<void> {
-  const pack = join(mirror, "objects", "pack");
-  for (const entry of (await readdir(pack).catch(() => [])).filter((name) => name.startsWith("tmp_"))) await rm(join(pack, entry), { force: true });
   const objects = join(mirror, "objects");
-  for (const entry of (await readdir(objects).catch(() => [])).filter((name) => name.startsWith("incoming-"))) await rm(join(objects, entry), { recursive: true, force: true });
+  const pack = join(objects, "pack");
+  const leftovers = [
+    ...(await readdir(pack).catch(() => [])).filter((name) => name.startsWith("tmp_")).map((name) => join(pack, name)),
+    ...(await readdir(objects).catch(() => [])).filter((name) => name.startsWith("incoming-")).map((name) => join(objects, name)),
+  ];
+  const cutoff = Date.now() - FETCH_LEFTOVER_MIN_AGE_MS;
+  for (const path of leftovers) {
+    const modified = await lstat(path).then((stats) => stats.mtimeMs, () => undefined);
+    if (modified !== undefined && modified < cutoff) await rm(path, { recursive: true, force: true });
+  }
 }
 
-async function hasOrigin(git: Git, options: Parameters<Git>[1]): Promise<boolean> {
-  // 失敗の理由（repository でない・origin が無い）を分けない理由: どちらも作り直せば直るため
-  return git(["config", "--get", "remote.origin.url"], options).then((url) => url.trim() !== "", () => false);
+const MISSING = "mirror がありません";
+
+/**
+ * mirror を作り直すべきなら、その理由を返す。使えるなら undefined。
+ * 作り直すのは、作られていないと git が答えたとき（config が無い・repository でない・origin が無い）だけ。
+ * 期限切れ・中断・起動の失敗では投げ直す理由: 壊れていない mirror を消すと、長い初回の取得をやり直し、
+ * 同じ mirror から作った、走っている別のレビューの checkout も壊すため
+ */
+async function brokenMirrorReason(mirror: string, git: Git, options: Parameters<Git>[1]): Promise<string | undefined> {
+  if (!(await exists(mirror))) return MISSING;
+  if (!(await exists(join(mirror, "config")))) return "config がありません";
+  try {
+    return (await git(["config", "--get", "remote.origin.url"], options)).trim() === "" ? "origin の URL が空です" : undefined;
+  } catch (error) {
+    // 1 は「その key が無い」。init のあと origin を設定する前に止まった mirror
+    if (error instanceof GitExitError && error.exitCode === 1) return "origin がありません";
+    if (error instanceof GitExitError && /not a git repository/i.test(error.stderr)) return "repository でありません";
+    throw error;
+  }
+}
+
+async function exists(path: string): Promise<boolean> {
+  return stat(path).then(
+    () => true,
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    },
+  );
 }
 
 async function hasAnyRef(git: Git, options: Parameters<Git>[1]): Promise<boolean> {

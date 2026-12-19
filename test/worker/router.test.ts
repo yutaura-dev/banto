@@ -62,6 +62,7 @@ function setup(
     workspaces: {
       prepare: async (target, id) => {
         prepared.push({ target, id });
+        if (target.repo === "leaky") return { ok: false, error: "fatal: unable to access 'https://someone:s3cr3t-token@github.com/some-org/leaky.git/'" };
         return target.repo === "missing" ? { ok: false, error: "some-org/missing が見つかりません" } : { ok: true, cwd: WORKTREE };
       },
       restore: async (cwd) => {
@@ -199,6 +200,28 @@ describe("WorkerRouter", () => {
     expect(runs).toEqual([]);
     expect(JSON.stringify(replies[0]?.events)).toContain("banto/session-1");
     expect(observed).toEqual([{ event: "finished", threadId: "thread-1", detail: { ok: false, error: "ブランチ banto/session-1 が見つかりません" } }]);
+  });
+
+  it("worktree を作り直せなかった理由に URL の認証情報があれば、スレッドにも番頭にも伏せて渡す", async () => {
+    const { router, sessions, replies, observed, workspace } = setup();
+    sessions.set("thread-1", { sessionId: "session-1", cwd: "/worktrees/x" });
+    workspace.restoreResult = { ok: false, error: "fatal: unable to access 'https://someone:s3cr3t-token@github.com/o/r.git/'" };
+
+    await router.handle(message({ startsThread: false, text: "続けて" }));
+
+    expect(JSON.stringify(replies)).not.toContain("s3cr3t-token");
+    expect(JSON.stringify(observed)).not.toContain("s3cr3t-token");
+    expect(JSON.stringify(observed)).toContain("github.com/o/r.git");
+  });
+
+  it("worktree を用意できなかった理由に URL の認証情報があれば、スレッドにも番頭にも伏せて渡す", async () => {
+    const { router, replies, observed } = setup();
+
+    await router.handle(message({ text: "[some-org/leaky] 調べて" }));
+
+    expect(JSON.stringify(replies)).not.toContain("s3cr3t-token");
+    expect(JSON.stringify(observed)).not.toContain("s3cr3t-token");
+    expect(JSON.stringify(observed)).toContain("github.com/some-org/leaky.git");
   });
 
   it("手代が動き終わったら、そのスレッドの最後に動いた時刻を進める", async () => {
