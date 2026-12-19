@@ -35,7 +35,7 @@ import { workerInstructions } from "./worker/instructions";
 import { loadAgentDefinitions } from "./agent-definition";
 import { BANTO_TOOL_LIMITS, bantoAllowedTools, chiefBantoTools, developerBantoTools, keepTools } from "./banto-tools";
 import { AppliedDefinitionStore, DEFINITION_BASELINE, DEFINITION_MINIMUM, DefinitionGate, definitionSource } from "./agent-definition-gate";
-import { RestartLatch, restartForChiefTools, restartForRecovery, watchUnreadableRecord } from "./definition-restart";
+import { RestartLatch, restartForChiefTools, restartForRecovery, watchUnreadableRecord, type RestartDeps, type RestartResult } from "./definition-restart";
 import { WebClient } from "@slack/web-api";
 import { slackChannelLookup, type ChannelsClient } from "./adapters/slack/channels";
 import type { MainMessage } from "./main/message";
@@ -269,17 +269,15 @@ const definitionGate = await DefinitionGate.open({
     // チーフの道具は、セッションを始めるときにしか渡せないので、変わったら banto を立ち上げ直して効かせる。担当は run ごとに読むので、次の run から効く。
     // 待たない理由: onApplied は許しを効かせる鎖の中で呼ばれ、立ち上げ直しはその鎖が空になるのを待つため
     if (id === "chief" && JSON.stringify(definitionGate.effective("chief").tools) !== JSON.stringify(chiefToolsAtStart)) {
-      void restartForChiefTools({
-        idle: () => definitionGate.idle(),
-        deployRunning,
-        restart: restartBanto,
-        notify: notifyMain,
-        latch: restartLatch,
-      }).then((result) => console.log("restarting banto to apply the chief's tools", { result }));
+      void restartForChiefTools(restartDeps())
+        .then((result) => console.log("restarting banto to apply the chief's tools", { result }))
+        .catch((error: unknown) => console.error("restarting banto to apply the chief's tools failed", { error }));
     }
     // 保留した担当の run は、同じプロセスの中では再開せず、立ち上げ直したあとの recover に任せる（確かめ直しを含むため）。待たない理由: 許しを効かせる鎖の中で呼ばれるため
     if (!stopping && !definitionGate.reposUncertain("developer") && router.hasHeldRuns()) {
-      void restartToRecover().then((result) => console.log("restarting banto to resume held workers", { result }));
+      void restartToRecover()
+        .then((result) => console.log("restarting banto to resume held workers", { result }))
+        .catch((error: unknown) => console.error("restarting banto to resume held workers failed", { error }));
     }
   },
   warn: (message, fields) => console.warn(message, fields),
@@ -658,17 +656,21 @@ function notifyMain(text: string): Promise<void> {
     .then(() => {})
     .catch((error: unknown) => console.error("notifying #main about the agent definitions failed", { error }));
 }
-function restartToRecover(): Promise<"restarted" | "already" | "stopped"> {
-  return restartForRecovery({
+function restartDeps(): RestartDeps {
+  return {
     idle: () => definitionGate.idle(),
     deployRunning,
     restart: restartBanto,
     notify: notifyMain,
     stopping: () => stopping,
     sleep: (ms) => Bun.sleep(ms),
+    now: () => Date.now(),
     latch: restartLatch,
     log: (message, fields) => console.warn(message, fields),
-  });
+  };
+}
+function restartToRecover(): Promise<RestartResult> {
+  return restartForRecovery(restartDeps());
 }
 async function deployRunning(): Promise<boolean> {
   const { stdout } = await run("systemctl", ["--user", "list-units", "--no-legend", "--plain", "--state=active,activating,deactivating", "banto-deploy@*.service"]);
@@ -848,7 +850,7 @@ function sweepWorktrees(): void {
 
 /**
  * 最後に回復のために立ち上げ直した時刻を置く場所。state の外（$XDG_RUNTIME_DIR の下）に置く理由: state が読めないときにも読み書きでき、再起動のたびに消える場所で十分なため。
- * 無ければ undefined を返し、呼び出し側は「直前に立ち上げ直した」とみなして立ち上げ直さない（周期的な立ち上げ直しを確かめられないため）
+ * 無ければ undefined を返し、呼び出し側は立ち上げ直さない（周期的な立ち上げ直しを確かめられないため）
  */
 function recoveryStampPath(): string | undefined {
   const runtime = process.env.XDG_RUNTIME_DIR;
@@ -932,7 +934,7 @@ slackReady();
 // 待たない理由: カードの答えは主人がいるときにしか出ず、起動を止めないため。許されるまでは前の値のまま動く
 void definitionGate.review().catch((error: unknown) => console.error("reviewing the agent definitions failed", { error }));
 // 記録が読めないあいだは、書かずに読み直し、読めるようになったら立ち上げ直す。ここで始める理由: stopping を宣言したあとに呼ぶため
-if ((await definitionStore.load()).kind === "unreadable") {
+if ((await definitionStore.load().catch(() => undefined))?.kind === "unreadable") {
   void watchUnreadableRecord({
     probe: () => definitionStore.probe(),
     sleep: (ms) => Bun.sleep(ms),
@@ -940,21 +942,23 @@ if ((await definitionStore.load()).kind === "unreadable") {
     now: () => Date.now(),
     readLastRecovery: async () => {
       const path = recoveryStampPath();
-      if (path === undefined) return Date.now();
+      if (path === undefined) return "unavailable";
       const text = await readFile(path, "utf8").catch(() => undefined);
       const at = text === undefined ? Number.NaN : Number(text);
       return Number.isFinite(at) ? at : undefined;
     },
     writeLastRecovery: async (at) => {
       const path = recoveryStampPath();
-      if (path === undefined) return;
+      if (path === undefined) throw new Error("XDG_RUNTIME_DIR is not set");
       await mkdir(dirname(path), { recursive: true });
       await writeFile(path, String(at));
     },
     restartForRecovery: restartToRecover,
     notify: notifyMain,
     log: (message, fields) => console.warn(message, fields),
-  }).then((result) => console.warn("probing the unreadable agent definitions record ended", { result }));
+  })
+    .then((result) => console.warn("probing the unreadable agent definitions record ended", { result }))
+    .catch((error: unknown) => console.error("probing the unreadable agent definitions record failed", { error }));
 }
 try {
   slackTeamId = (await slack.client.auth.test({ token: config.slack.botToken })).team_id;

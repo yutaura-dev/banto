@@ -733,7 +733,12 @@ export class DefinitionGate {
       await this.tell(id, `${this.label(current.definition)}の定義の変更は許されましたが、記録できず、効かせていません（${plainText(this.saveFailure ?? "記録が読み取り専用です")}）。前の値のまま動きます。`);
       return { kind: "failed" };
     }
-    await this.deps.onApplied?.(id);
+    // 投げても applied を返す理由: 記録はもう効いていて、立ち上げ直しなどの後始末の失敗で、許しの記録の鎖を止めないため
+    try {
+      await this.deps.onApplied?.(id);
+    } catch (error) {
+      this.deps.warn("handling the applied agent definition failed", { id, error: errorText(error) });
+    }
     return { kind: "applied" };
   }
 
