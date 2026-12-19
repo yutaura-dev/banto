@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { mkdir, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { createSdkMcpServer, query, tool } from "@anthropic-ai/claude-agent-sdk";
@@ -27,9 +28,11 @@ import { MainStatus } from "./main/status";
 import { FileMainState } from "./main/state-store";
 import { createMainToolHandlers } from "./main/tools";
 import { DelegatedWorkers } from "./main/worker-reports";
-import { createAgentRunner, type ApprovalRequest } from "./worker/agent";
+import { createAgentRunner, type ApprovalRequest, type WorkerTools } from "./worker/agent";
 import { ApprovalBook, type ApprovalOutcome } from "./worker/approval";
 import { loadWorkerConfig } from "./worker/config";
+import { createEnvKeysHandler } from "./worker/env-keys";
+import type { WorkerRun } from "./worker/plan";
 import { WorkerRouter, type RecoveredRun } from "./worker/router";
 import { FileRunJournal } from "./worker/run-journal";
 import { FileSessionStore } from "./worker/session-store";
@@ -118,13 +121,37 @@ const delegatedWorkers = new DelegatedWorkers({
 
 const workspaces = new WorkspacePreparer({ reposRoot: config.reposRoot, worktreesRoot: config.worktreesRoot });
 const workQueue = new WorkQueue(config.maxConcurrency);
+
+function workerTools(run: WorkerRun): WorkerTools {
+  const checkout = workspaces.checkoutOf(run.cwd);
+  const envKeys = createEnvKeysHandler({ cwd: run.cwd, roots: checkout === undefined ? [run.cwd] : [run.cwd, checkout] });
+  const server = createSdkMcpServer({
+    name: "banto",
+    tools: [
+      tool(
+        "env_keys",
+        ".env*.local（.env.local、.env.development.local など）に書かれた key の一覧と、それぞれの値が空かどうかを返す。値は返さない。path は作業ディレクトリからの相対パスか、worktree か元の checkout の中の絶対パス",
+        { path: z.string() },
+        envKeys,
+      ),
+    ],
+  });
+  // env_keys を尋ねずに使わせる理由: 値を返さず、読める範囲も worktree と元の checkout に限っているため
+  return { mcpServers: { banto: server }, allowedTools: ["mcp__banto__env_keys"] };
+}
 const router = new WorkerRouter({
   trustedAuthorIds,
   allowedOrgs: config.allowedOrgs,
   sessions,
   newSessionId: () => crypto.randomUUID(),
   workspaces,
-  runWorker: createAgentRunner({ env: process.env, query, claudeExecutable: config.claudeExecutable }),
+  runWorker: createAgentRunner({
+    env: process.env,
+    query,
+    claudeExecutable: config.claudeExecutable,
+    fileAccess: { reposRoot: config.reposRoot, home: homedir() },
+    tools: workerTools,
+  }),
   conversation,
   queue: workQueue,
   approvals,

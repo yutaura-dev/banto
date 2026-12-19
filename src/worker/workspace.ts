@@ -94,6 +94,11 @@ export class WorkspacePreparer {
     }
   }
 
+  /** スレッドの worktree の元になった checkout。worktree の置き場所の形でなければ undefined。 */
+  checkoutOf(cwd: string): string | undefined {
+    return this.locate(cwd)?.checkout;
+  }
+
   /** prepare が切る <worktreesRoot>/<org>/<repo>/<id> の形から、元の checkout とスレッドの ID を引く。 */
   private locate(cwd: string): { checkout: string; id: string } | undefined {
     const path = relative(resolve(this.options.worktreesRoot), resolve(cwd));

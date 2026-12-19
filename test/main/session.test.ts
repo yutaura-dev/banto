@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { ApprovalOutcome } from "../../src/worker/approval";
+import { mainPermissionSettings } from "../../src/worker/file-access";
 import { MainSession, type MainQueryOptions, type MainSessionDeps } from "../../src/main/session";
 
 const INIT = (sessionId: string, apiKeySource = "none") => ({ type: "system", subtype: "init", apiKeySource, session_id: sessionId });
@@ -108,6 +109,7 @@ describe("MainSession", () => {
     expect(calls[0]?.cwd).toBe("/state/main");
     expect(calls[0]?.permissionMode).toBe("auto");
     expect(calls[0]?.settingSources).toEqual(["user", "project"]);
+    expect(calls[0]?.settings).toEqual(mainPermissionSettings());
     expect(calls[0]?.mcpServers).toEqual({ banto: { type: "sdk" } });
     expect(calls[0]?.allowedTools).toEqual(["mcp__banto__reply"]);
     expect(calls[0]?.systemPrompt).toEqual({ type: "preset", preset: "claude_code", append: "あなたは番頭です", snapshot: false });
