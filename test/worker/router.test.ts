@@ -81,7 +81,7 @@ function setup(
         const card: (typeof cards)[number] = { threadId, request };
         cards.push(card);
         timeline.push(`card-${cards.length}`);
-        return { settle: async (outcome) => void (card.settled = outcome) };
+        return { url: async () => `https://example.invalid/card-${cards.length}`, settle: async (outcome) => void (card.settled = outcome) };
       },
     },
     queue: new WorkQueue(3),
@@ -89,7 +89,7 @@ function setup(
     approvalTimeoutMs,
     observer: {
       finished: (threadId, outcome) => void observed.push({ event: "finished", threadId, detail: outcome }),
-      awaitingApproval: (threadId, request) => void observed.push({ event: "awaiting-approval", threadId, detail: request.toolName }),
+      awaitingApproval: (threadId, request, cardUrl) => void observed.push({ event: "awaiting-approval", threadId, detail: { tool: request.toolName, cardUrl } }),
       resumed: (threadId, origin) => void observed.push({ event: "resumed", threadId, detail: origin }),
       interrupted: (threadId, origin) => void observed.push({ event: "interrupted", threadId, detail: origin }),
     },
@@ -424,7 +424,7 @@ describe("WorkerRouter", () => {
       expect(observed).toEqual([{ event: "finished", threadId: "thread-1", detail: { ok: false, error: expect.stringContaining("missing") } }]);
     });
 
-    it("手代が主人の承認を待ち始めたら、そのことを知らせる", async () => {
+    it("手代が主人の承認を待ち始めたら、承認のカードを出したうえで、そのカードのリンクと一緒に知らせる", async () => {
       const { router, approvals, observed } = setup(async (hooks) => {
         await ask(hooks);
         return { ok: true, result: "" };
@@ -434,7 +434,7 @@ describe("WorkerRouter", () => {
       await decideWhenAsked(approvals, "a-1", OWNER, "allow");
       await handling;
 
-      expect(observed[0]).toEqual({ event: "awaiting-approval", threadId: "thread-1", detail: "Write" });
+      expect(observed[0]).toEqual({ event: "awaiting-approval", threadId: "thread-1", detail: { tool: "Write", cardUrl: "https://example.invalid/card-1" } });
     });
   });
 

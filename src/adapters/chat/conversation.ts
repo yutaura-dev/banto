@@ -8,8 +8,11 @@ import { splitForMessage } from "./split-text";
 
 /** Chat SDK の Thread のうち、banto が使う部分。 */
 export type ChatThread = {
-  post(content: AsyncIterable<StreamChunk> | ReturnType<typeof approvalCard>): Promise<{ edit(next: ReturnType<typeof approvalCard>): Promise<unknown> }>;
+  post(content: AsyncIterable<StreamChunk> | ReturnType<typeof approvalCard>): Promise<{ id: string; edit(next: ReturnType<typeof approvalCard>): Promise<unknown> }>;
 };
+
+/** スレッドの中のメッセージへのリンクを作る口。作れなかったときは undefined。 */
+export type MessageUrl = (threadId: string, messageId: string) => Promise<string | undefined>;
 
 /** 返信をスレッドに流す口。会話の場の固有の設定（誰に向けて流すかなど）は、渡す側が持つ。 */
 export type StreamReply = (threadId: string, chunks: AsyncIterable<StreamChunk>) => Promise<unknown>;
@@ -21,6 +24,8 @@ export type ChatConversationOptions = {
   messageLimit?: number;
   /** 投稿に失敗したときの知らせ。手代は止めない */
   onError?: (error: unknown, threadId: string) => void;
+  /** 承認のカードへのリンクの作り方。渡さなければカードにリンクは付かない */
+  messageUrl?: MessageUrl;
 };
 
 // カードの更新のあいだにあける時間。手代が 3 人同時に動いても、chat.appendStream の Tier 4（毎分 100 回ほど）に収まる長さ
@@ -36,6 +41,7 @@ export class ChatConversation implements Conversation {
   private readonly pacing: Pacing;
   private readonly messageLimit: number;
   private readonly onError: (error: unknown, threadId: string) => void;
+  private readonly messageUrl: MessageUrl | undefined;
 
   constructor(
     private readonly thread: (threadId: string) => ChatThread,
@@ -46,6 +52,7 @@ export class ChatConversation implements Conversation {
     this.pacing = options.pacing ?? realPacing(CARD_UPDATE_INTERVAL_MS);
     this.messageLimit = options.messageLimit ?? DEFAULT_MESSAGE_LIMIT;
     this.onError = options.onError ?? ((error, threadId) => console.error("posting a reply failed", { threadId, error }));
+    this.messageUrl = options.messageUrl;
   }
 
   openReply(threadId: string): ReplyStream {
@@ -83,7 +90,9 @@ export class ChatConversation implements Conversation {
 
   async postApprovalRequest(threadId: string, request: ApprovalRequest): Promise<ApprovalCard> {
     const sent = await this.thread(threadId).post(approvalCard(request, this.ownerId));
+    const messageUrl = this.messageUrl;
     return {
+      url: async () => messageUrl?.(threadId, sent.id),
       settle: async (outcome) => {
         // 書き換えの失敗で決着を失敗させない理由: 判断はもう決まっており、カードの見た目のために手代の操作を止めることはないため
         await sent.edit(settledApprovalCard(request, outcome)).catch((error: unknown) => this.onError(error, threadId));

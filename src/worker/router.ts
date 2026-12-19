@@ -27,12 +27,14 @@ const TARGET_USAGE =
 
 export type ReplyStream = { push(event: WorkerEvent): void; finish(): Promise<void> };
 
-export type ApprovalCard = { settle(outcome: ApprovalOutcome): Promise<void> };
+/** url は、主人がカードそのものを開けるリンクを返す。作れなかったときは undefined */
+export type ApprovalCard = { url(): Promise<string | undefined>; settle(outcome: ApprovalOutcome): Promise<void> };
 
 /** 手代の出来事のうち、番頭に知らせるもの。途中経過は含めない（ADR-0007）。 */
 export type WorkerObserver = {
   finished(threadId: string, outcome: WorkerOutcome): void;
-  awaitingApproval(threadId: string, request: ApprovalRequest): void;
+  /** cardUrl は、主人が判断するカードへのリンク。作れなかったときは無い */
+  awaitingApproval(threadId: string, request: ApprovalRequest, cardUrl: string | undefined): void;
   /** banto が止まって途中で切れた run を、起動したあとに続きから再開した（ADR-0018） */
   resumed(threadId: string, origin: RunOrigin): void;
   /** banto が止まって途中で切れた run を、再開できずに終わりにした（ADR-0018） */
@@ -245,7 +247,6 @@ export class WorkerRouter {
         askApproval: async (request, signal) => {
           // カードの前で返信を閉じる理由: 開いたままだと、判断のあとの報告がカードより上の古い返信に書き足され、見落とされるため
           await reply.finish();
-          this.deps.observer?.awaitingApproval(threadId, request);
           const approval = await this.askOwner(threadId, request, signal);
           if (approval.kind === "cancelled") cutByRestart = true;
           return approval;
@@ -283,7 +284,11 @@ export class WorkerRouter {
 
   private async askOwner(threadId: string, request: ApprovalRequest, signal: AbortSignal): Promise<ApprovalOutcome> {
     const card = await this.deps.conversation.postApprovalRequest(threadId, request);
-    const outcome = await this.deps.approvals.wait(request.id, { timeoutMs: this.deps.approvalTimeoutMs, signal });
+    // リンクを取りに行く前に待ち始める理由: カードはもう出ており、待ち始める前に押されたボタンは捨てられるため
+    const waiting = this.deps.approvals.wait(request.id, { timeoutMs: this.deps.approvalTimeoutMs, signal });
+    // カードを出してから知らせる理由: 番頭が主人に、スレッドではなく押すべきカードそのもののリンクを渡せるようにするため
+    this.deps.observer?.awaitingApproval(threadId, request, await card.url());
+    const outcome = await waiting;
     // 判断をカードに残す理由: 押せるボタンが残ると二重の操作を招き、誰がどう判断したかの記録も残らないため。
     await card.settle(outcome);
     return outcome;

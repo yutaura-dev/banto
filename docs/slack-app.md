@@ -37,3 +37,5 @@ Slack CLI が開発用の app を作ってワークスペースに入れ、ト�
 scope が無いあいだも投稿は失敗しない。名前を付けて断られたら（`missing_scope`）、名前を外して送り直し、以後は app の名前のまま出す。ログに `chat:write.customize is not granted` と 1 度出る。scope を足したあとは banto を再起動すると名前が付く。
 
 番頭と手代が動いているあいだの様子（手代のスレッドのカード、#main の plan ブロック）は、`chat.startStream` / `chat.appendStream` / `chat.stopStream` / `chat.postMessage` / `chat.update` / `chat.delete` で出し、どれも `chat:write` で足りる。様子のために足す scope は無い（[ADR-0013](decisions/0013-show-progress-while-working.md)）。
+
+手代の承認のカードを出したら、`chat.getPermalink` でそのカードのリンクを得て、番頭への `<worker-approval-pending>` の知らせに `url` として付ける。`chat.getPermalink` に要る scope は無い。リンクを得られなかったときは `url` を付けずに知らせ、承認の流れは止めない。

@@ -36,19 +36,29 @@ describe("DelegatedWorkers", () => {
     expect(pushed).toEqual([`<worker-report thread_id="${DELEGATED}" status="failed">\nworktree を作れませんでした\n</worker-report>`]);
   });
 
-  it("手代が承認待ちになったら、どの操作の承認を待っているかを番頭に渡す", () => {
+  it("手代が承認待ちになったら、どの操作の承認を待っているかを番頭に渡す（カードのリンクが無ければ url は付けない）", () => {
     const { workers, pushed } = setup();
 
-    workers.observer.awaitingApproval(DELEGATED, { id: "a-1", toolName: "Bash", input: { command: "git push" } });
+    workers.observer.awaitingApproval(DELEGATED, { id: "a-1", toolName: "Bash", input: { command: "git push" } }, undefined);
 
     expect(pushed).toEqual([`<worker-approval-pending thread_id="${DELEGATED}" tool="Bash" />`]);
+  });
+
+  it("承認のカードのリンクがあれば、url として番頭に渡す", () => {
+    const { workers, pushed } = setup();
+
+    workers.observer.awaitingApproval(DELEGATED, { id: "a-1", toolName: "Bash", input: {} }, "https://example.invalid/archives/C1/p2000?thread_ts=1.0&cid=C1");
+
+    expect(pushed).toEqual([
+      `<worker-approval-pending thread_id="${DELEGATED}" tool="Bash" url="https://example.invalid/archives/C1/p2000?thread_ts=1.0&amp;cid=C1" />`,
+    ]);
   });
 
   it("主人が #worker で直接始めた手代のことは、番頭に渡さない", () => {
     const { workers, pushed } = setup();
 
     workers.observer.finished(OWNER_STARTED, { ok: true, result: "終わりました" });
-    workers.observer.awaitingApproval(OWNER_STARTED, { id: "a-1", toolName: "Bash", input: {} });
+    workers.observer.awaitingApproval(OWNER_STARTED, { id: "a-1", toolName: "Bash", input: {} }, "https://example.invalid/card");
 
     expect(pushed).toEqual([]);
   });

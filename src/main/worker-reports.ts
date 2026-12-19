@@ -58,9 +58,10 @@ export class DelegatedWorkers {
       if (!this.delegated.has(threadId)) return;
       this.deps.push(outcome.ok ? report(threadId, "done", outcome.result) : report(threadId, "failed", outcome.error));
     },
-    awaitingApproval: (threadId, request) => {
+    awaitingApproval: (threadId, request, cardUrl) => {
       if (!this.delegated.has(threadId)) return;
-      this.deps.push(`<worker-approval-pending thread_id="${escape(threadId)}" tool="${escape(request.toolName)}" />`);
+      const url = cardUrl === undefined ? "" : ` url="${escape(cardUrl)}"`;
+      this.deps.push(`<worker-approval-pending thread_id="${escape(threadId)}" tool="${escape(request.toolName)}"${url} />`);
     },
   };
 
