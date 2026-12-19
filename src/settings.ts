@@ -259,6 +259,18 @@ export async function loadSettingsAtStartup({
   enabled?: boolean;
 }): Promise<LoadedSettings> {
   validateBaseline();
+  // ファイルの読み書きの失敗（権限、ディレクトリになっている、ディスクがいっぱい など）でも投げない理由:
+  // 投げると起動が止まり、systemd が立ち上げ直し続けて、知らせる経路の banto 自身が動かないため
+  try {
+    return await loadSettingsFromDisk(path, policy, validate, enabled);
+  } catch (error) {
+    if (!enabled) return { settings: new Map(), ignored: true };
+    const reason = `設定のファイルを扱えませんでした: ${error instanceof Error ? error.message : String(error)}`;
+    return { settings: new Map(), recovery: { kind: "set-aside", rejectedPath: "", reason } };
+  }
+}
+
+async function loadSettingsFromDisk(path: string, policy: SettingsPolicy, validate: StartupValidate, enabled: boolean): Promise<LoadedSettings> {
   if (!enabled) return { settings: new Map(), ...((await readOptional(path)) === undefined ? {} : { ignored: true as const }) };
   const recordPath = recoveryRecordPath(path);
   let pending = await readRecovery(recordPath);

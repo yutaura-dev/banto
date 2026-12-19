@@ -135,8 +135,16 @@ async function change(deps: ChangeSettingsDeps, changes: SettingChange[]): Promi
   try {
     // 前の中身を残す理由: 書いた設定で banto が立ち上がれないとき、起動のときにこれに戻すため（loadSettingsAtStartup）
     await writeFileAtomically(`${deps.path}.prev`, before);
-    await writeFileAtomically(deps.path, after);
+    // 承認の記録を本体より先に書く理由: 本体を書いたあとに記録で失敗すると、主人が承認した中身を、次の起動で「道具の外の書き換え」と誤って知らせるため
     await writeFileAtomically(approvedSettingsPath(deps.path), after);
+    try {
+      await writeFileAtomically(deps.path, after);
+    } catch (error) {
+      await writeFileAtomically(approvedSettingsPath(deps.path), before).catch((restoreError: unknown) =>
+        deps.log("settings approved record not restored", { path: deps.path, error: errorText(restoreError) }),
+      );
+      throw error;
+    }
   } catch (error) {
     deps.log("settings write failed", { keys, path: deps.path, error: errorText(error) });
     return failure(`設定のファイルを書けませんでした: ${errorText(error)}。立ち上げ直していません。主人に伝えてください`);

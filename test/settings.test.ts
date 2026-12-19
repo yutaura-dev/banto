@@ -326,6 +326,16 @@ describe("起動のときに設定のファイルを読む", () => {
     expect(text).toContain("env ファイル");
   });
 
+  it("設定のファイルを読めない（ディレクトリになっているなど）ときも起動を止めず、env だけで動いていると知らせる", async () => {
+    await mkdir(path, { recursive: true });
+
+    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept });
+
+    expect(loaded.settings.size).toBe(0);
+    expect(loaded.recovery?.kind).toBe("set-aside");
+    expect(loaded.recovery?.reason).toContain("設定のファイルを扱えませんでした");
+  });
+
   it("ファイルが無ければ、空の設定で知らせも無い", async () => {
     await rm(join(root, "settings"), { recursive: true });
     const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept });

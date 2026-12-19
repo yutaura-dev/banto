@@ -134,7 +134,8 @@ if (settingsRecovery !== undefined) console.error("settings file rejected at sta
 const settingsEditedOutside = !settingsFileEnabled
   ? undefined
   : settingsRecovery === undefined
-    ? await findEditOutsideTool(settingsPath) : await acknowledgeSettingsEdit(settingsPath).then(
+    ? await findEditOutsideTool(settingsPath).catch((error: unknown) => void console.error("checking settings edits outside change_settings failed", { error }))
+    : await acknowledgeSettingsEdit(settingsPath).then(
       () => undefined,
       (error: unknown) => void console.error("settings approved record not written after recovery", { error }),
     );

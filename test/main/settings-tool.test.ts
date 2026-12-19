@@ -275,6 +275,18 @@ describe("change_settings の道具", () => {
     expect(events).toEqual(["ask"]);
   });
 
+  it("承認の記録を書けなければ、本体を書かずに断り、本体と記録がずれないようにする", async () => {
+    await seed("BANTO_WORKER_REVIEW=on\n");
+    await mkdir(join(`${path}.approved`, "blocker"), { recursive: true });
+    const { change, events } = setup();
+
+    const result = await change([{ key: "BANTO_WORKER_REVIEW", op: "set", value: "off" }]);
+
+    expect(result.isError).toBe(true);
+    expect(await fileContent()).toBe("BANTO_WORKER_REVIEW=on\n");
+    expect(events).not.toContain("restart");
+  });
+
   it("チーフの Bash の sandbox が off なら、カードを出さず、何も書かずに理由を返して断る", async () => {
     await seed("BANTO_WORKER_REVIEW=on\n");
     const { change, cards, events } = setup({ bashSandboxEnabled: false });
