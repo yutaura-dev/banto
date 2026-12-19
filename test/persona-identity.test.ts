@@ -367,6 +367,33 @@ describe("PersonaFiles が名前とアイコンの変更を主人のカードに
     expect(rejections.map((rejection) => rejection.kind === "conflict" && rejection.with)).toEqual(["担当の名前"]);
   });
 
+  it("チーフと担当のカードを続けて許しても、同じ名前で効くのは先に効いたほうだけにする", async () => {
+    await approveBoth();
+    await writeFile(join(dir, "chief.md"), personaFile("王翦", ":chief-new:"));
+    await writeFile(join(dir, "developer.md"), personaFile("王翦", ":dev-new:"));
+    // 名前を引くのを、二つの呼び出しがそろうまで（そろわなければ少し待って）返さない。二つの許しの確かめが重なる順を、偶然に任せず作るため
+    const waiting: (() => void)[] = [];
+    const reserved = () =>
+      new Promise<ReservedName[]>((resolve) => {
+        waiting.push(() => resolve([]));
+        const release = () => waiting.splice(0).forEach((done) => done());
+        if (waiting.length >= 2) release();
+        else setTimeout(release, 20);
+      });
+    const { files, asks, rejections } = open({ reserved });
+    await files.get("chief");
+    await files.get("developer");
+    await settle(files, () => asks.length > 1);
+
+    for (const ask of asks) ask.resolve({ kind: "allow", by: "owner" });
+    await settle(files, () => rejections.length > 0);
+    await files.idle();
+
+    const approved = JSON.parse(await readFile(seenPath, "utf8")).approved;
+    expect([approved.chief.name, approved.developer.name].filter((name) => name === "王翦")).toHaveLength(1);
+    expect(rejections).toHaveLength(1);
+  });
+
   it("主人や app の名前を引けないときは、カードに出さずに前の値のまま動き、間を置いてやり直す", async () => {
     await approveBoth();
     await writeFile(join(dir, "chief.md"), personaFile("王翦", ":banto-ousen:"));

@@ -213,6 +213,7 @@ export class PersonaFiles {
   // 名前とアイコンのカードが期限切れになった中身。同じプロセスでは出し直さない
   private readonly unanswered = new Set<string>();
   private readonly asking = new Set<PersonaRole>();
+  private applying: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: PersonaFilesDeps) {}
 
@@ -296,8 +297,13 @@ export class PersonaFiles {
       }
       const outcome = await identity.ask(role, { before: recorded, after: persona });
       switch (outcome.kind) {
-        case "allow":
-          return await this.applyIdentity(role, persona, hash, identity);
+        case "allow": {
+          // 役をまたいで 1 本ずつにする理由: 確かめと記録のあいだに await が挟まるので、チーフと担当の許しが重なると、
+          // どちらも相手の記録を見ないまま重なりの確かめを通り、同じ名前やアイコンで効いてしまうため
+          const applied = this.applying.then(() => this.applyIdentity(role, persona, hash, identity));
+          this.applying = applied.catch(() => {});
+          return await applied;
+        }
         case "deny": {
           // 拒まれた中身を記録する理由: 同じ中身のまま、再起動のたびにカードを出し直さないため。主人はカードで見たので、知らせ済みとする
           const seen = await this.loadSeen();
