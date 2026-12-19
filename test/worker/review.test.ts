@@ -287,7 +287,7 @@ describe("escalationReasons", () => {
     expect(reasons).toEqual(["機微なパスを変えています"]);
   });
 
-  it("機微なパスへの指摘を手代に直させたら相談する", () => {
+  it("機微なパスへの指摘を担当に直させたら相談する", () => {
     const reasons = escalationReasons({ pr: PR, rounds: 1, fixes: 1, verdict: { temperature: "問題なし", findings: [] }, sensitiveFixPaths: [".claude/settings.json"] });
 
     expect(reasons).toEqual([expect.stringContaining(".claude/settings.json")]);

@@ -81,7 +81,7 @@ describe("ApprovalBook", () => {
 });
 
 describe("denialMessage", () => {
-  it("再起動で取り消したときは、立ち上がり直したあとに続きから再開するので、ここで止めて終えるよう手代に伝える", () => {
+  it("再起動で取り消したときは、立ち上がり直したあとに続きから再開するので、ここで止めて終えるよう担当に伝える", () => {
     const message = denialMessage({ kind: "cancelled" });
 
     expect(message).toContain("再開");

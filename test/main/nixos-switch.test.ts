@@ -37,7 +37,7 @@ describe("createNixosSwitchHandler", () => {
     expect(result.isError).toBeUndefined();
   });
 
-  it("始めたら、終わると <nixos-switch-report> が届くことを番頭に返す", async () => {
+  it("始めたら、終わると <nixos-switch-report> が届くことをチーフに返す", async () => {
     const { nixosSwitch } = setup();
 
     const result = await nixosSwitch({ sha: HEAD });

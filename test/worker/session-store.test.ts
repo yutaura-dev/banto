@@ -53,7 +53,7 @@ describe("FileSessionStore", () => {
       expect(reported).toEqual([expect.objectContaining({ backupPath })]);
     });
 
-    it("番頭への知らせは、決まった文に退避先のファイル名だけを載せ、ディレクトリや中身を載せない", () => {
+    it("チーフへの知らせは、決まった文に退避先のファイル名だけを載せ、ディレクトリや中身を載せない", () => {
       const notice = sessionStoreCorruptionNotice({ path: "/secret/dir/sessions.json", backupPath: "/secret/dir/sessions.json.corrupt-2026-12-19T01-02-03-456Z", error: new Error("{not json") });
 
       expect(notice).toContain("sessions.json.corrupt-2026-12-19T01-02-03-456Z");
@@ -134,10 +134,10 @@ describe("FileSessionStore", () => {
     expect(reopened.entries()[0]?.lastActiveAt).toBe(openedAt);
   });
 
-  describe("番頭が始めた印（ADR-0028）", () => {
+  describe("チーフが始めた印（ADR-0028）", () => {
     const TARGET = { org: "some-org", repo: "some-repo" };
 
-    it("番頭が始めたスレッドの依頼のリポジトリを、開き直しても覚えている", async () => {
+    it("チーフが始めたスレッドの依頼のリポジトリを、開き直しても覚えている", async () => {
       const path = join(dir, "sessions.json");
       await (await FileSessionStore.open(path)).set("thread-1", SESSION, TARGET);
 
@@ -147,7 +147,7 @@ describe("FileSessionStore", () => {
       expect(reopened.get("thread-1")).toEqual(SESSION);
     });
 
-    it("印を渡さずに保存したスレッドは、番頭が始めたものとして扱わない", async () => {
+    it("印を渡さずに保存したスレッドは、チーフが始めたものとして扱わない", async () => {
       const store = await FileSessionStore.open(join(dir, "sessions.json"));
 
       await store.set("thread-1", SESSION);
@@ -165,7 +165,7 @@ describe("FileSessionStore", () => {
       expect((await FileSessionStore.open(path)).delegatedTarget("thread-1")).toEqual(TARGET);
     });
 
-    it("印の形が読めない行は、対応は残し、番頭が始めたものとして扱わない", async () => {
+    it("印の形が読めない行は、対応は残し、チーフが始めたものとして扱わない", async () => {
       const path = join(dir, "sessions.json");
       await writeFile(path, JSON.stringify({ "thread-1": { ...SESSION, lastActiveAt: new Date(0).toISOString(), delegated: { org: 1 } } }));
 
@@ -185,7 +185,7 @@ describe("FileSessionStore", () => {
     expect((await FileSessionStore.open(path)).entries()).toHaveLength(10);
   });
 
-  describe("番頭が続けた回数と、主人が引き取ったとき（ADR-0028）", () => {
+  describe("チーフが続けた回数と、主人が引き取ったとき（ADR-0028）", () => {
     const TARGET = { org: "some-org", repo: "some-repo" };
 
     it("続けた回数を数え、開き直しても覚えている", async () => {
@@ -199,7 +199,7 @@ describe("FileSessionStore", () => {
       expect((await FileSessionStore.open(path)).continues("thread-1")).toBe(2);
     });
 
-    it("印を外すと、番頭が始めたものとして扱わず、続けた回数も消える。対応そのものは残る", async () => {
+    it("印を外すと、チーフが始めたものとして扱わず、続けた回数も消える。対応そのものは残る", async () => {
       const path = join(dir, "sessions.json");
       const store = await FileSessionStore.open(path);
       await store.set("thread-1", SESSION, TARGET);
@@ -231,7 +231,7 @@ describe("FileSessionStore", () => {
   describe("前の版のスレッドに印を補う（ADR-0028）", () => {
     const TARGET = { org: "some-org", repo: "some-repo" };
 
-    it("印も回数も無い行に、番頭が始めた印を補って保存する", async () => {
+    it("印も回数も無い行に、チーフが始めた印を補って保存する", async () => {
       const path = join(dir, "sessions.json");
       const store = await FileSessionStore.open(path);
       await store.set("thread-1", SESSION);

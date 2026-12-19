@@ -7,7 +7,7 @@ function message(overrides: Partial<MainMessage> = {}): MainMessage {
 }
 
 describe("formatForMain", () => {
-  it("投稿を、どのスレッドのどの発言かを添えて番頭に渡す", () => {
+  it("投稿を、どのスレッドのどの発言かを添えてチーフに渡す", () => {
     expect(formatForMain([message()])).toBe('<message thread_id="thread-1" message_id="m-1" kind="new-thread">\nおはよう\n</message>');
   });
 

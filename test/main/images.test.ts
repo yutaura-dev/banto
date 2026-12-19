@@ -175,7 +175,7 @@ describe("sweepOldImages", () => {
 });
 
 describe("mainImagesDir", () => {
-  it("番頭の作業ディレクトリの下の images を画像の置き場にする", () => {
+  it("チーフの作業ディレクトリの下の images を画像の置き場にする", () => {
     expect(mainImagesDir("/state/main")).toBe("/state/main/images");
   });
 });

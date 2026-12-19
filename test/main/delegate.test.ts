@@ -26,7 +26,7 @@ function setup(result: DelegateResult = { ok: true, done: Promise.resolve() }) {
 }
 
 describe("createDelegateHandler", () => {
-  it("#worker に依頼を投稿し、そのスレッドで手代を始める", async () => {
+  it("#worker に依頼を投稿し、そのスレッドで担当を始める", async () => {
     const { handler, posted, delegated } = setup();
 
     const result = await handler({ repo: "yutaura-dev/banto", prompt: "README を直して" });
@@ -45,7 +45,7 @@ describe("createDelegateHandler", () => {
     expect(delegated[0]?.target).toEqual({ org: "yutaura-dev", repo: "banto", base: "develop" });
   });
 
-  it("始めた手代のスレッドを、報告を番頭に戻す対象として覚える", async () => {
+  it("始めた担当のスレッドを、報告をチーフに戻す対象として覚える", async () => {
     const { handler, tracked } = setup();
 
     await handler({ repo: "yutaura-dev/banto", prompt: "直して" });
@@ -53,7 +53,7 @@ describe("createDelegateHandler", () => {
     expect(tracked).toEqual([THREAD]);
   });
 
-  it("リポジトリの指定が不正なら、投稿も手代も始めずにエラーとして返す", async () => {
+  it("リポジトリの指定が不正なら、投稿も担当も始めずにエラーとして返す", async () => {
     const { handler, posted, delegated } = setup();
 
     const result = await handler({ repo: "../etc", prompt: "直して" });
@@ -63,7 +63,7 @@ describe("createDelegateHandler", () => {
     expect(result.isError).toBe(true);
   });
 
-  it("依頼文が空なら、投稿も手代も始めずにエラーとして返す", async () => {
+  it("依頼文が空なら、投稿も担当も始めずにエラーとして返す", async () => {
     const { handler, posted } = setup();
 
     const result = await handler({ repo: "yutaura-dev/banto", prompt: "  " });
@@ -72,7 +72,7 @@ describe("createDelegateHandler", () => {
     expect(result.isError).toBe(true);
   });
 
-  it("#worker に投稿できなかったら、手代を始めずにエラーとして返す", async () => {
+  it("#worker に投稿できなかったら、担当を始めずにエラーとして返す", async () => {
     const delegated: string[] = [];
     const handler = createDelegateHandler({
       postRequest: async () => {
@@ -93,12 +93,12 @@ describe("createDelegateHandler", () => {
     expect(JSON.stringify(result.content)).toContain("rate limited");
   });
 
-  it("手代を始められなかったら、その理由を依頼のスレッドに残し、エラーとして返す", async () => {
+  it("担当を始められなかったら、その理由を依頼のスレッドに残し、エラーとして返す", async () => {
     const { handler, notes, tracked } = setup({ ok: false, error: "`other` は許可リストにありません" });
 
     const result = await handler({ repo: "other/repo", prompt: "直して" });
 
-    expect(notes).toEqual([{ threadId: THREAD, text: "手代を始められませんでした: `other` は許可リストにありません" }]);
+    expect(notes).toEqual([{ threadId: THREAD, text: "担当を始められませんでした: `other` は許可リストにありません" }]);
     expect(tracked).toEqual([]);
     expect(result.isError).toBe(true);
     expect(JSON.stringify(result.content)).toContain("許可リスト");

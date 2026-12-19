@@ -16,9 +16,9 @@ export type DelegatedWorkersDeps = {
 };
 
 const INTERRUPTED_REPORT =
-  "banto が落ちたか再起動したため、この手代の run は途中で止まりました。最後の報告はありません。" +
+  "banto が落ちたか再起動したため、この担当の run は途中で止まりました。最後の報告はありません。" +
   "自動の再開は 1 回までで、再開してもまた止まったか、作業場所を用意する前に止まったため、もう再開しません。" +
-  "どこまで進んだかは、手代のスレッドと、作っていたブランチや PR で確かめてください。";
+  "どこまで進んだかは、担当のスレッドと、作っていたブランチや PR で確かめてください。";
 
 type PendingQuestion = { threadId: string; questions: WorkerQuestion[]; finish: (outcome: QuestionOutcome) => void };
 
@@ -107,7 +107,7 @@ export class DelegatedWorkers {
     }
     // 質問の文を鍵にする理由: AskUserQuestion の answers は質問の文 → 答えの形で、手代はその形で答えを読むため
     pending.finish({ kind: "answered", answers: Object.fromEntries(pending.questions.map((q, i) => [q.question, `${MAIN_ANSWER_MARK}${answers[i] ?? ""}`])) });
-    return { content: [{ type: "text", text: "手代に答えを返しました" }] };
+    return { content: [{ type: "text", text: "担当に答えを返しました" }] };
   };
 
   /** banto を止めるときに、待っている相談をすべて取り消し、このあとの相談も受け付けない。 */

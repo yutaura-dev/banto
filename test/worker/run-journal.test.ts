@@ -42,7 +42,7 @@ describe("FileRunJournal", () => {
     expect(journal.list()).toEqual([{ threadId: "slack:C:1", origin: "delegate", resumes: 1 }]);
   });
 
-  it("前の版が残した、番頭が頼んだ run の記録（スレッドの配列）を、まだ再開していない番頭の run として取り込み、古いファイルを消す", async () => {
+  it("前の版が残した、チーフが頼んだ run の記録（スレッドの配列）を、まだ再開していないチーフの run として取り込み、古いファイルを消す", async () => {
     const dir = await tempDir();
     const legacyPath = join(dir, "delegated-runs.json");
     await writeFile(legacyPath, JSON.stringify(["slack:C:1"]));
@@ -106,7 +106,7 @@ describe("FileRunJournal", () => {
     expect(journal.list()[0]?.review).toEqual({ report: "r", reviews: 1, fixes: 0, fixing: false, startedAt: 0 });
   });
 
-  it("段に入った時刻が無いレビューの段の記録は、進み具合を捨てて手代の run として残す", async () => {
+  it("段に入った時刻が無いレビューの段の記録は、進み具合を捨てて担当の run として残す", async () => {
     const path = join(await tempDir(), "worker-runs.json");
     const review = { report: "r", reviews: 0, fixes: 0, fixing: false };
     await writeFile(path, JSON.stringify([{ threadId: "slack:C:1", origin: "delegate", resumes: 0, review }]));
@@ -125,7 +125,7 @@ describe("FileRunJournal", () => {
     expect((await stat(path)).mode & 0o777).toBe(0o600);
   });
 
-  it("レビューの段の進み具合が読めない記録は、進み具合を捨てて手代の run として残す", async () => {
+  it("レビューの段の進み具合が読めない記録は、進み具合を捨てて担当の run として残す", async () => {
     const path = join(await tempDir(), "worker-runs.json");
     await writeFile(path, JSON.stringify([{ threadId: "slack:C:1", origin: "delegate", resumes: 0, review: { reviews: "x" } }]));
 
@@ -135,8 +135,8 @@ describe("FileRunJournal", () => {
   });
 });
 
-describe("番頭の文の記録（ADR-0028）", () => {
-  it("番頭の文を保存し、開き直しても残っている", async () => {
+describe("チーフの文の記録（ADR-0028）", () => {
+  it("チーフの文を保存し、開き直しても残っている", async () => {
     const path = join(await tempDir(), "worker-runs.json");
     const journal = await FileRunJournal.open(path);
 

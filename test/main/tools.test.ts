@@ -34,7 +34,7 @@ describe("createMainToolHandlers", () => {
     expect(posts).toEqual([{ text: "見回りの結果です" }]);
   });
 
-  it("番頭の場以外のスレッドには返信せず、エラーとして番頭に返す", async () => {
+  it("チーフの場以外のスレッドには返信せず、エラーとしてチーフに返す", async () => {
     const { handlers, posts } = setup();
 
     const result = await handlers.reply({ thread_id: "worker:1", text: "割り込み" });
@@ -43,7 +43,7 @@ describe("createMainToolHandlers", () => {
     expect(result.isError).toBe(true);
   });
 
-  it("投稿に失敗したら、エラーとして番頭に返す", async () => {
+  it("投稿に失敗したら、エラーとしてチーフに返す", async () => {
     const handlers = createMainToolHandlers({
       conversation: {
         post: async () => {
@@ -103,7 +103,7 @@ describe("createMainToolHandlers の blocks", () => {
     expect(posts).toEqual([{ threadId: "main:1", text: "比較", layout: TABLE }]);
   });
 
-  it("レイアウトが断られたら、理由を記録し、text だけで投稿し直して、そのことを番頭に返す", async () => {
+  it("レイアウトが断られたら、理由を記録し、text だけで投稿し直して、そのことをチーフに返す", async () => {
     const { handlers, posts, rejected } = setupWithLayout({ rejectLayout: "invalid_blocks: unsupported type" });
 
     const result = await handlers.post({ text: "状態の一覧", blocks: TABLE });
@@ -123,7 +123,7 @@ describe("createMainToolHandlers の blocks", () => {
     expect(posts).toEqual([{ threadId: "main:1", text: "比較" }]);
   });
 
-  it("レイアウトと関係のない失敗では投稿し直さず、エラーとして番頭に返す", async () => {
+  it("レイアウトと関係のない失敗では投稿し直さず、エラーとしてチーフに返す", async () => {
     const { handlers, posts } = setupWithLayout({ failLayout: "ratelimited" });
 
     const result = await handlers.post({ text: "状態の一覧", blocks: TABLE });
@@ -133,7 +133,7 @@ describe("createMainToolHandlers の blocks", () => {
     expect(JSON.stringify(result.content)).toContain("ratelimited");
   });
 
-  it("番頭の場以外のスレッドには、blocks があっても返信しない", async () => {
+  it("チーフの場以外のスレッドには、blocks があっても返信しない", async () => {
     const { handlers, posts } = setupWithLayout();
 
     const result = await handlers.reply({ thread_id: "worker:1", text: "割り込み", blocks: TABLE });

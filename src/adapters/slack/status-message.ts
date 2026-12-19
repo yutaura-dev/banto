@@ -9,12 +9,11 @@ export type SlackChatApi = {
   };
 };
 
-const PREFIX = "番頭: ";
-
 export function statusBlocks(view: StatusView): unknown[] {
   // 道具がまだ無いときにいまの様子をタスクにする理由: plan ブロックは tasks を必須とし、空のときの描き方が決まっていないため
   const tasks = view.tasks.length > 0 ? view.tasks : [{ id: "now", title: view.title, status: "in_progress" as const }];
-  return [{ type: "plan", title: `${PREFIX}${view.title}`, tasks: tasks.map((task) => ({ task_id: task.id, title: task.title, status: task.status })) }];
+  // 話し手の名前を見出しに付けない理由: 投稿には人格の名前とアイコンが付き（ADR-0029）、付けると同じ名前が並ぶため
+  return [{ type: "plan", title: view.title, tasks: tasks.map((task) => ({ task_id: task.id, title: task.title, status: task.status })) }];
 }
 
 /**
@@ -26,10 +25,10 @@ export function planStatusSurface(client: SlackChatApi, target: { channel: strin
   const { channel, token } = target;
   return {
     post: async (view): Promise<StatusHandle> => {
-      const { ts } = await client.chat.postMessage({ channel, token, text: `${PREFIX}${view.title}`, blocks: statusBlocks(view) });
-      if (ts === undefined) throw new Error("番頭の様子を出した投稿の位置（ts）が返ってきませんでした");
+      const { ts } = await client.chat.postMessage({ channel, token, text: view.title, blocks: statusBlocks(view) });
+      if (ts === undefined) throw new Error("チーフの様子を出した投稿の位置（ts）が返ってきませんでした");
       return {
-        update: async (next) => void (await client.chat.update({ channel, token, ts, text: `${PREFIX}${next.title}`, blocks: statusBlocks(next) })),
+        update: async (next) => void (await client.chat.update({ channel, token, ts, text: next.title, blocks: statusBlocks(next) })),
         remove: async () => void (await client.chat.delete({ channel, token, ts })),
       };
     },

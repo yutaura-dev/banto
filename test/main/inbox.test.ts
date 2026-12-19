@@ -20,7 +20,7 @@ function setup() {
 }
 
 describe("MainInbox", () => {
-  it("主人の投稿を整えて番頭に渡し、最後に読んだ位置を保存する", async () => {
+  it("主人の投稿を整えてチーフに渡し、最後に読んだ位置を保存する", async () => {
     const { inbox, pushed, cursors } = setup();
 
     await inbox.receive([message()]);
@@ -43,7 +43,7 @@ describe("MainInbox", () => {
     expect(cursors).toEqual(["m-2"]);
   });
 
-  it("主人以外の投稿と空の投稿は番頭に渡さないが、読んだ位置は進める", async () => {
+  it("主人以外の投稿と空の投稿はチーフに渡さないが、読んだ位置は進める", async () => {
     const { inbox, pushed, cursors } = setup();
 
     await inbox.receive([message({ authorId: "someone" }), message({ messageId: "m-2", text: "  " })]);
@@ -52,7 +52,7 @@ describe("MainInbox", () => {
     expect(cursors).toEqual(["m-2"]);
   });
 
-  it("一度渡した投稿が再び届いても、番頭には渡さない", async () => {
+  it("一度渡した投稿が再び届いても、チーフには渡さない", async () => {
     const { inbox, pushed } = setup();
 
     await inbox.receive([message()]);

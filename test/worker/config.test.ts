@@ -21,7 +21,6 @@ describe("loadWorkerConfig", () => {
         appToken: "app-token",
         channelId: "C-worker",
         mainChannelId: "C-main",
-        personas: { main: { username: "番頭", iconEmoji: ":older_man:" }, worker: { username: "手代", iconEmoji: ":boy:" } },
       },
       reposRoot: "/home/someone/work/github.com",
       allowedOrgs: new Set(["some-org"]),
@@ -32,6 +31,8 @@ describe("loadWorkerConfig", () => {
       worktreesRoot: "/home/someone/.local/state/banto/worktrees",
       reviewsRoot: "/home/someone/.local/state/banto/reviews",
       reviewMirrorsRoot: "/home/someone/.local/state/banto/review-mirrors",
+      personasDir: "/home/someone/.local/state/banto/agents",
+      retiredEnvKeys: [],
       main: {
         cwd: "/home/someone/.local/state/banto/main",
         statePath: "/home/someone/.local/state/banto/main-state.json",
@@ -61,7 +62,7 @@ describe("loadWorkerConfig", () => {
     expect(() => loadWorkerConfig(rest)).toThrow(/BANTO_SLACK_BOT_TOKEN.*BANTO_WORKER_REPOS_ROOT/);
   });
 
-  it("手代を任せる org の許可リストを、カンマ区切りから小文字にそろえて読む", () => {
+  it("担当を任せる org の許可リストを、カンマ区切りから小文字にそろえて読む", () => {
     expect(loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_ALLOWED_ORGS: " Some-Org , other-org ,," }).allowedOrgs).toEqual(new Set(["some-org", "other-org"]));
   });
 
@@ -80,11 +81,11 @@ describe("loadWorkerConfig", () => {
     );
   });
 
-  it("同時に動く手代の数を変えられる", () => {
+  it("同時に動く担当の数を変えられる", () => {
     expect(loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_MAX_CONCURRENCY: "5" }).maxConcurrency).toBe(5);
   });
 
-  it("同時に動く手代の数が正の整数でなければエラーにする", () => {
+  it("同時に動く担当の数が正の整数でなければエラーにする", () => {
     expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_MAX_CONCURRENCY: "0" })).toThrow(/BANTO_WORKER_MAX_CONCURRENCY/);
     expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_MAX_CONCURRENCY: "abc" })).toThrow(/BANTO_WORKER_MAX_CONCURRENCY/);
   });
@@ -99,7 +100,7 @@ describe("loadWorkerConfig", () => {
     expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_WORKTREE_IDLE_DAYS: "abc" })).toThrow(/BANTO_WORKER_WORKTREE_IDLE_DAYS/);
   });
 
-  it("番頭が頼んだ手代の PR のレビューの段は既定で通り、BANTO_WORKER_REVIEW=off で止められる", () => {
+  it("チーフが頼んだ担当の PR のレビューの段は既定で通り、BANTO_WORKER_REVIEW=off で止められる", () => {
     expect(loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_REVIEW: "on" }).reviewEnabled).toBe(true);
     expect(loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_REVIEW: "off" }).reviewEnabled).toBe(false);
   });
@@ -122,31 +123,19 @@ describe("loadWorkerConfig", () => {
     );
   });
 
-  it("番頭と手代の投稿の名前とアイコンを変えられる", () => {
-    const config = loadWorkerConfig({
-      ...REQUIRED,
-      BANTO_MAIN_SLACK_USERNAME: "ばんとう",
-      BANTO_MAIN_SLACK_ICON_EMOJI: ":tea:",
-      BANTO_WORKER_SLACK_USERNAME: "てだい",
-      BANTO_WORKER_SLACK_ICON_EMOJI: ":hammer_and_wrench:",
-    });
+  it("もう読まない名前とアイコンの env が残っていたら、人格ファイルへ移すよう warn を返す", () => {
+    const config = loadWorkerConfig({ ...REQUIRED, BANTO_MAIN_SLACK_USERNAME: "ばんとう", BANTO_WORKER_SLACK_ICON_EMOJI: ":boy:" });
 
-    expect(config.slack.personas).toEqual({
-      main: { username: "ばんとう", iconEmoji: ":tea:" },
-      worker: { username: "てだい", iconEmoji: ":hammer_and_wrench:" },
-    });
+    expect(config.retiredEnvKeys).toEqual(["BANTO_MAIN_SLACK_USERNAME", "BANTO_WORKER_SLACK_ICON_EMOJI"]);
   });
 
-  it("アイコンの絵文字が :name: の形でなければエラーにする", () => {
-    expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_SLACK_ICON_EMOJI: "boy" })).toThrow(/BANTO_WORKER_SLACK_ICON_EMOJI/);
-  });
   describe("Bash の sandbox（ADR-0021）", () => {
     it("BANTO_BASH_SANDBOX が無ければ、今までどおり sandbox を使わない", () => {
       expect(loadWorkerConfig(REQUIRED).bashSandbox).toBeUndefined();
       expect(loadWorkerConfig({ ...REQUIRED, BANTO_BASH_SANDBOX: "off" }).bashSandbox).toBeUndefined();
     });
 
-    it("on なら有効にし、主人が足すドメインと読み込み先を番頭と手代それぞれで読む", () => {
+    it("on なら有効にし、主人が足すドメインと読み込み先をチーフと担当それぞれで読む", () => {
       const config = loadWorkerConfig({
         ...REQUIRED,
         BANTO_BASH_SANDBOX: "on",

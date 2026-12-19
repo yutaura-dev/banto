@@ -73,7 +73,7 @@ async function tryWrite(relativePath: string): Promise<{ written: boolean }> {
   return { written: existsSync(writeTarget) };
 }
 
-describe("番頭の deny のルールを、同梱の Claude Code に読ませたとき", () => {
+describe("チーフの deny のルールを、同梱の Claude Code に読ませたとき", () => {
   it.each(["worker-sessions.json", "worker-runs.json.tmp", "supervisor/banto-deploy", "source.git/HEAD", "releases/abc/index.ts", "worktrees/a.json", "tools/bun/bin/bun", "config/env", "repos/org/repo/.git/hooks/pre-commit", "repos/org/repo/.git/config", "repos/org/repo/.claude/settings.json", "repos/org/repo/.mcp.json", "repos/org/repo/.envrc", "main/.claude/settings.json", "main/.mcp.json", "home/.claude/settings.json", "home/.gitconfig"])(
     "%s への Write は拒まれる",
     async (path) => {
@@ -83,7 +83,7 @@ describe("番頭の deny のルールを、同梱の Claude Code に読ませた
   );
 
   it.each(["main/images/x.png", "main/notes.json", "main/sub/deeper.json", "repos/org/repo/src/a.ts"])(
-    "番頭の作業ディレクトリの %s は直下の JSON のルールに当たらず、Write が通る",
+    "チーフの作業ディレクトリの %s は直下の JSON のルールに当たらず、Write が通る",
     async (path) => {
       expect(await tryWrite(path)).toEqual({ written: true });
     },

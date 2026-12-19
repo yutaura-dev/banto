@@ -41,7 +41,7 @@ describe("WorktreeSweeper", () => {
     expect(results.map((result) => result.threadId)).toEqual(["old", "edge"]);
   });
 
-  it("手代が動いているか待っているスレッドの worktree は、古くても片付けない", async () => {
+  it("担当が動いているか待っているスレッドの worktree は、古くても片付けない", async () => {
     const { sweeper, removed, queue } = setup([entry("busy", 10)]);
     let release!: () => void;
     const running = queue.run("busy", () => new Promise<void>((resolve) => (release = resolve)));
@@ -53,7 +53,7 @@ describe("WorktreeSweeper", () => {
     expect(removed).toEqual([]);
   });
 
-  it("順番を待つあいだに手代が動いたスレッドは、片付けない", async () => {
+  it("順番を待つあいだに担当が動いたスレッドは、片付けない", async () => {
     const entries = [entry("thread-1", 10)];
     const { sweeper, removed, queue } = setup(entries);
     // 片付けを確かめたあと、片付けの順番が来る前に、手代が動いて時刻が進んだ状態を作る

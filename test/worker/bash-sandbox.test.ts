@@ -91,6 +91,7 @@ describe("mainSandboxSettings", () => {
     home: "/home/someone",
     gitDirs: ["/home/someone/work/org/repo/.git"],
     imagesDir: "/home/someone/.local/state/banto/main/images",
+    personasDir: "/home/someone/.local/state/banto/agents",
     secretEnvFiles: ["/home/someone/work/org/repo/.env.local"],
     extraDomains: [],
   };
@@ -102,11 +103,20 @@ describe("mainSandboxSettings", () => {
     expect(settings.allowUnsandboxedCommands).toBe(false);
   });
 
-  it("書き込みは、作業ディレクトリと一時の場所のほかに、画像の置き場と checkout の .git（fetch と worktree のため）と bun のキャッシュだけを足す", () => {
+  it("書き込みは、作業ディレクトリと一時の場所のほかに、画像の置き場と人格ファイルの置き場と checkout の .git（fetch と worktree のため）と bun のキャッシュだけを足す", () => {
     expect(settings.filesystem.allowWrite).toEqual([
       "/home/someone/.local/state/banto/main/images",
+      "/home/someone/.local/state/banto/agents",
       "/home/someone/work/org/repo/.git",
       "/home/someone/.bun/install/cache",
+    ]);
+  });
+
+  it("state のほかの場所（状態ファイルや worktree）は書き込みに足さない", () => {
+    expect(settings.filesystem.allowWrite).not.toContain("/home/someone/.local/state/banto");
+    expect(settings.filesystem.allowWrite.filter((path) => path.startsWith("/home/someone/.local/state/banto/"))).toEqual([
+      "/home/someone/.local/state/banto/main/images",
+      "/home/someone/.local/state/banto/agents",
     ]);
   });
 

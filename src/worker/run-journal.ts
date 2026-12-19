@@ -42,7 +42,7 @@ export type RunRecord = { threadId: string; origin: RunOrigin; resumes: number; 
  */
 export const MAX_RECORDED_PROMPT_BYTES = 32 * 1024;
 
-export const TRUNCATED_PROMPT_NOTE = "【banto の注記: 依頼が長すぎたため、ここで切り詰めました。続きは番頭に確かめてください】";
+export const TRUNCATED_PROMPT_NOTE = "【banto の注記: 依頼が長すぎたため、ここで切り詰めました。続きはチーフに確かめてください】";
 
 /** 上限を超える文は、文字の切れ目で切り詰めて、切り詰めたことの注記を残す */
 export function recordablePrompt(prompt: string): string {

@@ -22,7 +22,7 @@ export type PostImageInput = { path: string; text: string; thread_id?: string; a
 export function createPostImageHandler({ imagesDir, upload, isMainThread }: PostImageDeps) {
   return async ({ path, text, thread_id, alt_text }: PostImageInput): Promise<ToolResult> => {
     // 番頭の場に限る理由は reply と同じ: 手代のスレッドに番頭の投稿が混ざると、手代が主人の指示と取り違えるため
-    if (thread_id !== undefined && !isMainThread(thread_id)) return failure(`thread_id ${thread_id} は番頭の場のスレッドではありません`);
+    if (thread_id !== undefined && !isMainThread(thread_id)) return failure(`thread_id ${thread_id} はチーフの場のスレッドではありません`);
     const image = await readImageForUpload(imagesDir, path);
     if (image.kind === "refused") return failure(`画像を上げませんでした: ${image.reason}`);
     try {

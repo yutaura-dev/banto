@@ -29,11 +29,11 @@ export function createDelegateHandler({ postRequest, noteInThread, delegate, tra
     }
     const started = delegate(threadId, parsed.target, parsed.prompt);
     if (!started.ok) {
-      await noteInThread(threadId, `手代を始められませんでした: ${started.error}`);
-      return failure(`手代を始められませんでした: ${started.error}`);
+      await noteInThread(threadId, `担当を始められませんでした: ${started.error}`);
+      return failure(`担当を始められませんでした: ${started.error}`);
     }
     track(threadId);
-    return { content: [{ type: "text", text: `手代を始めました（thread_id: ${threadId}）。終わったら <worker-report> で知らせます` }] };
+    return { content: [{ type: "text", text: `担当を始めました（thread_id: ${threadId}）。終わったら <worker-report> で知らせます` }] };
   };
 }
 
