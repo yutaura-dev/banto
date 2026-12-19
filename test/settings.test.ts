@@ -1,0 +1,207 @@
+import { describe, expect, it } from "bun:test";
+import {
+  applySettings,
+  isSettingKey,
+  overriddenKeys,
+  parseSettingsFile,
+  SETTING_KEYS,
+  settingsFilePath,
+  settingsPolicyFor,
+  updateSettingsContent,
+  validateSetting,
+  type SettingsPolicy,
+} from "../src/settings";
+
+const POLICY: SettingsPolicy = {
+  home: "/home/someone",
+  protectedDirs: ["/home/someone/.config/banto", "/home/someone/.claude", "/home/someone/.local/state/banto"],
+};
+
+describe("設定のファイルの置き場", () => {
+  it("banto の状態ディレクトリの settings/ の下に置き、秘匿値の env ファイルの置き場とは分ける", () => {
+    expect(settingsFilePath("/home/someone/.local/state/banto")).toBe("/home/someone/.local/state/banto/settings/banto.env");
+  });
+});
+
+describe("読ませる場所の方針", () => {
+  it("env ファイルの置き場（XDG と unit の %h の両方）、Claude Code の資格情報、banto の状態ディレクトリと unit の根を守る", () => {
+    const policy = settingsPolicyFor({ home: "/home/someone", configHome: "/home/someone/.xdg", stateDir: "/srv/banto", installDir: "/home/someone/.local/state/banto" });
+    expect(policy.home).toBe("/home/someone");
+    expect([...policy.protectedDirs].sort()).toEqual(
+      [
+        "/home/someone/.xdg/banto",
+        "/home/someone/.config/banto",
+        "/home/someone/.claude",
+        "/home/someone/.claude.json",
+        "/srv/banto",
+        "/home/someone/.local/state/banto",
+      ].sort(),
+    );
+  });
+});
+
+describe("書ける鍵", () => {
+  it("秘匿値でない鍵だけを許可リストに持つ", () => {
+    expect<string[]>([...SETTING_KEYS].sort()).toEqual(
+      [
+        "BANTO_MAIN_BASH_SANDBOX_DOMAINS",
+        "BANTO_WORKER_BASH_SANDBOX_DOMAINS",
+        "BANTO_WORKER_BASH_SANDBOX_READ_PATHS",
+        "BANTO_WORKER_MAX_CONCURRENCY",
+        "BANTO_WORKER_REVIEW",
+        "BANTO_WORKER_WORKTREE_IDLE_DAYS",
+      ].sort(),
+    );
+  });
+
+  it("秘匿値の鍵や、信頼やコードの出どころを変える鍵は許可リストに無い", () => {
+    for (const key of [
+      "BANTO_SLACK_BOT_TOKEN",
+      "BANTO_SLACK_APP_TOKEN",
+      "BANTO_OWNER_SLACK_USER_ID",
+      "BANTO_MAIN_SLACK_CHANNEL_ID",
+      "BANTO_WORKER_ALLOWED_ORGS",
+      "BANTO_DEPLOY_REPO",
+      "BANTO_NIXOS_REPO",
+      "BANTO_CLAUDE_EXECUTABLE",
+      "BANTO_STATE_DIR",
+      "BANTO_BASH_SANDBOX",
+      "PATH",
+    ]) {
+      expect(isSettingKey(key)).toBe(false);
+    }
+  });
+});
+
+describe("値の形", () => {
+  it("ドメインは、ホスト名か、2 段以上の名前に付けた *. を受け付ける", () => {
+    expect(validateSetting("BANTO_WORKER_BASH_SANDBOX_DOMAINS", "*.amazonaws.com,example.org", POLICY)).toBeUndefined();
+  });
+
+  it.each(["*", "*.com", "com", "1.2.3.4", "example.com:443", "Example.com", "a b.com", "https://example.com", "example.com,", "*.*.example.com"])(
+    "ドメインの形でないもの（%p）は断る",
+    (value) => {
+      expect(validateSetting("BANTO_WORKER_BASH_SANDBOX_DOMAINS", value, POLICY)).toBeString();
+    },
+  );
+
+  it("読ませる場所は、ホームの下の絶対パスを受け付ける", () => {
+    expect(validateSetting("BANTO_WORKER_BASH_SANDBOX_READ_PATHS", "/home/someone/.aws,/home/someone/.config/gcloud", POLICY)).toBeUndefined();
+  });
+
+  it.each(["~/.aws", ".aws", "/home/someone/../someone/.aws", "/home/someone/.aws/", "/home/someone/a b", "/home//someone/.aws"])(
+    "絶対パスの正しい形でないもの（%p）は断る",
+    (value) => {
+      expect(validateSetting("BANTO_WORKER_BASH_SANDBOX_READ_PATHS", value, POLICY)).toBeString();
+    },
+  );
+
+  it.each(["/", "/home", "/home/someone"])("ホームそのものや、その上（%p）は、秘匿値ごと見えるので断る", (value) => {
+    expect(validateSetting("BANTO_WORKER_BASH_SANDBOX_READ_PATHS", value, POLICY)).toBeString();
+  });
+
+  it.each(["/home/someone/.config", "/home/someone/.config/banto", "/home/someone/.config/banto/env", "/home/someone/.claude", "/home/someone/.local/state/banto/worktrees"])(
+    "banto の秘匿値・資格情報・状態の置き場に重なる場所（%p）は断る",
+    (value) => {
+      expect(validateSetting("BANTO_WORKER_BASH_SANDBOX_READ_PATHS", value, POLICY)).toBeString();
+    },
+  );
+
+  it("並びの鍵は空の値（env の値を打ち消して、何も足さない）を受け付ける", () => {
+    expect(validateSetting("BANTO_WORKER_BASH_SANDBOX_DOMAINS", "", POLICY)).toBeUndefined();
+    expect(validateSetting("BANTO_WORKER_BASH_SANDBOX_READ_PATHS", "", POLICY)).toBeUndefined();
+  });
+
+  it("同時に動く担当の数は 1 から 10 の整数", () => {
+    expect(validateSetting("BANTO_WORKER_MAX_CONCURRENCY", "4", POLICY)).toBeUndefined();
+    for (const value of ["0", "11", "2.5", "-1", "04", " 4", "x"]) expect(validateSetting("BANTO_WORKER_MAX_CONCURRENCY", value, POLICY)).toBeString();
+  });
+
+  it("worktree を片付けるまでの日数は 365 日までの正の数", () => {
+    expect(validateSetting("BANTO_WORKER_WORKTREE_IDLE_DAYS", "0.5", POLICY)).toBeUndefined();
+    for (const value of ["0", "366", "1e3", "-1", "", "abc"]) expect(validateSetting("BANTO_WORKER_WORKTREE_IDLE_DAYS", value, POLICY)).toBeString();
+  });
+
+  it("レビューの切り替えは on か off", () => {
+    expect(validateSetting("BANTO_WORKER_REVIEW", "off", POLICY)).toBeUndefined();
+    expect(validateSetting("BANTO_WORKER_REVIEW", "no", POLICY)).toBeString();
+  });
+
+  it("許可リストに無い鍵は、値に関わらず断る", () => {
+    expect(validateSetting("BANTO_SLACK_BOT_TOKEN", "xoxb-1", POLICY)).toBeString();
+  });
+
+  it("改行を含む値は、ほかの鍵を書き足せるので断る", () => {
+    expect(validateSetting("BANTO_WORKER_REVIEW", "on\nBANTO_DEPLOY_REPO=x", POLICY)).toBeString();
+  });
+});
+
+describe("設定のファイルを読む", () => {
+  it("KEY=value の行を読み、空行と # の行を飛ばす", () => {
+    const settings = parseSettingsFile("# メモ\n\nBANTO_WORKER_MAX_CONCURRENCY=4\nBANTO_WORKER_REVIEW=off\n", POLICY);
+    expect(Object.fromEntries(settings)).toEqual({ BANTO_WORKER_MAX_CONCURRENCY: "4", BANTO_WORKER_REVIEW: "off" });
+  });
+
+  it("秘匿値の鍵が書かれていたら、値を見せずに行番号と鍵の名前で断る", () => {
+    expect(() => parseSettingsFile("BANTO_WORKER_REVIEW=on\nBANTO_SLACK_BOT_TOKEN=xoxb-secret\n", POLICY)).toThrow(/2 行目.*BANTO_SLACK_BOT_TOKEN/);
+    expect(() => parseSettingsFile("BANTO_SLACK_BOT_TOKEN=xoxb-secret\n", POLICY)).not.toThrow(/xoxb-secret/);
+  });
+
+  it("KEY=value の形でない行は断る", () => {
+    expect(() => parseSettingsFile("export BANTO_WORKER_REVIEW=on\n", POLICY)).toThrow(/1 行目/);
+  });
+
+  it("同じ鍵が 2 度あれば、どちらが効くか分からないので断る", () => {
+    expect(() => parseSettingsFile("BANTO_WORKER_REVIEW=on\nBANTO_WORKER_REVIEW=off\n", POLICY)).toThrow(/2 行目/);
+  });
+
+  it("値の形が違えば断る", () => {
+    expect(() => parseSettingsFile("BANTO_WORKER_BASH_SANDBOX_READ_PATHS=/home/someone\n", POLICY)).toThrow(/1 行目/);
+  });
+});
+
+describe("env と設定のファイルの合成", () => {
+  it("両方にある鍵は、設定のファイルの値が勝つ", () => {
+    const env = { BANTO_WORKER_MAX_CONCURRENCY: "3", BANTO_SLACK_BOT_TOKEN: "xoxb" };
+    const merged = applySettings(env, new Map([["BANTO_WORKER_MAX_CONCURRENCY", "5"]]));
+    expect(merged.BANTO_WORKER_MAX_CONCURRENCY).toBe("5");
+    expect(merged.BANTO_SLACK_BOT_TOKEN).toBe("xoxb");
+  });
+
+  it("設定のファイルに無い鍵は、env の値がそのまま効く", () => {
+    const merged = applySettings({ BANTO_WORKER_BASH_SANDBOX_DOMAINS: "example.org" }, new Map());
+    expect(merged.BANTO_WORKER_BASH_SANDBOX_DOMAINS).toBe("example.org");
+  });
+
+  it("env の元の値は書き換えない", () => {
+    const env = { BANTO_WORKER_REVIEW: "on" };
+    applySettings(env, new Map([["BANTO_WORKER_REVIEW", "off"]]));
+    expect(env.BANTO_WORKER_REVIEW).toBe("on");
+  });
+
+  it("env と違う値で上書きした鍵を挙げる", () => {
+    const env = { BANTO_WORKER_REVIEW: "on", BANTO_WORKER_MAX_CONCURRENCY: "3" };
+    const settings = new Map([
+      ["BANTO_WORKER_REVIEW", "off"],
+      ["BANTO_WORKER_MAX_CONCURRENCY", "3"],
+      ["BANTO_WORKER_WORKTREE_IDLE_DAYS", "2"],
+    ] as const);
+    expect(overriddenKeys(env, settings)).toEqual(["BANTO_WORKER_REVIEW"]);
+  });
+});
+
+describe("設定のファイルを書き換える中身", () => {
+  it("ある鍵はその行を置き換え、ほかの行とコメントは残す", () => {
+    const before = "# メモ\nBANTO_WORKER_REVIEW=on\nBANTO_WORKER_MAX_CONCURRENCY=3\n";
+    expect(updateSettingsContent(before, new Map([["BANTO_WORKER_REVIEW", "off"]]))).toBe("# メモ\nBANTO_WORKER_REVIEW=off\nBANTO_WORKER_MAX_CONCURRENCY=3\n");
+  });
+
+  it("無い鍵は末尾に足す。改行で終わらないファイルにも行として足す", () => {
+    expect(updateSettingsContent("", new Map([["BANTO_WORKER_REVIEW", "off"]]))).toBe("BANTO_WORKER_REVIEW=off\n");
+    expect(updateSettingsContent("# メモ", new Map([["BANTO_WORKER_REVIEW", "off"]]))).toBe("# メモ\nBANTO_WORKER_REVIEW=off\n");
+  });
+
+  it("undefined の鍵は行を消す", () => {
+    expect(updateSettingsContent("BANTO_WORKER_REVIEW=on\nBANTO_WORKER_MAX_CONCURRENCY=3\n", new Map([["BANTO_WORKER_REVIEW", undefined]]))).toBe("BANTO_WORKER_MAX_CONCURRENCY=3\n");
+  });
+});

@@ -1,0 +1,181 @@
+import { join, posix } from "node:path";
+
+/**
+ * banto の秘匿値でない設定（ADR-0033）。
+ * 秘匿値（Slack のトークンなど）は、これまでどおり unit が読む env ファイル（~/.config/banto/env）に置き、チーフにも担当にも読ませない。
+ * 秘匿値でない設定は、状態ディレクトリの settings/banto.env に置く。チーフは読めるが、直接は書けない。
+ * 書く道は、主人のカードで承認を得る change_settings の道具（src/main/settings-tool.ts）だけにする。
+ */
+
+/**
+ * 設定のファイルに書ける鍵。
+ * ここに入れない鍵とその理由: トークンと Slack の ID は秘匿値か公開できない値。BANTO_WORKER_ALLOWED_ORGS は担当が信頼の確認なしに読む
+ * .claude/ の出どころを決める。BANTO_DEPLOY_REPO・BANTO_NIXOS_REPO・BANTO_CLAUDE_EXECUTABLE は動かすコードの出どころを決める。
+ * BANTO_STATE_DIR と BANTO_WORKER_REPOS_ROOT は守っている置き場所そのものを動かす。BANTO_BASH_SANDBOX は sandbox を丸ごと外せる。
+ * どれも、承認のカード 1 枚で変えるには影響が大きすぎるので、主人が env ファイルを手で書く
+ */
+export const SETTING_KEYS = [
+  "BANTO_WORKER_MAX_CONCURRENCY",
+  "BANTO_WORKER_WORKTREE_IDLE_DAYS",
+  "BANTO_WORKER_REVIEW",
+  "BANTO_MAIN_BASH_SANDBOX_DOMAINS",
+  "BANTO_WORKER_BASH_SANDBOX_DOMAINS",
+  "BANTO_WORKER_BASH_SANDBOX_READ_PATHS",
+] as const;
+
+export type SettingKey = (typeof SETTING_KEYS)[number];
+
+/** カンマ区切りの並びの鍵。道具で 1 つずつ足し引きできる */
+export const LIST_SETTING_KEYS: ReadonlySet<SettingKey> = new Set(["BANTO_MAIN_BASH_SANDBOX_DOMAINS", "BANTO_WORKER_BASH_SANDBOX_DOMAINS", "BANTO_WORKER_BASH_SANDBOX_READ_PATHS"]);
+
+/**
+ * 読ませる場所の方針。home はホーム（そのものとその上は、ホームの秘匿値ごと見えるので断る）。
+ * protectedDirs は、中も上も断る場所（banto の env ファイルの置き場、Claude Code の資格情報、banto の状態ディレクトリ）
+ */
+export type SettingsPolicy = { home: string; protectedDirs: readonly string[] };
+
+export type Settings = ReadonlyMap<SettingKey, string>;
+
+type Env = Record<string, string | undefined>;
+
+const MAX_CONCURRENCY_LIMIT = 10;
+const MAX_IDLE_DAYS = 365;
+// 先頭の *. を除いて 2 段以上。最後の段は英字で始め、IP アドレスを断る
+const DOMAIN = /^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/;
+// 空白・カンマ・引用符などを含まない絶対パス。sandbox の設定へそのまま渡すので、解釈の揺れる文字を入れない
+const ABSOLUTE_PATH = /^\/[A-Za-z0-9._@+\-/]+$/;
+const LINE = /^([A-Z][A-Z0-9_]*)=(.*)$/;
+
+export function settingsFilePath(stateDir: string): string {
+  return join(stateDir, "settings", "banto.env");
+}
+
+export function isSettingKey(key: string): key is SettingKey {
+  return (SETTING_KEYS as readonly string[]).includes(key);
+}
+
+/** 値が鍵に合えば undefined、合わなければ理由を返す。理由に値は入れない（誤って秘匿値が渡ったときにログへ出さないため） */
+export function validateSetting(key: string, value: string, policy: SettingsPolicy): string | undefined {
+  if (!isSettingKey(key)) return `${key} は設定の道具で書ける鍵ではありません。書けるのは ${SETTING_KEYS.join(", ")} です`;
+  if (/[\u0000-\u001f\u007f]/.test(value)) return `${key} の値に改行や制御文字は書けません`;
+  switch (key) {
+    case "BANTO_WORKER_MAX_CONCURRENCY":
+      return /^[1-9][0-9]*$/.test(value) && Number(value) <= MAX_CONCURRENCY_LIMIT ? undefined : `${key} は 1 から ${MAX_CONCURRENCY_LIMIT} の整数です`;
+    case "BANTO_WORKER_WORKTREE_IDLE_DAYS":
+      return /^[0-9]+(\.[0-9]+)?$/.test(value) && Number(value) > 0 && Number(value) <= MAX_IDLE_DAYS ? undefined : `${key} は ${MAX_IDLE_DAYS} までの正の数です`;
+    case "BANTO_WORKER_REVIEW":
+      return value === "on" || value === "off" ? undefined : `${key} は on か off です`;
+    case "BANTO_MAIN_BASH_SANDBOX_DOMAINS":
+    case "BANTO_WORKER_BASH_SANDBOX_DOMAINS":
+      return validateList(key, value, (item) =>
+        DOMAIN.test(item) ? undefined : `${item} はドメインの形ではありません（小文字のホスト名か、2 段以上の名前に付けた *.。ポートや IP アドレスは書けません）`,
+      );
+    case "BANTO_WORKER_BASH_SANDBOX_READ_PATHS":
+      return validateList(key, value, (item) => validateReadPath(item, policy));
+  }
+}
+
+function validateList(key: string, value: string, validateItem: (item: string) => string | undefined): string | undefined {
+  // 空の値を受け付ける理由: env ファイルにある並びを、設定のファイルの側で打ち消せるようにするため（設定のファイルが勝つ）
+  if (value === "") return undefined;
+  const items = value.split(",");
+  // 空の要素を断る理由: 末尾のカンマなどの書き損じを、黙って読み飛ばさないため
+  if (items.some((item) => item === "")) return `${key} は空でない要素のカンマ区切りです（空白も入れません）`;
+  for (const item of items) {
+    const error = validateItem(item);
+    if (error !== undefined) return `${key}: ${error}`;
+  }
+  return undefined;
+}
+
+function validateReadPath(path: string, policy: SettingsPolicy): string | undefined {
+  // normalize と比べる理由: .. や // や末尾の / があると、方針で比べる場所と sandbox が開く場所がずれうるため
+  if (!ABSOLUTE_PATH.test(path) || posix.normalize(path) !== path || path.endsWith("/")) return `${path} は正規化した絶対パスではありません`;
+  if (isSameOrInside(policy.home, path)) return `${path} はホームそのものかその上で、秘匿値ごと読めてしまいます`;
+  for (const dir of policy.protectedDirs) {
+    if (isSameOrInside(path, dir) || isSameOrInside(dir, path)) return `${path} は banto の秘匿値・資格情報・状態の置き場（${dir}）に重なります`;
+  }
+  return undefined;
+}
+
+/** inner が outer と同じか、その下にあるか */
+function isSameOrInside(inner: string, outer: string): boolean {
+  return inner === outer || inner.startsWith(outer === "/" ? "/" : `${outer}/`);
+}
+
+/**
+ * 設定のファイルを読む。KEY=value の行と、空行・# の行だけを受け付ける。
+ * 許可リストに無い鍵や、形の違う値があれば、起動を止める。黙って飛ばすと、主人が書いた設定が効かないまま気づけないため。
+ * 理由には値を入れない: 誤って秘匿値をここに書いたとき、ログに出さないため
+ */
+export function parseSettingsFile(content: string, policy: SettingsPolicy): Settings {
+  const settings = new Map<SettingKey, string>();
+  content.split("\n").forEach((raw, index) => {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    const where = `設定のファイルの ${index + 1} 行目`;
+    if (line.trim() === "" || line.trimStart().startsWith("#")) return;
+    const match = LINE.exec(line);
+    if (match === null) throw new Error(`${where} が KEY=value の形ではありません`);
+    const [, key = "", value = ""] = match;
+    if (!isSettingKey(key)) throw new Error(`${where}: ${key} は設定のファイルに書けない鍵です。秘匿値やそのほかの鍵は env ファイルに書いてください（ADR-0033）`);
+    if (settings.has(key)) throw new Error(`${where}: ${key} が 2 度書かれています`);
+    const error = validateSetting(key, value, policy);
+    if (error !== undefined) throw new Error(`${where}: ${error}`);
+    settings.set(key, value);
+  });
+  return settings;
+}
+
+/** env に設定を重ねる。両方にある鍵は設定のファイルが勝つ（ADR-0033）。env は書き換えない */
+export function applySettings(env: Env, settings: Settings): Env {
+  return { ...env, ...Object.fromEntries(settings) };
+}
+
+/** 設定のファイルが、env と違う値で上書きしている鍵 */
+export function overriddenKeys(env: Env, settings: Settings): SettingKey[] {
+  return [...settings].filter(([key, value]) => env[key] !== undefined && env[key] !== "" && env[key] !== value).map(([key]) => key);
+}
+
+/**
+ * 設定のファイルの中身を書き換えた結果を返す。値が undefined の鍵は行を消し、ある鍵はその行を置き換え、無い鍵は末尾に足す。
+ * ほかの行（コメントなど）はそのまま残す。主人が手で書いたメモを、道具が消さないため
+ */
+export function updateSettingsContent(content: string, changes: ReadonlyMap<SettingKey, string | undefined>): string {
+  const lines = content === "" ? [] : content.replace(/\n$/, "").split("\n");
+  const pending = new Map(changes);
+  const kept: string[] = [];
+  for (const line of lines) {
+    const key = LINE.exec(line)?.[1];
+    if (key !== undefined && isSettingKey(key) && pending.has(key)) {
+      const value = pending.get(key);
+      pending.delete(key);
+      if (value !== undefined) kept.push(`${key}=${value}`);
+      continue;
+    }
+    kept.push(line);
+  }
+  for (const [key, value] of pending) if (value !== undefined) kept.push(`${key}=${value}`);
+  return kept.length === 0 ? "" : `${kept.join("\n")}\n`;
+}
+
+export type SettingsPolicyLocations = {
+  home: string;
+  /** XDG_CONFIG_HOME（無ければ ~/.config） */
+  configHome: string;
+  /** banto の状態ディレクトリ（BANTO_STATE_DIR に従う） */
+  stateDir: string;
+  /** unit が監督役・bun・リリースを起こす根（XDG_STATE_HOME/banto） */
+  installDir: string;
+};
+
+/**
+ * 担当の Bash に読ませてはいけない場所。
+ * env ファイルは XDG と unit の %h の両方を挙げる理由: unit は %h/.config/banto から読むので、XDG_CONFIG_HOME を変えるとずれるため。
+ * 状態ディレクトリを挙げる理由: チーフの状態や、ほかの担当の worktree とレビューの材料があるため
+ */
+export function settingsPolicyFor({ home, configHome, stateDir, installDir }: SettingsPolicyLocations): SettingsPolicy {
+  return {
+    home,
+    protectedDirs: [...new Set([join(configHome, "banto"), join(home, ".config", "banto"), join(home, ".claude"), join(home, ".claude.json"), stateDir, installDir])],
+  };
+}

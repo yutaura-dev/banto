@@ -165,7 +165,8 @@ function parseWorktreeIdleDays(value: string | undefined): number {
   return parsed;
 }
 
-function stateDir(env: Env): string {
+/** banto の状態ディレクトリ。BANTO_STATE_DIR、XDG_STATE_HOME/banto、~/.local/state/banto の順に決める */
+export function stateDir(env: Env): string {
   if (env.BANTO_STATE_DIR) return env.BANTO_STATE_DIR;
   if (env.XDG_STATE_HOME) return join(env.XDG_STATE_HOME, "banto");
   return join(env.HOME ?? "", ".local", "state", "banto");

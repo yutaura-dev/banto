@@ -98,6 +98,12 @@ describe("mainPermissionSettings", () => {
     }
   });
 
+  it("秘匿値でない設定のファイルの置き場（state/settings）は、読むのは許し、書き換えは Edit でも Write でもさせない", () => {
+    expect(settings.permissions.deny).toContain("Edit(//home/someone/.local/state/banto/settings/**)");
+    expect(settings.permissions.deny).toContain("Write(//home/someone/.local/state/banto/settings/**)");
+    expect(settings.permissions.deny.filter((rule) => rule.startsWith("Read(") && rule.includes("/.local/state/banto"))).toEqual([]);
+  });
+
   it("人格ファイルの置き場（state/agents）に当たるルールを置かず、state の直下の状態ファイルは今までどおり拒む", () => {
     const rules = settings.permissions.deny;
     expect(rules.filter((rule) => rule.includes("/.local/state/banto/agents"))).toEqual([]);

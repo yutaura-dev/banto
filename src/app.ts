@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -10,7 +10,7 @@ import { Chat, type Message, type Thread } from "chat";
 import { z } from "zod";
 import { ChatConversation, DEFAULT_MESSAGE_LIMIT, type ChatThread } from "./adapters/chat/conversation";
 import { fetchMessagesSince } from "./adapters/chat/history";
-import { APPROVE_ACTION_ID, DENY_ACTION_ID } from "./adapters/chat/render";
+import { APPROVE_ACTION_ID, DENY_ACTION_ID, INPUT_PREVIEW_LIMIT } from "./adapters/chat/render";
 import { postInPieces, splitForMessage } from "./adapters/chat/split-text";
 import { isThreadInChannel, toMainMessage, toWorkerMessage, type IncomingChatMessage } from "./adapters/chat/translate";
 import { MAX_BLOCKS_PER_MESSAGE, postBlocks, slackBlocksSchema } from "./adapters/slack/blocks-message";
@@ -36,6 +36,8 @@ import { MainSession, type MainQuery } from "./main/session";
 import { MainStatus } from "./main/status";
 import { FileMainState } from "./main/state-store";
 import { createPostImageHandler } from "./main/post-image";
+import { createChangeSettingsHandler, createShowSettingsHandler, takeSettingsApplied } from "./main/settings-tool";
+import { applySettings, overriddenKeys, parseSettingsFile, settingsFilePath, settingsPolicyFor } from "./settings";
 import { createMainToolHandlers } from "./main/tools";
 import { DelegatedWorkers } from "./main/worker-reports";
 import { createAgentRunner, type ApprovalRequest, type WorkerTools } from "./worker/agent";
@@ -49,7 +51,7 @@ import {
   sandboxUnavailableMessage,
   workerSandboxSettings,
 } from "./worker/bash-sandbox";
-import { loadWorkerConfig } from "./worker/config";
+import { loadWorkerConfig, stateDir } from "./worker/config";
 import { createEnvKeysHandler } from "./worker/env-keys";
 import type { WorkerRun } from "./worker/plan";
 import { createGit, remoteMainHead } from "./git";
@@ -100,7 +102,26 @@ const MAIN_IMAGE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const run = promisify(execFile);
 const BLOCKS_TOOL_NOTE = `blocks（任意）は Slack の Block Kit のブロックの配列（${MAX_BLOCKS_PER_MESSAGE} 個まで）で、渡すと text は通知と代わりの文になる。Slack に断られたら text だけで送り直す`;
 
-const config = loadWorkerConfig(process.env);
+// 起動のときの env（unit が env ファイルから入れた値と、リリースの .env の既定）。設定のファイルを重ねる前の値として持つ（ADR-0033）
+const baselineEnv: Record<string, string | undefined> = { ...process.env };
+const settingsPath = settingsFilePath(stateDir(baselineEnv));
+const settingsPolicy = settingsPolicyFor({
+  home: homedir(),
+  configHome: baselineEnv.XDG_CONFIG_HOME || join(homedir(), ".config"),
+  stateDir: stateDir(baselineEnv),
+  installDir: join(baselineEnv.XDG_STATE_HOME || join(homedir(), ".local", "state"), "banto"),
+});
+// 壊れた設定のファイルで起動を止める理由: 黙って飛ばすと、主人が承認した設定が効かないまま動き続けるため
+const fileSettings = parseSettingsFile(
+  await readFile(settingsPath, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  }),
+  settingsPolicy,
+);
+const overridden = overriddenKeys(baselineEnv, fileSettings);
+if (overridden.length > 0) console.log("settings file overrides env", { keys: overridden, path: settingsPath });
+const config = loadWorkerConfig(applySettings(baselineEnv, fileSettings));
 // 起動の前に確かめる理由: 無いまま動き出すと、番頭も手代も Claude Code が sandbox を作れずに断り、原因が分かりにくいため
 if (config.bashSandbox !== undefined) {
   const missing = missingSandboxCommands((name) => Bun.which(name));
@@ -488,6 +509,25 @@ const nixosSwitch =
           ),
         switcher: nixosSwitchWatcher,
       });
+const BANTO_UNIT = "banto.service";
+const showSettings = createShowSettingsHandler({ path: settingsPath, baseline: baselineEnv, policy: settingsPolicy, bashSandboxEnabled: config.bashSandbox !== undefined });
+const changeSettings = createChangeSettingsHandler({
+  path: settingsPath,
+  appliedPath: join(dirname(config.sessionStorePath), "settings-applied.json"),
+  baseline: baselineEnv,
+  policy: settingsPolicy,
+  validateConfig: (env) => void loadWorkerConfig(env),
+  deployRunning: async () => {
+    const { stdout } = await run("systemctl", ["--user", "list-units", "--no-legend", "--plain", "--state=active,activating,deactivating", "banto-deploy@*.service"]);
+    return stdout.trim() !== "";
+  },
+  askOwner: (input) =>
+    askOwner(mainChannelConversation, mainChannelId, { id: crypto.randomUUID(), toolName: "mcp__banto__change_settings", input }, new AbortController().signal),
+  // --no-block で頼むだけにする理由: 立ち上げ直しは banto 自身を止めるので、終わりを待つと自分の停止を待つことになるため。
+  // 止めるのは SIGTERM で、デプロイのときと同じ停止（担当を待って、承認待ちを取り消す）と、立ち上がったあとの再開に乗る
+  restart: async () => void (await run("systemctl", ["--user", "restart", "--no-block", BANTO_UNIT])),
+  maxCardChars: INPUT_PREVIEW_LIMIT,
+});
 const delegate = createDelegateHandler({
   postRequest: personas.speaking(mainPersona, async (text: string) => {
     // 長い依頼は頭だけをトップレベルに出し、続きをそのスレッドに書く。依頼 1 つにつきスレッドを 1 つにするため
@@ -547,6 +587,18 @@ const bantoTools = createSdkMcpServer({
       { thread_id: z.string(), question_id: z.string(), answers: z.array(z.string()) },
       delegatedWorkers.answer,
     ),
+    tool(
+      "settings",
+      "banto の秘匿値でない設定のうち、change_settings で変えられる鍵ごとに、いま効いている値と出どころを返す。何も書き換えない",
+      {},
+      showSettings,
+    ),
+    tool(
+      "change_settings",
+      "banto の秘匿値でない設定（設定のファイル）を変える。changes は { key, op, value } の配列で、op は set（値をまるごと）/ add・remove（並びの鍵にカンマ区切りの要素を足す・除く）/ unset（設定のファイルから消す）。主人の承認が要る。書いたら banto を立ち上げ直し、立ち上がると <settings-applied> が届く",
+      { changes: z.array(z.object({ key: z.string(), op: z.enum(["set", "add", "remove", "unset"]), value: z.string().optional() })) },
+      changeSettings,
+    ),
     ...(deploy === undefined
       ? []
       : [tool("deploy", "origin/main の先頭のコミットを banto にデプロイする。sha は 40 桁で、git ls-remote で確かめた main の先頭を渡す。主人の承認が要る", { sha: z.string() }, deploy)]),
@@ -588,7 +640,8 @@ const mainSession = new MainSession({
   // 手代は auto で動き、分類器が通した操作は主人のカードを通らないので、答えの値と手代の役割の文で「主人の承認ではない」と示している
   // （MAIN_ANSWER_MARK、WORKER_INSTRUCTIONS）
   // post_image を入れる理由: 上げられるのは番頭の画像の置き場の中の画像だけで、それ以外は道具の中で断るため（ADR-0023）
-  allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__post_image", "mcp__banto__deploy", "mcp__banto__nixos_switch", "mcp__banto__delegate", "mcp__banto__continue", "mcp__banto__answer"],
+  // settings を入れる理由: 許可リストの鍵の値を読むだけで、何も書き換えないため。change_settings を入れる理由は deploy と同じ（道具の中で主人に尋ねる。ADR-0033）
+  allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__post_image", "mcp__banto__settings", "mcp__banto__change_settings", "mcp__banto__deploy", "mcp__banto__nixos_switch", "mcp__banto__delegate", "mcp__banto__continue", "mcp__banto__answer"],
   // 起動のときに一度だけ読む理由: チーフは 1 つの長いセッションで、役割の文はセッションを始めるときにしか渡せないため
   appendSystemPrompt: withPersona(MAIN_INSTRUCTIONS, chiefPersona, { editableDir: config.personasDir }),
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),
@@ -767,6 +820,10 @@ await router
   .then((recovered) => recovered.forEach(logRecoveredRun))
   .catch((error: unknown) => console.error("recovering interrupted workers failed", { error }));
 if (sessionStoreCorruption !== undefined) mainSession.push(sessionStoreCorruptionNotice(sessionStoreCorruption), mainChannelId);
+// 立ち上げ直しの前に change_settings が残した記録。道具の結果がチーフに届く前に止まっても、反映したことを知らせるため
+await takeSettingsApplied(join(dirname(config.sessionStorePath), "settings-applied.json"))
+  .then((notice) => notice !== undefined && mainSession.push(notice, mainChannelId))
+  .catch((error: unknown) => console.error("settings applied notice failed", { error }));
 caughtUp = catchUpMain().catch((error: unknown) => console.error("main catch-up failed", { error }));
 void keepMainRunning();
 // 起動時に一度読むだけにしない理由: 監督役が結果を書くのは本体が ready を書いて 30 秒様子を見たあとで、起動した時点ではまだ無いため。

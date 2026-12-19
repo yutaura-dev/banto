@@ -117,6 +117,8 @@ function stateWriteDenyRules({ stateDir, supervisorDir, installDir, configDir, u
     `${state}/reviews/**`,
     // 手代の worktree。番頭は手代の作業を読んで確かめる役で、書き換えると手代の PR に番頭の手が入るため
     `${state}/worktrees/**`,
+    // 秘匿値でない設定のファイル（ADR-0033）。読むのは許す。書くのは、主人のカードを通る change_settings の道具だけにするため
+    `${state}/settings/**`,
     // unit・drop-in・env ファイル・bun を書き換えられると、次の再起動で banto や監督役の代わりに別のものを、別の設定で動かせるため
     ...unitsDirs.map((dir) => `${resolve(dir)}/**`),
     `${resolve(configDir)}/**`,

@@ -46,7 +46,37 @@ systemctl --user restart banto.service
 journalctl --user -u banto -n 20     # 「Bash の sandbox に要るコマンドが PATH にありません」が出ていないか
 ```
 
-足りないホストがあれば `BANTO_MAIN_BASH_SANDBOX_DOMAINS` / `BANTO_WORKER_BASH_SANDBOX_DOMAINS` に、手代に読ませたい場所があれば `BANTO_WORKER_BASH_SANDBOX_READ_PATHS` に足す（`.env` の説明を参照）。止めるときは `BANTO_BASH_SANDBOX=off` にして再起動する。
+足りないホストがあれば `BANTO_MAIN_BASH_SANDBOX_DOMAINS` / `BANTO_WORKER_BASH_SANDBOX_DOMAINS` に、手代に読ませたい場所があれば `BANTO_WORKER_BASH_SANDBOX_READ_PATHS` に足す（`.env` の説明を参照）。これらは秘匿値でない設定なので、#main でチーフに頼めば、カードの承認で設定のファイルに書ける（次の節）。止めるときは `BANTO_BASH_SANDBOX=off` にして再起動する。
+
+## 秘匿値でない設定（設定のファイル）
+
+設定は 2 つのファイルに分かれている（[ADR-0033](../docs/decisions/0033-split-secret-and-non-secret-settings.md)）。
+
+| ファイル | 中身 | チーフ |
+|----------|------|--------|
+| `~/.config/banto/env` | 秘匿値と公開できない値（トークン・ID）、動かすコードや信頼の範囲を決める設定（`BANTO_DEPLOY_REPO`、`BANTO_WORKER_ALLOWED_ORGS`、`BANTO_BASH_SANDBOX` など）。unit が読む | 読めない・書けない |
+| `~/.local/state/banto/settings/banto.env`（`BANTO_STATE_DIR` を変えたらその下の `settings/banto.env`） | 秘匿値でない設定。許可リストの鍵だけ（`BANTO_WORKER_MAX_CONCURRENCY`、`BANTO_WORKER_WORKTREE_IDLE_DAYS`、`BANTO_WORKER_REVIEW`、`BANTO_MAIN_BASH_SANDBOX_DOMAINS`、`BANTO_WORKER_BASH_SANDBOX_DOMAINS`、`BANTO_WORKER_BASH_SANDBOX_READ_PATHS`）。banto が起動のときに読む | 読める。書くのは `change_settings` の道具だけで、毎回主人のカードで尋ねる |
+
+- 同じ鍵が両方にあるときは、**設定のファイルが勝つ**。起動のときに、env と違う値で上書きした鍵を `settings file overrides env` としてログに出す
+- 設定のファイルに許可リストの外の鍵（トークンなど）や形の違う値があると、banto は起動をやめて行番号と鍵の名前をログに出す（値は出さない）。秘匿値は env ファイルへ戻す
+- チーフの `change_settings` が書くと、banto は立ち上がり直す（デプロイのときと同じ停止と再開）。立ち上がるとチーフに `<settings-applied>` が届き、チーフが #main で伝える
+
+### 移行
+
+移さなくても、今の env ファイルの値はそのまま効く。設定のファイルは最初は無く、そのあいだ何も変わらない。
+
+チーフに頼んで変えたい鍵が env ファイルにあるときは、どちらかにする。
+
+- そのままチーフに頼む: カードには env ファイルの値が「いまの値」として出る。`add` / `remove` は、その値をもとに足し引きした並びを設定のファイルに書く。以後は設定のファイルの値が効く。env ファイルの行は効かなくなるので、混乱しないよう、あとで手で消す
+- 先に手で移す（主人の手が要る）:
+
+```sh
+mkdir -p ~/.local/state/banto/settings
+# env ファイルから、許可リストの鍵の行だけを設定のファイルへ移す（トークンや ID の行は移さない）
+$EDITOR ~/.config/banto/env ~/.local/state/banto/settings/banto.env
+systemctl --user restart banto.service
+journalctl --user -u banto -n 20     # 起動をやめていないか、上書きした鍵のログ
+```
 
 ## 監督役の入れ替え
 
