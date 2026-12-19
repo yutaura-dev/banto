@@ -6,7 +6,7 @@ export type BackfillDeps = {
   runs: { list(): readonly RunRecord[]; add(record: RunRecord): Promise<void> };
   sessions: {
     get(threadId: string): WorkerSession | undefined;
-    /** 印・続けた回数・主人が引き取った印のどれも無い行にだけ、番頭が始めた印を付ける。付けたら true */
+    /** 印・続けた回数・前の版で主人が引き取った印のどれも無い行にだけ、番頭が始めた印を付ける。付けたら true */
     markDelegated(threadId: string, target: RunTarget): Promise<boolean>;
   };
   allowedOrgs: ReadonlySet<string>;

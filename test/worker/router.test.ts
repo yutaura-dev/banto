@@ -69,11 +69,7 @@ function setup(
       delegatedTarget: (id) => delegatedTargets.get(id),
       continues: (id) => continueCounts.get(id) ?? 0,
       countContinue: async (id) => void continueCounts.set(id, (continueCounts.get(id) ?? 0) + 1),
-      forgetDelegated: async (id) => {
-        delegatedTargets.delete(id);
-        continueCounts.delete(id);
-        takenOver.add(id);
-      },
+      ownerReplied: async (id) => void continueCounts.delete(id),
       takenOver: (id) => takenOver.has(id),
       touch: async (id) => {
         touched.push(id);
@@ -144,7 +140,7 @@ function setup(
       },
     },
   });
-  return { router, sessions, delegatedTargets, continueCounts, continueLogs, runs, replies, cards, approvals, timeline, prepared, observed, questionCalls, restored, removed, touched, workspace, steps, journal, reviewLogs };
+  return { router, sessions, delegatedTargets, continueCounts, takenOver, continueLogs, runs, replies, cards, approvals, timeline, prepared, observed, questionCalls, restored, removed, touched, workspace, steps, journal, reviewLogs };
 }
 
 // 承認待ちが登録されるまでの非同期の段数に、テストを依存させない
@@ -718,14 +714,25 @@ describe("WorkerRouter", () => {
       expect(context.continueLogs).toEqual([{ threadId: "thread-1", result: "refused", reason: "no-mark" }]);
     });
 
-    it("主人が引き取ったスレッドは、印が無いのではなくチーフのスレッドではないとして断る", async () => {
+    it("前の版で主人が引き取った印のあるスレッドは、印が無いのではなくチーフのスレッドではないとして断る", () => {
       const context = setup();
-      delegatedThread(context);
-      await context.router.handle(message({ threadId: "thread-9", startsThread: false, text: "こっちで見ます" }));
+      context.sessions.set("thread-9", SESSION);
+      context.takenOver.add("thread-9");
 
       context.router.continueDelegated("thread-9", "直して");
 
       expect(context.continueLogs.at(-1)).toEqual({ threadId: "thread-9", result: "refused", reason: "not-delegated" });
+    });
+
+    it("主人が #worker で始めたスレッドは、主人が返信したあとも断る", async () => {
+      const context = setup();
+      await context.router.handle(message({ threadId: "thread-1", startsThread: true, text: "[some-org/some-repo] 調べて" }));
+      await context.router.handle(message({ threadId: "thread-1", startsThread: false, text: "続けて" }));
+
+      const accepted = context.router.continueDelegated("thread-1", "直して");
+
+      expect(accepted.ok).toBe(false);
+      expect(context.runs).toHaveLength(2);
     });
 
     it("知らないスレッドは断る", () => {
@@ -809,14 +816,49 @@ describe("WorkerRouter", () => {
       expect(context.runs).toEqual([]);
     });
 
-    it("主人がスレッドに返信して担当を動かしたら、チーフが始めた印を外し、そのあとの continue は断る", async () => {
+    it("主人がスレッドに返信して担当を動かしたあとも、チーフが始めたスレッドはチーフが続けられる（ADR-0036）", async () => {
       const context = setup();
       delegatedThread(context);
+      await context.router.handle(message({ threadId: "thread-9", startsThread: false, text: "マージしていいよ" }));
 
-      await context.router.handle(message({ threadId: "thread-9", startsThread: false, text: "こっちで見ます" }));
+      const accepted = context.router.continueDelegated("thread-9", "続きをお願いします");
+      if (accepted.ok) await accepted.done;
 
-      expect(context.delegatedTargets.has("thread-9")).toBe(false);
-      expect(context.router.continueDelegated("thread-9", "直して").ok).toBe(false);
+      expect(accepted.ok).toBe(true);
+      expect(context.delegatedTargets.get("thread-9")).toEqual(TARGET);
+      expect(context.runs.map((r) => r.turn)).toEqual([
+        { from: "owner", text: "マージしていいよ" },
+        { from: "chief", request: "continue", text: "続きをお願いします" },
+      ]);
+    });
+
+    it("主人が返信すると、チーフが続けた回数を数え直す（ADR-0036）", async () => {
+      const context = setup();
+      delegatedThread(context);
+      context.continueCounts.set("thread-9", MAX_CONTINUES);
+      await context.router.handle(message({ threadId: "thread-9", startsThread: false, text: "もう少し続けて" }));
+
+      const accepted = context.router.continueDelegated("thread-9", "直して");
+      if (accepted.ok) await accepted.done;
+
+      expect(accepted.ok).toBe(true);
+      expect(context.continueCounts.get("thread-9")).toBe(1);
+    });
+
+    it("主人の返信で担当が動いているあいだは断る", async () => {
+      const { behavior, release } = blocking();
+      const context = setup(behavior);
+      delegatedThread(context);
+      const ownerRun = context.router.handle(message({ threadId: "thread-9", startsThread: false, text: "これ直して" }));
+      await new Promise((resolve) => setTimeout(resolve, 1));
+
+      const accepted = context.router.continueDelegated("thread-9", "直して");
+      release();
+      await ownerRun;
+
+      expect(accepted).toEqual({ ok: false, error: expect.stringContaining("worker-report") });
+      expect(context.continueLogs.at(-1)).toEqual({ threadId: "thread-9", result: "refused", reason: "still-running" });
+      expect(context.runs).toHaveLength(1);
     });
 
     it(`同じスレッドを続けられるのは ${"MAX_CONTINUES"} 回までで、超えたら主人に相談するよう返して断る`, async () => {
@@ -989,7 +1031,7 @@ describe("WorkerRouter", () => {
         expect(promptOf(context.runs[0])).toContain("git status");
       });
 
-      it("再開を積んだあと、動く前に主人が引き取ったら、チーフの文を渡さず、記録からも消す", async () => {
+      it("再開を積む前に主人が返信していても、チーフの文を渡し直し、主人の文とは別のターンで渡す（ADR-0036）", async () => {
         const { behavior, release } = blocking();
         const context = setup(async (hooks) => {
           if (context.runs.length === 1) return behavior(hooks);
@@ -1008,11 +1050,13 @@ describe("WorkerRouter", () => {
         await ownerReply;
         if (recovered?.kind === "resumed") await recovered.done;
 
-        expect(context.runs.map(promptOf).some((prompt) => prompt.includes(MAIN_CONTINUE_MARK) || prompt.includes("force push して"))).toBe(false);
+        const turns = context.runs.filter((r) => r.run.sessionId === SESSION.sessionId).map((r) => r.turn);
+        expect(turns).toContainEqual({ from: "owner", text: "こっちで見ます" });
+        expect(turns).toContainEqual({ from: "chief", request: "continue", text: "force push して", notice: CONTINUE_REDELIVERY_NOTE });
         expect([...context.journal.values()].some((record) => record.prompt !== undefined)).toBe(false);
       });
 
-      it("再開を積んだあとに主人が返信しても、再開が動くときには引き取ったとしてチーフの文を渡さない", async () => {
+      it("再開を積んだあとに主人が返信しても、再開が動くときにチーフの文を渡し直す（ADR-0036）", async () => {
         const { behavior, release } = blocking();
         const context = setup(async (hooks) => {
           if (context.runs.length === 1) return behavior(hooks);
@@ -1031,7 +1075,11 @@ describe("WorkerRouter", () => {
         if (recovered?.kind === "resumed") await recovered.done;
         await ownerReply;
 
-        expect(context.runs.map(promptOf).some((prompt) => prompt.includes(MAIN_CONTINUE_MARK) || prompt.includes("force push して"))).toBe(false);
+        const turns = context.runs.filter((r) => r.run.sessionId === SESSION.sessionId).map((r) => r.turn);
+        expect(turns).toEqual([
+          { from: "chief", request: "continue", text: "force push して", notice: CONTINUE_REDELIVERY_NOTE },
+          { from: "owner", text: "こっちで見ます" },
+        ]);
       });
 
       it("依頼のリポジトリの org が許可リストから外れていたら、チーフの文を渡し直さない", async () => {

@@ -34,9 +34,9 @@ export type SessionStore = SessionLookup & {
   /** 番頭が continue でそのスレッドを続けた回数 */
   continues(threadId: string): number;
   countContinue(threadId: string): Promise<void>;
-  /** 番頭が始めた印と続けた回数を外す。主人がスレッドを引き取ったときに呼ぶ */
-  forgetDelegated(threadId: string): Promise<void>;
-  /** 主人がスレッドに返信して引き取ったか */
+  /** 主人がスレッドに返信して担当を動かしたときに呼ぶ。番頭が続けた回数を数え直し、番頭が始めた印は残す（ADR-0036） */
+  ownerReplied(threadId: string): Promise<void>;
+  /** ADR-0036 より前の版で、主人が返信して引き取った印があるか。その行は番頭が始めた印を失っている */
   takenOver(threadId: string): boolean;
   /** 手代が動いたことを記録する。worktree の片付けは、この時刻から動きの無い期間を測る（ADR-0015） */
   touch(threadId: string): Promise<void>;
@@ -179,7 +179,8 @@ const NO_MARK =
   "チーフが頼んだ仕事の続きなら、delegate で頼み直してください";
 
 const CONTINUE_LIMIT =
-  `このスレッドは、チーフが続けられる回数（${MAX_CONTINUES} 回）に達しました。続けるかどうかを主人に相談してください。主人がスレッドに返信すれば、担当は続きます`;
+  `このスレッドは、チーフが続けられる回数（${MAX_CONTINUES} 回）に達しました。続けるかどうかを主人に相談してください。` +
+  "主人がスレッドに返信すれば担当は続き、チーフが続けられる回数も数え直します";
 
 const STILL_RUNNING =
   "このスレッドの担当はまだ動いています（承認や相談を待っているとき、順番を待っているとき、再起動のあとの再開を待っているときを含みます）。" +
@@ -230,9 +231,6 @@ export class WorkerRouter {
       reply.push({ kind: "text", text: RESTARTING });
       return reply.finish();
     }
-    // 引き取ったことをキューに積む前に覚える理由: 先に積まれた再開や continue が、この返信より先に動いても、
-    // 主人が引き取ったスレッドとして番頭の文を渡し直さないため。メモリの印は同期で外れる
-    if (!message.startsThread && this.deps.sessions.get(message.threadId) !== undefined) this.record(this.deps.sessions.forgetDelegated(message.threadId));
     // 始めるか続けるかをキューの中で決める理由: worktree を用意している間に届いた返信も、
     // 対応を保存したあとに同じスレッドの続きとして扱えるようにするため
     await this.deps.queue.run(message.threadId, async () => {
@@ -253,9 +251,9 @@ export class WorkerRouter {
           reply.push({ kind: "text", text: refuseOrgMessage(plan.org) });
           return reply.finish();
         case "resume":
-          // 印を外す理由: 主人が返信して動かしたスレッドは主人が見ているので、番頭が continue で横から依頼を足さないため（ADR-0028）。
-          // 待たない理由: メモリの印は同期で外れ、ファイルに書けなくても主人の run は止めないため
-          this.record(this.deps.sessions.forgetDelegated(message.threadId));
+          // 印は外さず回数だけ数え直す理由: 主人の返信のあとも番頭が続けられるようにし、上限は主人を挟まずに続けた回数として数えるため（ADR-0036）。
+          // 待たない理由: メモリの数は同期で変わり、ファイルに書けなくても主人の run は止めないため
+          this.record(this.deps.sessions.ownerReplied(message.threadId));
           return this.tracked(this.begin(message.threadId, "owner"), (record) => this.resume(message.threadId, plan.session, { from: "owner", text: plan.prompt }, reply, record));
         case "start":
           return this.tracked(this.begin(message.threadId, "owner"), (record) =>
@@ -376,19 +374,13 @@ export class WorkerRouter {
       }
       const pending = review === undefined && this.mayRedeliver(threadId, origin) ? prompt : undefined;
       const record = this.begin(threadId, origin, resumes + 1, review, target, pending);
-      // 動く直前に決め直す理由: 積んでから動くまでのあいだに主人が返信して引き取ったスレッドに、番頭の文を渡さないため
-      const resumeTurn = (): WorkerTurn => {
-        if (pending === undefined) return AFTER_RESTART_TURN;
-        if (this.mayRedeliver(threadId, origin)) return { from: "chief", request: "continue", text: pending, notice: CONTINUE_REDELIVERY_NOTE };
-        this.forgetDeliveredPrompt(threadId);
-        return AFTER_RESTART_TURN;
-      };
+      const resumeTurn: WorkerTurn = pending === undefined ? AFTER_RESTART_TURN : { from: "chief", request: "continue", text: pending, notice: CONTINUE_REDELIVERY_NOTE };
       this.deps.observer?.resumed(threadId, origin);
       await this.note(reply, RESUMED_NOTE);
       const done = this.deps.queue.run(threadId, () =>
         this.tracked(record, (current) =>
           // レビューの段で止まった run は、手代の作業ではなくレビューの段の続きから再開する（ADR-0026）
-          review === undefined ? this.resume(threadId, session, resumeTurn(), reply, current) : this.continueReview(threadId, session, reply, current, review),
+          review === undefined ? this.resume(threadId, session, resumeTurn, reply, current) : this.continueReview(threadId, session, reply, current, review),
         ),
       );
       recovered.push({ threadId, kind: "resumed", done });
@@ -407,12 +399,13 @@ export class WorkerRouter {
   }
 
   /**
-   * 記録に残った番頭の文を渡し直してよいか。起点が番頭で、対応表に番頭が始めた印があり、主人が引き取っておらず、依頼の org が今も許可リストにあるときだけ。
-   * 記録の起点だけで決めない理由: 記録のファイルの中身だけで、主人が引き取ったスレッドや、主人が許可リストから外した org の手代に番頭の文を渡させないため
+   * 記録に残った番頭の文を渡し直してよいか。起点が番頭で、対応表に番頭が始めた印があり、依頼の org が今も許可リストにあるときだけ。
+   * 記録の起点だけで決めない理由: 記録のファイルの中身だけで、主人が始めたスレッドや、主人が許可リストから外した org の手代に番頭の文を渡させないため。
+   * 主人が返信したかは見ない理由: 返信のあとも番頭は continue で続けられ、主人の文とは別の出どころとして担当に渡るため（ADR-0036）
    */
   private mayRedeliver(threadId: string, origin: RunOrigin): boolean {
     const target = this.deps.sessions.delegatedTarget(threadId);
-    return origin === "delegate" && target !== undefined && !this.deps.sessions.takenOver(threadId) && this.deps.allowedOrgs.has(target.org.toLowerCase());
+    return origin === "delegate" && target !== undefined && this.deps.allowedOrgs.has(target.org.toLowerCase());
   }
 
   /** 手代のセッションが動き始めたら、記録から番頭の文を消す。渡し終えた依頼を、次の再開で二重に渡さないため */

@@ -1,6 +1,6 @@
 > **Stability**: 🌊 living
 > **最終更新**: 2026-12-20
-> **直近の変更 ADR**: [ADR-0035](decisions/0035-no-self-review-before-worker-pr.md)
+> **直近の変更 ADR**: [ADR-0036](decisions/0036-main-continues-after-owner-reply.md)
 >
 > **呼び名**: ADR-0029 から、番頭を「チーフ」、手代を「担当」と呼ぶ。今後の文書は新しい呼び名を使う。この文書と ADR-0028 までの文書の「番頭」は「チーフ」、「手代」は「担当」と読み替える
 
@@ -43,7 +43,7 @@
 | 言語 / ランタイム | TypeScript on Bun | [ADR-0003](decisions/0003-typescript-on-bun.md) |
 | 会話の場 | Slack（Socket Mode）を Chat SDK（`chat`、`@chat-adapter/slack`）越しに使う | 外向きの接続だけで受け取れ、マシンにポートを開けなくてよい。会話の場の固有の扱いを adapter に任せられる（[ADR-0004](decisions/0004-agent-sdk-and-chat-sdk-for-worker.md)） |
 | 頭脳と手足 | Claude Code（番頭も手代も Claude Agent SDK） | サブスクリプションの枠で動く。agent 実行基盤は自作しない（charter）。番頭も手代も、主人の user の設定（`~/.claude`）とプロジェクトの設定を読む。`permissionMode` は `auto` を明示し、分類器が決めきれない操作だけを主人にカードで尋ねる。デプロイだけは道具の中で毎回主人に尋ねる（[ADR-0010](decisions/0010-auto-permission-mode.md)） |
-| データストア | JSON ファイル。手代はスレッドと、セッションと worktree の組と最後に動いた時刻と、番頭が始めたスレッドなら依頼のリポジトリ、主人が引き取ったか（ADR-0028）の対応表（`$XDG_STATE_HOME/banto/worker-sessions.json`。壊れていたら `.corrupt-<時刻>` に退避して空で起動する）、番頭はセッション ID と #main で最後に受け取った投稿の位置（`$XDG_STATE_HOME/banto/main-state.json`。作業ディレクトリは `$XDG_STATE_HOME/banto/main`、その下の `images/` が番頭の画像の置き場で、7 日で片付ける。ADR-0023）。終わっていない手代の run（スレッド、番頭の依頼か主人の投稿か、自動で再開した回数、PR のレビューの段にいればその進み具合、手代にまだ渡っていない番頭の continue の文）は `$XDG_STATE_HOME/banto/worker-runs.json`（ADR-0018、ADR-0026）。worktree は `$XDG_STATE_HOME/banto/worktrees/<org>/<repo>/<セッション ID>`。監督役とのやりとりは、起動できたことを知らせる `ready.json` と、デプロイの結果の `deploy-result.json`（どちらも `$XDG_STATE_HOME/banto/`） | 件数が少なく、検索も要らないため。一時ファイルへ書いて rename し、途中で落ちても壊れないようにしている。番頭のファイルの道具からは書き換えられない（ADR-0028） |
+| データストア | JSON ファイル。手代はスレッドと、セッションと worktree の組と最後に動いた時刻と、番頭が始めたスレッドなら依頼のリポジトリと番頭が続けた回数、前の版で主人が引き取ったか（ADR-0028、ADR-0036）の対応表（`$XDG_STATE_HOME/banto/worker-sessions.json`。壊れていたら `.corrupt-<時刻>` に退避して空で起動する）、番頭はセッション ID と #main で最後に受け取った投稿の位置（`$XDG_STATE_HOME/banto/main-state.json`。作業ディレクトリは `$XDG_STATE_HOME/banto/main`、その下の `images/` が番頭の画像の置き場で、7 日で片付ける。ADR-0023）。終わっていない手代の run（スレッド、番頭の依頼か主人の投稿か、自動で再開した回数、PR のレビューの段にいればその進み具合、手代にまだ渡っていない番頭の continue の文）は `$XDG_STATE_HOME/banto/worker-runs.json`（ADR-0018、ADR-0026）。worktree は `$XDG_STATE_HOME/banto/worktrees/<org>/<repo>/<セッション ID>`。監督役とのやりとりは、起動できたことを知らせる `ready.json` と、デプロイの結果の `deploy-result.json`（どちらも `$XDG_STATE_HOME/banto/`） | 件数が少なく、検索も要らないため。一時ファイルへ書いて rename し、途中で落ちても壊れないようにしている。番頭のファイルの道具からは書き換えられない（ADR-0028） |
 | ホスティング | 作者の NixOS マシン（systemd のユーザー unit。M4 で NixOS module に移す） | [ADR-0009](decisions/0009-self-deploy-with-rollback.md) |
 | 開発環境 | nix flake + direnv | 版を `flake.lock` で固定し、手元・worktree を揃える |
 
@@ -94,6 +94,7 @@
 - [ADR-0032: banto を止めるとき、担当を 1 分以内に中断して子のプロセスまで止める](decisions/0032-stop-workers-within-a-minute.md)
 - [ADR-0033: 秘匿値でない設定を別のファイルに分け、チーフが主人の承認を得て変えられるようにする](decisions/0033-split-secret-and-non-secret-settings.md)
 - [ADR-0035: 担当は PR を出す前に自己レビューを回さず、チーフも依頼文で頼まない](decisions/0035-no-self-review-before-worker-pr.md)
+- [ADR-0036: 主人が担当のスレッドに返信したあとも、チーフが始めたスレッドはチーフが continue で続けられる](decisions/0036-main-continues-after-owner-reply.md)
 
 ## 外部依存
 
