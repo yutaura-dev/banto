@@ -1088,6 +1088,74 @@ describe("WorkerRouter", () => {
 
       expect(stopped).toBe(true);
     });
+
+    // 中断の合図に応じて、SDK の query が中断の失敗で返す担当
+    const stopsOnSignal: Behavior = (hooks) =>
+      new Promise((resolve) => hooks.stopSignal.addEventListener("abort", () => resolve({ ok: false, error: "aborted" }), { once: true }));
+
+    it("担当を中断すると、動いている担当に止める合図が届き、止まるのを待って終わる", async () => {
+      const { router } = setup(stopsOnSignal);
+      const handling = router.handle(message());
+      await new Promise((resolve) => setTimeout(resolve, 1));
+
+      const stopping = router.shutdown();
+      router.abortWorkers();
+      await handling;
+      await stopping;
+    });
+
+    it("中断した担当の run は、再起動のあとに再開できるよう記録に残し、チーフには終わったと知らせない", async () => {
+      const { router, journal, observed } = setup(stopsOnSignal);
+      const { done } = router.delegate("thread-1", { org: "some-org", repo: "some-repo" }, "調べて") as { ok: true; done: Promise<void> };
+      await new Promise((resolve) => setTimeout(resolve, 1));
+
+      void router.shutdown();
+      router.abortWorkers();
+      await done;
+
+      expect([...journal.keys()]).toEqual(["thread-1"]);
+      expect(observed.filter((event) => event.event === "finished")).toEqual([]);
+    });
+
+    it("中断した担当の失敗を、スレッドに担当の失敗として出さない", async () => {
+      const { router, replies } = setup(stopsOnSignal);
+      const handling = router.handle(message());
+      await new Promise((resolve) => setTimeout(resolve, 1));
+
+      void router.shutdown();
+      router.abortWorkers();
+      await handling;
+
+      const texts = replies.flatMap((reply) => reply.events).map((event) => (event.kind === "text" ? event.text : ""));
+      expect(texts.some((text) => text.includes("担当が失敗しました"))).toBe(false);
+    });
+
+    it("中断の合図より先に作業を終えていた担当は、いつもどおり終わったと扱う", async () => {
+      let finish: () => void = () => {};
+      const { router, journal, observed } = setup(() => new Promise((resolve) => (finish = () => resolve({ ok: true, result: "できました" }))));
+      const { done } = router.delegate("thread-1", { org: "some-org", repo: "some-repo" }, "調べて") as { ok: true; done: Promise<void> };
+      await new Promise((resolve) => setTimeout(resolve, 1));
+
+      void router.shutdown();
+      router.abortWorkers();
+      finish();
+      await done;
+
+      expect(journal.size).toBe(0);
+      expect(observed.filter((event) => event.event === "finished")).toHaveLength(1);
+    });
+
+    it("止める前は、担当に渡す止める合図は来ていない", async () => {
+      let aborted: boolean | undefined;
+      const { router } = setup(async (hooks) => {
+        aborted = hooks.stopSignal.aborted;
+        return { ok: true, result: "" };
+      });
+
+      await router.handle(message());
+
+      expect(aborted).toBe(false);
+    });
   });
 });
 

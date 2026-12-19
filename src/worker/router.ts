@@ -210,6 +210,9 @@ export class WorkerRouter {
   private stopping = false;
   // 止めるときに、走っているレビューを止める合図。直しの run は承認や相談の取り消しで切れる
   private readonly stopController = new AbortController();
+  // 止めるときに、動いている担当の query を中断する合図（ADR-0031）。
+  // レビューの合図と分ける理由: 承認や相談を取り消された担当は自分で短く終えられるので、まず待ち、終わらないものだけを中断するため
+  private readonly workerStopController = new AbortController();
 
   constructor(private readonly deps: WorkerRouterDeps) {}
 
@@ -255,6 +258,14 @@ export class WorkerRouter {
     this.stopping = true;
     this.stopController.abort();
     return this.deps.queue.idle();
+  }
+
+  /**
+   * 動いている担当の query を中断する（ADR-0031）。中断した run は再起動で切れたものとして記録に残し、立ち上がり直したあとに再開する。
+   * shutdown のあと、待っても終わらない担当があるときに呼ぶ
+   */
+  abortWorkers(): void {
+    this.workerStopController.abort();
   }
 
   /** 番頭の依頼で、記録の投稿をしたスレッドに手代を始める。会話の場の投稿を経由しない（ADR-0007）。 */
@@ -662,6 +673,7 @@ export class WorkerRouter {
       .runWorker(run, prompt, {
         threadId,
         stage,
+        stopSignal: this.workerStopController.signal,
         onEvent: (event) => reply.push(event),
         onStarted: () => this.forgetDeliveredPrompt(threadId),
         askApproval: async (request, signal) => {
@@ -688,9 +700,12 @@ export class WorkerRouter {
         },
       })
       .catch((error: unknown): WorkerOutcome => ({ ok: false, error: errorMessage(error) }));
-    if (!outcome.ok) reply.push({ kind: "text", text: `担当が失敗しました: ${outcome.error}` });
+    // 成功した run を切れたことにしない理由: 中断の合図より先に作業を終えていたら、その報告を捨てて同じ仕事を再開させないため
+    const aborted = !outcome.ok && this.workerStopController.signal.aborted;
+    // 中断の失敗を出さない理由: 立ち上がり直したあとに再開するので、主人とチーフに担当の失敗と受け取らせないため
+    if (!outcome.ok && !aborted) reply.push({ kind: "text", text: `担当が失敗しました: ${outcome.error}` });
     await reply.finish();
-    return { outcome, cut: cutByRestart };
+    return { outcome, cut: cutByRestart || aborted };
   }
 
   private async note(reply: LazyReply, text: string): Promise<void> {

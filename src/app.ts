@@ -69,6 +69,8 @@ import { WorkQueue } from "./worker/work-queue";
 import { WorkspacePreparer } from "./worker/workspace";
 import { summarizeSweep, WorktreeSweeper, type SweepResult } from "./worker/worktree-sweeper";
 import { installProcessGuards } from "./process-guard";
+import { stopDescendants } from "./process-tree";
+import { stopWorkers } from "./shutdown";
 import { loadDefaultPersonas, personaChangeNotice, PersonaFiles, personaRejectNotice, withPersona, type Persona, type PersonaRejection, type PersonaRole } from "./persona";
 import { createPersonaReviewer, type PersonaReviewQuery } from "./persona-review";
 
@@ -83,8 +85,14 @@ const NIXOS_SWITCH_TIMEOUT_MS = 3 * 60 * 60 * 1000;
 const NIXOS_SWITCH_JOURNAL_LINES = 40;
 // 番頭の様子を書き換える間隔。chat.update は Tier 3（毎分 50 回ほど）なので、それより十分に少なくする
 const MAIN_STATUS_INTERVAL_MS = 3_000;
-// systemd の TimeoutStopSec より短くし、待ちきれなかった手代があっても自分で後始末して終われるようにする
-const SHUTDOWN_GRACE_MS = 10 * 60 * 1000;
+/**
+ * 担当を止める時間の区切り（ADR-0031）。子の片付けと合わせて 1 分に収め、TimeoutStopSec（90 秒）より短くする。
+ * 30 秒: 承認や相談を取り消された担当が短い報告を書き終えられる長さ。止めた担当は再開するので run の最後までは待たない。
+ * 15 秒: SDK が中断のあと約 2 秒で SIGTERM、さらに 5 秒で SIGKILL を送り終える長さ
+ */
+const SHUTDOWN_TIMINGS = { drainMs: 30_000, abortMs: 15_000 };
+// SDK が SIGKILL を送るまでの待ちと同じ長さ。SIGTERM で片付けられる子には片付けさせる
+const CHILD_STOP_GRACE_MS = 5_000;
 // 1 時間おきにする理由: 片付けまでの期間は日の単位なので、これより細かく見ても片付く時刻はほとんど変わらないため
 const WORKTREE_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 // 7 日: 主人がその週のうちに見返す図は残り、置き場が際限なく膨らまない長さ。Slack に上げた画像は Slack に残る
@@ -710,7 +718,21 @@ async function shutdown(signal: string): Promise<void> {
   approvals.cancelAll();
   delegatedWorkers.cancelQuestions();
   mainSession.stop();
-  await Promise.race([drained, new Promise((resolve) => setTimeout(resolve, SHUTDOWN_GRACE_MS))]);
+  const result = await stopWorkers(
+    {
+      drain: drained,
+      abortWorkers: () => {
+        console.warn("workers did not stop in time; aborting them", { waitedMs: SHUTDOWN_TIMINGS.drainMs });
+        router.abortWorkers();
+      },
+      stopChildren: async () => {
+        const stopped = await stopDescendants(process.pid, { graceMs: CHILD_STOP_GRACE_MS });
+        if (stopped.terminated > 0) console.log("child processes stopped", stopped);
+      },
+    },
+    SHUTDOWN_TIMINGS,
+  );
+  console.log("banto stopped", { workers: result });
   process.exit(0);
 }
 
