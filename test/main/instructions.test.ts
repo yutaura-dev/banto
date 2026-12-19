@@ -35,9 +35,26 @@ describe("番頭の役割の文", () => {
     expect(MAIN_INSTRUCTIONS).toContain("直ったのを確かめてから主人に見せてください");
   });
 
-  it("主人に PR を伝えるときは、webapp-review の temperature と残した指摘を一緒に書くと伝える", () => {
-    expect(MAIN_INSTRUCTIONS).toContain("temperature");
-    expect(MAIN_INSTRUCTIONS).toContain("残した指摘");
+  it("webapp-review の結果を主人に逐一伝えるようには言わない", () => {
+    expect(MAIN_INSTRUCTIONS).not.toContain("webapp-review の結果（temperature と、直さずに残した指摘）を一緒に書いてください");
+    expect(MAIN_INSTRUCTIONS).not.toContain("temperature");
+  });
+
+  it("webapp-review の結果は番頭が自分で判断して進め、主人には逐一伝えないと伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain(
+      "webapp-review の結果は、あなたが自分で判断して進めてください（手代に直してもらう、マージする）。主人には結果を逐一伝えないでください",
+    );
+  });
+
+  it("主人に相談するのは、判断に迷うときと設計の根幹に関わるときだけで、どの指摘についてかを書くと伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain(
+      "主人に相談するのは、判断に迷うときと、設計の根幹に関わるとき（何を作るか・どこまでやるかが変わる、元に戻しにくい、など）だけです",
+    );
+    expect(MAIN_INSTRUCTIONS).toContain("相談するときは、どの指摘についての相談かを書いてください");
+  });
+
+  it("主人に伝えるのはマージやデプロイなどの結果だけでよいと伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("主人に伝えるのは、マージやデプロイなどの結果だけで足ります");
   });
 
   it("直したあとは手代の報告だけで済ませず、新しい head の SHA に webapp-review をかけ直すと伝える", () => {
