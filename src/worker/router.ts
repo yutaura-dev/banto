@@ -35,6 +35,8 @@ export type SessionStore = SessionLookup & {
   countContinue(threadId: string): Promise<void>;
   /** 番頭が始めた印と続けた回数を外す。主人がスレッドを引き取ったときに呼ぶ */
   forgetDelegated(threadId: string): Promise<void>;
+  /** 主人がスレッドに返信して引き取ったか */
+  takenOver(threadId: string): boolean;
   /** 手代が動いたことを記録する。worktree の片付けは、この時刻から動きの無い期間を測る（ADR-0015） */
   touch(threadId: string): Promise<void>;
 };
@@ -87,7 +89,8 @@ export type PullRequestReviewer = {
 
 export type DelegateResult = { ok: true; done: Promise<void> } | { ok: false; error: string };
 
-export type ContinueRefusal = "restarting" | "not-delegated" | "org-refused" | "still-running" | "limit";
+/** no-mark は、対応はあるが番頭が始めた印が無いこと（この版より前のスレッドか、主人が始めたスレッド） */
+export type ContinueRefusal = "restarting" | "not-delegated" | "no-mark" | "org-refused" | "still-running" | "limit";
 
 export type ContinueCheck = { ok: true } | { ok: false; error: string; reason: ContinueRefusal };
 
@@ -165,6 +168,10 @@ const FIX_CUT_BY_RESTART = "再起動で、手代が指摘を直している途�
 const RESTARTING = "banto を再起動しています。少し待ってから、もう一度送ってください。";
 
 const NOT_DELEGATED = "番頭が delegate で始めたスレッドではないので、続けられません。新しく頼むときは delegate を使ってください";
+
+const NO_MARK =
+  "このスレッドには、番頭が delegate で始めた印がありません。この版より前に始めたスレッド（印を残す前の版）か、主人が始めたスレッドです。" +
+  "番頭が頼んだ仕事の続きなら、delegate で頼み直してください";
 
 const CONTINUE_LIMIT =
   `このスレッドは、番頭が続けられる回数（${MAX_CONTINUES} 回）に達しました。続けるかどうかを主人に相談してください。主人がスレッドに返信すれば、手代は続きます`;
@@ -272,7 +279,9 @@ export class WorkerRouter {
   private judgeContinue(threadId: string): ContinueCheck {
     if (this.stopping) return { ok: false, reason: "restarting", error: RESTARTING };
     const target = this.deps.sessions.delegatedTarget(threadId);
-    if (target === undefined || this.deps.sessions.get(threadId) === undefined) return { ok: false, reason: "not-delegated", error: NOT_DELEGATED };
+    if (this.deps.sessions.get(threadId) === undefined || this.deps.sessions.takenOver(threadId)) return { ok: false, reason: "not-delegated", error: NOT_DELEGATED };
+    // 印の無いものを番頭のものと推測して通さない理由: 主人が始めたスレッドに、番頭が横から依頼を足さないため
+    if (target === undefined) return { ok: false, reason: "no-mark", error: NO_MARK };
     // 確かめ直す理由: 番頭が始めたあとに、主人が許可リストから org を外したかもしれないため。delegate と同じく他人が push できる org で動かさない
     if (!this.deps.allowedOrgs.has(target.org.toLowerCase())) return { ok: false, reason: "org-refused", error: refuseOrgMessage(target.org) };
     // 記録も見る理由: 再起動のあと、再開の処理より前に呼ばれても、再開する run と同じセッションを 2 つ動かさないため

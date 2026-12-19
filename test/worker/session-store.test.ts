@@ -203,5 +203,52 @@ describe("FileSessionStore", () => {
       expect(reopened.continues("thread-1")).toBe(0);
       expect(reopened.get("thread-1")).toEqual(SESSION);
     });
+
+    it("主人が引き取ったことを覚え、開き直しても覚えている。印の無かったスレッドでも覚える", async () => {
+      const path = join(dir, "sessions.json");
+      const store = await FileSessionStore.open(path);
+      await store.set("thread-1", SESSION, TARGET);
+      await store.set("thread-2", SESSION);
+
+      await store.forgetDelegated("thread-1");
+      await store.forgetDelegated("thread-2");
+      const reopened = await FileSessionStore.open(path);
+
+      expect(reopened.takenOver("thread-1")).toBe(true);
+      expect(reopened.takenOver("thread-2")).toBe(true);
+    });
+  });
+
+  describe("前の版のスレッドに印を補う（ADR-0028）", () => {
+    const TARGET = { org: "some-org", repo: "some-repo" };
+
+    it("印も回数も無い行に、番頭が始めた印を補って保存する", async () => {
+      const path = join(dir, "sessions.json");
+      const store = await FileSessionStore.open(path);
+      await store.set("thread-1", SESSION);
+
+      expect(await store.markDelegated("thread-1", TARGET)).toBe(true);
+
+      expect((await FileSessionStore.open(path)).delegatedTarget("thread-1")).toEqual(TARGET);
+    });
+
+    it("主人が引き取った行には、印を戻さない", async () => {
+      const store = await FileSessionStore.open(join(dir, "sessions.json"));
+      await store.set("thread-1", SESSION, TARGET);
+      await store.forgetDelegated("thread-1");
+
+      expect(await store.markDelegated("thread-1", TARGET)).toBe(false);
+      expect(store.delegatedTarget("thread-1")).toBeUndefined();
+    });
+
+    it("印か回数がすでにある行と、対応の無いスレッドには補わない", async () => {
+      const store = await FileSessionStore.open(join(dir, "sessions.json"));
+      await store.set("thread-1", SESSION, { org: "other-org", repo: "x" });
+
+      expect(await store.markDelegated("thread-1", TARGET)).toBe(false);
+      expect(await store.markDelegated("thread-unknown", TARGET)).toBe(false);
+      expect(store.delegatedTarget("thread-1")).toEqual({ org: "other-org", repo: "x" });
+      expect(store.get("thread-unknown")).toBeUndefined();
+    });
   });
 });

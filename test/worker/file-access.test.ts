@@ -85,8 +85,8 @@ describe("mainPermissionSettings", () => {
     );
   });
 
-  it("監督役・監督役の bare repo・リリースの置き場を書き換えさせない", () => {
-    for (const dir of ["supervisor", "source.git", "releases", "current", "review-mirrors"]) {
+  it("監督役・監督役の bare repo・リリース・レビューの材料・手代の worktree の置き場を書き換えさせない", () => {
+    for (const dir of ["supervisor", "source.git", "releases", "current", "review-mirrors", "reviews", "worktrees"]) {
       expect(settings.permissions.deny).toContain(`Edit(//home/someone/.local/state/banto/${dir}/**)`);
       expect(settings.permissions.deny).toContain(`Write(//home/someone/.local/state/banto/${dir}/**)`);
     }

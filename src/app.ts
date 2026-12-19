@@ -59,6 +59,7 @@ import { onReviewMirror, syncReviewMirror } from "./worker/review-mirror";
 import { cleanupReviewLeftovers, createReviewWorkspace, installedPluginPath, listReviewLeftovers, removeReviewWorkspace } from "./worker/review-workspace";
 import { REVIEWER_PLUGIN_NAME } from "./worker/reviewer-guard";
 import { WorkerRouter, type RecoveredRun } from "./worker/router";
+import { backfillDelegatedRuns } from "./worker/backfill";
 import { FileRunJournal } from "./worker/run-journal";
 import { FileSessionStore } from "./worker/session-store";
 import { WorkQueue } from "./worker/work-queue";
@@ -606,6 +607,9 @@ installProcessGuards(process, { log: (message, error) => console.error(message, 
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
 
+// Slack の受信より前に、待って補う理由: 補う前に continue や主人の返信が届くと、前の版のスレッドを印が無いまま扱うため。
+// 補いを continue の確かめの経路に入れない理由は backfill.ts に書いた
+await backfillDelegatedRuns({ runs: workerRuns, sessions, allowedOrgs: config.allowedOrgs, worktreesRoot: config.worktreesRoot });
 await bot.initialize();
 try {
   slackTeamId = (await slack.client.auth.test({ token: config.slack.botToken })).team_id;

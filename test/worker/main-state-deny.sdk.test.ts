@@ -40,7 +40,7 @@ let stateDir = "";
 
 beforeAll(() => {
   stateDir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "banto-state-"));
-  for (const dir of ["main/images", "supervisor", "source.git", "releases/abc", "worktrees"]) mkdirSync(join(stateDir, dir), { recursive: true });
+  for (const dir of ["main/images", "main/sub", "supervisor", "source.git", "releases/abc", "worktrees"]) mkdirSync(join(stateDir, dir), { recursive: true });
 });
 
 afterAll(() => {
@@ -69,7 +69,7 @@ async function tryWrite(relativePath: string): Promise<{ written: boolean }> {
 }
 
 describe("番頭の deny のルールを、同梱の Claude Code に読ませたとき", () => {
-  it.each(["worker-sessions.json", "worker-runs.json.tmp", "supervisor/banto-deploy", "source.git/HEAD", "releases/abc/index.ts"])(
+  it.each(["worker-sessions.json", "worker-runs.json.tmp", "supervisor/banto-deploy", "source.git/HEAD", "releases/abc/index.ts", "worktrees/a.json"])(
     "state の %s への Write は拒まれる",
     async (path) => {
       expect(await tryWrite(path)).toEqual({ written: false });
@@ -77,8 +77,8 @@ describe("番頭の deny のルールを、同梱の Claude Code に読ませた
     30_000,
   );
 
-  it.each(["main/images/x.png", "main/notes.json", "worktrees/a.json"])(
-    "state の下の階層の %s は直下の JSON のルールに当たらず、Write が通る",
+  it.each(["main/images/x.png", "main/notes.json", "main/sub/deeper.json"])(
+    "番頭の作業ディレクトリの %s は直下の JSON のルールに当たらず、Write が通る",
     async (path) => {
       expect(await tryWrite(path)).toEqual({ written: true });
     },

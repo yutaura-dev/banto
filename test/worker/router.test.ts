@@ -37,6 +37,7 @@ function setup(
   const sessions = new Map<string, WorkerSession>();
   const delegatedTargets = new Map<string, RunTarget>();
   const continueCounts = new Map<string, number>();
+  const takenOver = new Set<string>();
   const continueLogs: Record<string, unknown>[] = [];
   const runs: { run: WorkerRun; prompt: string }[] = [];
   const prepared: { target: RepoTarget; id: string }[] = [];
@@ -66,7 +67,9 @@ function setup(
       forgetDelegated: async (id) => {
         delegatedTargets.delete(id);
         continueCounts.delete(id);
+        takenOver.add(id);
       },
+      takenOver: (id) => takenOver.has(id),
       touch: async (id) => {
         touched.push(id);
         steps.push(`touch-${id}`);
@@ -693,6 +696,27 @@ describe("WorkerRouter", () => {
 
       expect(accepted).toEqual({ ok: false, error: expect.stringContaining("delegate") });
       expect(runs).toEqual([]);
+    });
+
+    it("対応はあるが番頭が始めた印が無いスレッドは、この版より前のスレッドとして別の理由で断り、delegate で頼み直すよう返す", () => {
+      const context = setup();
+      context.sessions.set("thread-1", SESSION);
+
+      const accepted = context.router.continueDelegated("thread-1", "直して");
+
+      expect(accepted).toEqual({ ok: false, error: expect.stringContaining("この版より前") });
+      expect(accepted.ok === false && accepted.error).toContain("delegate");
+      expect(context.continueLogs).toEqual([{ threadId: "thread-1", result: "refused", reason: "no-mark" }]);
+    });
+
+    it("主人が引き取ったスレッドは、印が無いのではなく番頭のスレッドではないとして断る", async () => {
+      const context = setup();
+      delegatedThread(context);
+      await context.router.handle(message({ threadId: "thread-9", startsThread: false, text: "こっちで見ます" }));
+
+      context.router.continueDelegated("thread-9", "直して");
+
+      expect(context.continueLogs.at(-1)).toEqual({ threadId: "thread-9", result: "refused", reason: "not-delegated" });
     });
 
     it("知らないスレッドは断る", () => {

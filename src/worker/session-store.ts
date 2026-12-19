@@ -6,8 +6,11 @@ import type { RunTarget } from "./run-journal";
 /** 対応表の 1 行。lastActiveAt は手代が最後に動いた時刻（エポックミリ秒）で、worktree の片付けの判断に使う（ADR-0015）。 */
 export type SessionEntry = { threadId: string; session: WorkerSession; lastActiveAt: number };
 
-/** delegated は番頭が delegate で始めた印と依頼のリポジトリ、continues は番頭が continue で続けた回数（ADR-0028） */
-type StoredSession = WorkerSession & { lastActiveAt: string; delegated?: RunTarget; continues?: number };
+/**
+ * delegated は番頭が delegate で始めた印と依頼のリポジトリ、continues は番頭が continue で続けた回数、
+ * takenOver は主人がスレッドに返信して引き取ったこと（ADR-0028）
+ */
+type StoredSession = WorkerSession & { lastActiveAt: string; delegated?: RunTarget; continues?: number; takenOver?: true };
 
 /** 壊れていた対応表を退避したことの知らせ。backupPath は退避した先 */
 export type SessionStoreCorruption = { path: string; backupPath: string; error: unknown };
@@ -61,13 +64,32 @@ export class FileSessionStore implements SessionLookup {
     await this.save();
   }
 
-  /** 番頭が始めた印と、続けた回数を外す。主人が引き取ったスレッドに、番頭が continue で手を入れないようにする */
+  /**
+   * 番頭が始めた印と、続けた回数を外し、主人が引き取ったことを覚える。主人が引き取ったスレッドに、番頭が continue で手を入れないようにする。
+   * 引き取ったことを覚える理由: 前の版のスレッドに起動時に印を補うとき（markDelegated）、引き取ったスレッドに印を戻さないため
+   */
   async forgetDelegated(threadId: string): Promise<void> {
     const stored = this.sessions.get(threadId);
-    if (stored === undefined || (stored.delegated === undefined && stored.continues === undefined)) return;
+    if (stored === undefined || (stored.delegated === undefined && stored.continues === undefined && stored.takenOver === true)) return;
     const { delegated: _delegated, continues: _continues, ...rest } = stored;
-    this.sessions.set(threadId, rest);
+    this.sessions.set(threadId, { ...rest, takenOver: true });
     await this.save();
+  }
+
+  takenOver(threadId: string): boolean {
+    return this.sessions.get(threadId)?.takenOver === true;
+  }
+
+  /**
+   * 前の版で番頭が始めたスレッドに、番頭が始めた印を補う。印・続けた回数・主人が引き取った印のどれも無い行だけに付け、付けたら true を返す。
+   * 起動時に、手代の受け付けを始める前にだけ呼ぶ（ADR-0028）
+   */
+  async markDelegated(threadId: string, target: RunTarget): Promise<boolean> {
+    const stored = this.sessions.get(threadId);
+    if (stored === undefined || stored.delegated !== undefined || stored.continues !== undefined || stored.takenOver === true) return false;
+    this.sessions.set(threadId, { ...stored, delegated: { org: target.org, repo: target.repo } });
+    await this.save();
+    return true;
   }
 
   async set(threadId: string, session: WorkerSession, delegated?: RunTarget): Promise<void> {
@@ -150,6 +172,8 @@ async function readSessions(
       ...(delegated === undefined ? {} : { delegated }),
       // 読めない回数を 0 にしない理由: 壊れた値で回数の上限を外さないよう、上限に達したものとして扱うため
       ...(continues === undefined ? {} : { continues: typeof continues === "number" && Number.isInteger(continues) && continues >= 0 ? continues : Number.MAX_SAFE_INTEGER }),
+      // true 以外の値も引き取った印として読む理由: 壊れた値で、引き取ったスレッドに番頭の印を戻させないため
+      ...((value as { takenOver?: unknown }).takenOver === undefined ? {} : { takenOver: true as const }),
     });
   }
   return { sessions, filled };
