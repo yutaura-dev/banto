@@ -25,6 +25,8 @@ import { isWebappReviewSkill, REVIEWER_PLUGIN_NAME, reviewerToolDecision, SPECIA
 
 type DenyDecision = { hookSpecificOutput: { hookEventName: "PreToolUse"; permissionDecision: "deny"; permissionDecisionReason: string } };
 type PreToolUseHook = (input: { tool_name?: unknown; tool_input?: unknown }, toolUseId: string | undefined, options: { signal: AbortSignal }) => Promise<DenyDecision | { hookSpecificOutput?: undefined }>;
+type PostToolUseHook = (input: { tool_name?: unknown; tool_input?: unknown }, toolUseId: string | undefined, options: { signal: AbortSignal }) => Promise<{ hookSpecificOutput?: undefined }>;
+type ReviewerHooks = { PreToolUse: { hooks: PreToolUseHook[] }[]; PostToolUse?: { hooks: PostToolUseHook[] }[] };
 
 /** レビュー役の Agent SDK の query に渡す設定のうち、banto が使うもの。 */
 export type ReviewQueryOptions = {
@@ -39,7 +41,7 @@ export type ReviewQueryOptions = {
   disallowedTools: string[];
   mcpServers: Record<string, never>;
   strictMcpConfig: true;
-  hooks: { PreToolUse: { hooks: PreToolUseHook[] }[] };
+  hooks: ReviewerHooks;
   outputFormat: { type: "json_schema"; schema: Record<string, unknown> };
   sessionId: string;
   pathToClaudeCodeExecutable?: string;
@@ -183,10 +185,7 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
         const toolName = typeof tool_name === "string" ? tool_name : "";
         const input = typeof tool_input === "object" && tool_input !== null ? (tool_input as Record<string, unknown>) : {};
         // banto の PR のときだけ通す理由: ほかの PR のレビュー役には、banto の決まりの skill を渡していないため
-        if (bantoRules && isBantoReviewSkill(toolName, input)) {
-          bantoSkillUsed = true;
-          return {};
-        }
+        if (bantoRules && isBantoReviewSkill(toolName, input)) return {};
         const decision = reviewerToolDecision(toolName, input);
         if (decision.allow) {
           if (isWebappReviewSkill(toolName, input)) skillUsed = true;
@@ -195,7 +194,15 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
         if (!deniedTools.includes(toolName)) deniedTools.push(toolName);
         return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: decision.reason } };
       };
-      const result = await runReviewer(workspace, plugins, bantoRules, reviewPrompt(pr, paths, bantoRules ? BANTO_REVIEW_SKILL : undefined), guard, onEvent, signal);
+      // 呼んだかを PreToolUse でなく PostToolUse で数える理由: PostToolUse は呼び出しが成功したときだけ来る。
+      // 読み込めていない skill を呼ぶと入力の検査で失敗し、決まりの中身がレビュー役に渡らないまま「呼んだ」ことになるため
+      const confirmBantoSkill: PostToolUseHook = async ({ tool_name, tool_input }) => {
+        const input = typeof tool_input === "object" && tool_input !== null ? (tool_input as Record<string, unknown>) : {};
+        if (bantoRules && typeof tool_name === "string" && isBantoReviewSkill(tool_name, input)) bantoSkillUsed = true;
+        return {};
+      };
+      const hooks: ReviewerHooks = { PreToolUse: [{ hooks: [guard] }], PostToolUse: [{ hooks: [confirmBantoSkill] }] };
+      const result = await runReviewer(workspace, plugins, bantoRules, reviewPrompt(pr, paths, bantoRules ? BANTO_REVIEW_SKILL : undefined), hooks, onEvent, signal);
       if (!result.ok) return { ...result, ...known, deniedTools };
       // webapp-review を通さずに返した結果を使わない理由: 専門レビュワーの観点を通さない見立てを、webapp-review の結果として番頭に渡さないため
       if (!skillUsed) return { ok: false, reason: "skill-not-used", error: "レビュー役が webapp-review スキルを呼ばずに終わりました", ...known, deniedTools };
@@ -213,7 +220,7 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
     pluginDirs: readonly string[],
     bantoRules: boolean,
     prompt: string,
-    guard: PreToolUseHook,
+    hooks: ReviewerHooks,
     onEvent: (event: WorkerEvent) => void,
     signal: AbortSignal | undefined,
   ): Promise<RunResult> {
@@ -245,7 +252,7 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
         mcpServers: {},
         strictMcpConfig: true,
         // hook にする理由: subagent の呼び出しも含めて必ず通るため
-        hooks: { PreToolUse: [{ hooks: [guard] }] },
+        hooks,
         outputFormat: { type: "json_schema", schema: REVIEW_OUTPUT_SCHEMA },
         sessionId,
         ...(options.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: options.claudeExecutable }),
@@ -284,10 +291,16 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
         }
         if (next.done === true) return { ok: false, reason: "not-structured", error: "レビュー役が結果を返さずに終わりました" };
         const message = next.value;
-        const { type, subtype, apiKeySource, is_error, result, structured_output } = message as Record<string, unknown>;
+        const { type, subtype, apiKeySource, is_error, result, structured_output, skills } = message as Record<string, unknown>;
         if (type === "system" && subtype === "init" && apiKeySource !== SUBSCRIPTION_KEY_SOURCE) {
           abortController.abort();
           return { ok: false, reason: "api-key", error: `サブスクリプションのログイン以外で動き始めたため止めました（apiKeySource: ${String(apiKeySource)}）` };
+        }
+        // 最初に確かめる理由: 決まりの skill が読み込まれていないまま進めると、webapp-review だけの見立てになるのに、
+        // レビュー役の時間を使い切ってから失敗に気づくため（ADR-0030）
+        if (type === "system" && subtype === "init" && bantoRules && !(Array.isArray(skills) && skills.includes(BANTO_REVIEW_SKILL))) {
+          stop();
+          return { ok: false, reason: "banto-rules-missing", error: `レビュー役が banto の決まりの skill（${BANTO_REVIEW_SKILL}）を読み込めませんでした` };
         }
         if (type === "result") {
           if (is_error === true) return { ok: false, reason: "reviewer-error", error: typeof result === "string" ? result : String(subtype) };
@@ -325,7 +338,7 @@ function reviewerSettings(dir: string): SessionSettings {
  * 主人の yutaura-toolkit から、webapp-review の skill と専門レビュワーの agent だけを写した plugin を作る。
  * plugin.json も写さずに作る理由: 元の plugin.json は hook や MCP を名指せるので、写すとそれも読まれるため
  */
-async function buildReviewerPlugin(source: string, target: string): Promise<{ dir: string; missing: string[] }> {
+export async function buildReviewerPlugin(source: string, target: string): Promise<{ dir: string; missing: string[] }> {
   await mkdir(join(target, ".claude-plugin"), { recursive: true });
   await writeFile(
     join(target, ".claude-plugin", "plugin.json"),
@@ -347,7 +360,7 @@ async function buildReviewerPlugin(source: string, target: string): Promise<{ di
  * 動いているリリースから読んだ banto の決まりの skill だけを持つ plugin を作る（ADR-0030）。
  * 中身を引数で受け取る理由: レビュー 1 回分の置き場所の隣にある PR の checkout から、同じ名前のファイルを拾わないため
  */
-async function buildBantoReviewPlugin(skill: string, target: string): Promise<string> {
+export async function buildBantoReviewPlugin(skill: string, target: string): Promise<string> {
   await mkdir(join(target, ".claude-plugin"), { recursive: true });
   await writeFile(
     join(target, ".claude-plugin", "plugin.json"),

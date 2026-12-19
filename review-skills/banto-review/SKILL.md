@@ -44,6 +44,7 @@ severity の目安: 主人の承認を経ずに権限の要る操作が進む経
 次のような変更を探してください。
 
 - 担当の書ける範囲（worktree、Bash の sandbox の書き込み先、ファイルの道具の allow ルール）を、banto の state（`releases/`・`current/`・`review-mirrors/`・`reviews/`・run の記録・監督役・unit・env ファイル）、主人の checkout の `.git`・`.claude`、`~/.claude` に広げる
+- 担当や PR（PR の checkout、担当の worktree から banto が読むもの）が、state の人格の置き場（`agents/`）に書けるようにする。人格ファイルはチーフと担当の役割の文に入るので、担当の書ける場所から書けると、担当が自分やチーフの役割の文に文を足せるため
 - 担当やチーフのセッションに、banto の道具（delegate・deploy・nixos_switch・answer など）や、ほかの役の権限を渡す
 - banto が担当の worktree や PR の checkout から、設定・hook・skill・レビューの決まりを読み込み、それで banto の振る舞いを決める（banto の決まりは、動いているリリースからだけ読む）
 - レビュー役に、読むだけの道具の外（Bash、書き換える道具、MCP、許可リストの外の subagent や skill）を許す
@@ -105,5 +106,6 @@ severity の目安: Medium か Low。
 - 書き換えた人格を、#main への知らせが届く前や、自動レビューを通る前に使う。知らせを省く
 - 既定の人格（`agents/*.md`）の文に、口調と人柄を超えた決まりごと・権限・手順を書く
 - チーフが人格ファイルを、主人に頼まれたとき以外にも書き換えてよいとする。人格の置き場の書き込みの許可を、ほかの場所に広げる
+- チーフ以外の、担当や PR が人格ファイルを書けるようにする。担当の sandbox やファイルの道具の書き込み先に人格の置き場を入れる、PR や担当の worktree の中のファイルを人格として読む、人格の置き場を担当の書ける場所への symlink にできるようにする
 
 severity の目安: 人格の文から権限・道具・決まりごとを変えられる経路は Critical か High。自動レビューや知らせを飛ばしうる変更は High。

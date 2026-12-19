@@ -15,6 +15,8 @@ const SKILL = { skill: "yutaura-toolkit:webapp-review" };
 const BANTO_PR = { number: 43, url: "https://github.com/yutaura-dev/banto/pull/43", headSha: "def456" };
 const BANTO_SKILL = { skill: "banto:banto-review" };
 // 動いているリリースから読んだ banto の決まりの skill
+// banto の PR のレビュー役が、決まりの skill を読み込んだときの最初のメッセージ
+const BANTO_INIT = { ...INIT, skills: ["yutaura-toolkit:webapp-review", "banto:banto-review"] };
 const RUNNING_BANTO_SKILL = "---\nname: banto-review\n---\n動いている版の決まり\n";
 
 type Script = (options: ReviewQueryOptions, prompt: string) => AsyncGenerator<unknown>;
@@ -529,12 +531,20 @@ describe("createReviewRunner", () => {
   });
 });
 
-/** webapp-review と banto の決まりの skill を呼んでから結果を返す */
+async function postToolUse(options: ReviewQueryOptions, toolName: string, toolInput: Record<string, unknown>) {
+  const [matcher] = options.hooks.PostToolUse ?? [];
+  const [hook] = matcher?.hooks ?? [];
+  if (hook === undefined) throw new Error("PostToolUse の hook がありません");
+  return hook({ tool_name: toolName, tool_input: toolInput }, "t-1", { signal: new AbortController().signal });
+}
+
+/** webapp-review と banto の決まりの skill を呼び、決まりの skill が成功してから結果を返す */
 function reviewsWithBantoRules(result: Record<string, unknown>): Script {
   return async function* (options) {
-    yield INIT;
+    yield BANTO_INIT;
     await preToolUse(options, "Skill", SKILL);
     await preToolUse(options, "Skill", BANTO_SKILL);
+    await postToolUse(options, "Skill", BANTO_SKILL);
     yield { type: "result", subtype: "success", is_error: false, result: "", ...result };
   };
 }
@@ -622,7 +632,11 @@ describe("banto の決まりのレビュー（ADR-0030）", () => {
   });
 
   it("banto の PR で、決まりの skill を呼ばずに終わったら、webapp-review を通っていても失敗にする", async () => {
-    const { review } = runner(reviews({ structured_output: CLEAN }));
+    const { review } = runner(async function* (options) {
+      yield BANTO_INIT;
+      await preToolUse(options, "Skill", SKILL);
+      yield { type: "result", subtype: "success", is_error: false, result: "", structured_output: CLEAN };
+    });
 
     const outcome = await review(BANTO_PR, () => {});
 
@@ -631,8 +645,9 @@ describe("banto の決まりのレビュー（ADR-0030）", () => {
 
   it("banto の PR で、決まりの skill だけを呼んで webapp-review を呼ばなければ失敗にする", async () => {
     const { review } = runner(async function* (options) {
-      yield INIT;
+      yield BANTO_INIT;
       await preToolUse(options, "Skill", BANTO_SKILL);
+      await postToolUse(options, "Skill", BANTO_SKILL);
       yield { type: "result", subtype: "success", is_error: false, result: "", structured_output: CLEAN };
     });
 
@@ -672,7 +687,7 @@ describe("banto の決まりのレビュー（ADR-0030）", () => {
   it("banto の PR でも、期限までに終わらなければ失敗にする", async () => {
     const { review } = runner(
       async function* (options) {
-        yield INIT;
+        yield BANTO_INIT;
         await preToolUse(options, "Skill", SKILL);
         await new Promise(() => {});
       },
@@ -680,6 +695,62 @@ describe("banto の決まりのレビュー（ADR-0030）", () => {
     );
 
     expect(await review(BANTO_PR, () => {})).toMatchObject({ ok: false, reason: "timeout" });
+  });
+
+  it("banto の PR で、レビュー役の読み込んだ skill の一覧に決まりの skill が無ければ、すぐ止めて banto-rules-missing にする", async () => {
+    let continued = false;
+    let aborted = false;
+    const { review } = runner(async function* (options) {
+      options.abortController.signal.addEventListener("abort", () => {
+        aborted = true;
+      });
+      yield { ...INIT, skills: ["yutaura-toolkit:webapp-review"] };
+      continued = true;
+      yield* reviewsWithBantoRules({ structured_output: CLEAN })(options, "");
+    });
+
+    const outcome = await review(BANTO_PR, () => {});
+
+    expect(outcome).toMatchObject({ ok: false, reason: "banto-rules-missing", error: expect.stringContaining("banto:banto-review"), files: MATERIALS.files });
+    expect(continued).toBe(false);
+    expect(aborted).toBe(true);
+  });
+
+  it("banto の PR で、最初のメッセージに skill の一覧が無くても、banto-rules-missing にする", async () => {
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      yield* reviewsWithBantoRules({ structured_output: CLEAN })(options, "");
+    });
+
+    expect(await review(BANTO_PR, () => {})).toMatchObject({ ok: false, reason: "banto-rules-missing" });
+  });
+
+  it("banto 以外の PR では、読み込んだ skill の一覧を確かめない", async () => {
+    const { review } = runner(reviews({ structured_output: CLEAN }));
+
+    expect((await review(PR, () => {})).ok).toBe(true);
+  });
+
+  it("banto の PR で、決まりの skill の呼び出しが成功で終わらなければ（PreToolUse だけで PostToolUse が来なければ）、呼んだものと数えずに失敗にする", async () => {
+    const { review } = runner(async function* (options) {
+      yield BANTO_INIT;
+      await preToolUse(options, "Skill", SKILL);
+      await preToolUse(options, "Skill", BANTO_SKILL);
+      yield { type: "result", subtype: "success", is_error: false, result: "", structured_output: CLEAN };
+    });
+
+    expect(await review(BANTO_PR, () => {})).toMatchObject({ ok: false, reason: "skill-not-used", error: expect.stringContaining("banto-review") });
+  });
+
+  it("banto 以外の PR で、決まりの skill の名前の PostToolUse が来ても、呼んだものと数えない（渡していないため）", async () => {
+    let decision: unknown;
+    const { review } = runner(async function* (options, prompt) {
+      decision = await postToolUse(options, "Skill", BANTO_SKILL);
+      yield* reviews({ structured_output: CLEAN })(options, prompt);
+    });
+
+    expect((await review(PR, () => {})).ok).toBe(true);
+    expect(decision).toEqual({});
   });
 });
 

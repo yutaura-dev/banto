@@ -53,7 +53,9 @@ banto 自身の PR は、チーフがレビューを見てマージしてよい�
 ### 失敗の扱い
 
 - 起動のときに skill を読めなかった（無い・空）ら、banto の PR のレビューはレビュー役を起こさずに `failed`（理由のコード `banto-rules-missing`）にする。webapp-review だけで通さない。起動そのものは止めない。ほかの PR のレビューとチーフ・担当は動かし続けるため
-- レビュー役が banto の決まりの skill を呼ばずに終わったら、webapp-review を呼んでいても `failed`（`skill-not-used`）にする
+- レビュー役の最初のメッセージ（system/init）の、読み込んだ skill の一覧に `banto:banto-review` が無ければ、すぐ止めて `failed`（`banto-rules-missing`）にする。banto が作った plugin を Claude Code が読み込めなかったときに、webapp-review だけの見立てで進めないため
+- レビュー役が banto の決まりの skill を呼ばずに終わったら、webapp-review を呼んでいても `failed`（`skill-not-used`）にする。呼んだかは PreToolUse ではなく PostToolUse で数える。PostToolUse は呼び出しが成功したときだけ来るので、読み込めていない skill を呼んで入力の検査で失敗した呼び出しを、呼んだものと数えないため
+- 同梱の Claude Code が 2 つ目の plugin を読み込み、skill の中身がモデルへの要求に届くことは、偽の Messages API につないだ統合テスト（`test/worker/banto-review-plugin.sdk.test.ts`）で確かめる。外の API を使わないので、デプロイの検査でも回る
 - 期限切れ・中断・結果を読めないときは、今までどおり `failed` にする。`failed` は必ず主人への相談になる（ADR-0026）
 
 ## Consequences

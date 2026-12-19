@@ -67,4 +67,13 @@ describe("loadBantoReviewSkill", () => {
     expect(skill).toContain("agents/");
     expect(skill).toContain("人格の文の自動レビュー");
   });
+
+  it("このリポジトリの決まりの skill は、担当の書ける範囲（決まり 2）と人格の決まり（決まり 7）の両方で、担当や PR が state の人格の置き場に書けるようにする変更を挙げる", async () => {
+    const skill = await loadBantoReviewSkill(join(import.meta.dir, "..", ".."));
+    const section = (heading: string) => skill.split(/^### /m).find((part) => part.startsWith(heading)) ?? "";
+
+    expect(section("2.")).toMatch(/人格の置き場（`agents\/`）/);
+    expect(section("7.")).toMatch(/担当や PR が.*人格ファイル/);
+  });
 });
+
