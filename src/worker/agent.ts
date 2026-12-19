@@ -12,7 +12,6 @@ import { workerEnv } from "./env";
 import type { BashSandboxSettings } from "./bash-sandbox";
 import { workerPermissionSettings, type SessionSettings, type WorkerFileAccessOptions } from "./file-access";
 import type { WorkerRun } from "./plan";
-import { WORKER_INSTRUCTIONS } from "./instructions";
 import { withPersona, type Persona } from "../persona";
 import { ProgressTracker, type WorkerEvent } from "./progress";
 import { turnMessage, WORKER_TURN_ENVIRONMENT, type WorkerTurn } from "./turn";
@@ -83,6 +82,11 @@ export type AgentRunnerOptions = {
   fileAccess: WorkerFileAccessOptions;
   /** run ごとに作る理由: env_keys のように、その run の worktree に範囲を絞る道具があるため */
   tools: (run: WorkerRun) => WorkerTools;
+  /**
+   * 担当の役割の文と、定義が外す道具（ADR-0037）。リポジトリの agents/developer/ の定義から組み立てる。
+   * 背景の仕事の道具（BACKGROUND_TOOLS）は、定義に関係なくいつも外す
+   */
+  role: { instructions: string; disallowedTools: readonly string[] };
   /**
    * Bash の sandbox を使うとき、その run のための設定を組み立てる（ADR-0021）。
    * run ごとにする理由: 隠す .env*.local を、run を始めるときの worktree と checkout から探すため
@@ -161,13 +165,13 @@ function leftBackgroundTasks(tasks: number): string {
 }
 
 // 読めなくても run を止めない理由: 人格は口調だけの補いで、役割の文があれば担当は決まりどおりに動けるため
-async function workerInstructions(persona: (() => Promise<Persona>) | undefined, log: (fields: Record<string, unknown>) => void): Promise<string> {
-  if (persona === undefined) return WORKER_INSTRUCTIONS;
+async function instructionsWithPersona(instructions: string, persona: (() => Promise<Persona>) | undefined, log: (fields: Record<string, unknown>) => void): Promise<string> {
+  if (persona === undefined) return instructions;
   try {
-    return withPersona(WORKER_INSTRUCTIONS, await persona());
+    return withPersona(instructions, await persona());
   } catch (error) {
     log({ event: "persona-unavailable", error: error instanceof Error ? error.message : String(error) });
-    return WORKER_INSTRUCTIONS;
+    return instructions;
   }
 }
 
@@ -175,6 +179,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
   // 後ろに置く理由: banto の環境や主人のシェルの値で打ち消されないようにするため
   const env = { ...workerEnv(options.env), ...NO_BACKGROUND_ENV };
   const log = options.log ?? ((fields: Record<string, unknown>) => console.warn("worker run", fields));
+  const disallowedTools = [...new Set([...BACKGROUND_TOOLS, ...options.role.disallowedTools])];
   const settings = { ...workerPermissionSettings({ ...options.fileAccess, bashSandboxed: options.sandbox !== undefined }), ...WORKER_AUTO_MODE };
 
   return async (run: WorkerRun, turn: WorkerTurn, hooks: RunHooks): Promise<WorkerOutcome> => {
@@ -185,7 +190,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
       // sandbox なしで続けない理由: 主人が sandbox を有効にしたのに、黙って Bash の守りを外すことになるため
       return { ok: false, error: `Bash の sandbox の設定を組み立てられませんでした: ${error instanceof Error ? error.message : String(error)}` };
     }
-    const instructions = await workerInstructions(options.persona, log);
+    const instructions = await instructionsWithPersona(options.role.instructions, options.persona, log);
     // CLI を起こす前に断る理由: 枠を待つあいだに止め始めた run を動かすと、すぐ中断するだけの claude を起こして停止を延ばすため
     if (hooks.stopSignal.aborted) return { ok: false, error: STOPPED_BEFORE_START };
     const abortController = new AbortController();
@@ -201,7 +206,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
         settingSources: ["user", "project"],
         settings: sandbox === undefined ? settings : { ...settings, sandbox },
         ...options.tools(run),
-        disallowedTools: BACKGROUND_TOOLS,
+        disallowedTools,
         ...(run.kind === "start" ? { sessionId: run.sessionId } : { resume: run.sessionId }),
         ...(options.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: options.claudeExecutable }),
         // 記録を使い回さない理由: 記録すると、この注意を足す前に始まったスレッドを続けたとき、注意が届かないため

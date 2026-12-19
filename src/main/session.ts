@@ -24,6 +24,7 @@ export type MainQueryOptions = {
   pathToClaudeCodeExecutable?: string;
   mcpServers: Record<string, unknown>;
   allowedTools: string[];
+  disallowedTools?: string[];
   systemPrompt: { type: "preset"; preset: "claude_code"; append: string; snapshot: false };
   abortController: AbortController;
   canUseTool: (toolName: string, input: Record<string, unknown>, options: { signal: AbortSignal }) => Promise<PermissionDecision>;
@@ -45,6 +46,8 @@ export type MainSessionDeps = {
   mcpServers: Record<string, unknown>;
   /** 主人に尋ねずに使わせる道具。会話の場への返事など、banto が渡す道具に限る。 */
   allowedTools: string[];
+  /** 使わせない道具。チーフの定義の tools.disallow（ADR-0037）。空なら SDK に渡さない */
+  disallowedTools?: readonly string[];
   appendSystemPrompt: string;
   askApproval: (request: ApprovalRequest, signal: AbortSignal, threadId: string | undefined) => Promise<ApprovalOutcome>;
   claudeExecutable?: string;
@@ -155,6 +158,7 @@ export class MainSession {
       ...(this.deps.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: this.deps.claudeExecutable }),
       mcpServers: this.deps.mcpServers,
       allowedTools: this.deps.allowedTools,
+      ...(this.deps.disallowedTools === undefined || this.deps.disallowedTools.length === 0 ? {} : { disallowedTools: [...this.deps.disallowedTools] }),
       // 記録を使い回さない理由: 既定では最初の会話のときの役割の文が compaction まで使われ続け、番頭の役割を直しても長いセッションに届かないため
       systemPrompt: { type: "preset", preset: "claude_code", append: this.deps.appendSystemPrompt, snapshot: false },
       abortController,

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { formatDeployReport, type DeployOutcome } from "../../src/main/deploy-report";
-import { MAIN_INSTRUCTIONS } from "../../src/main/instructions";
+import { MAIN_INSTRUCTIONS } from "../support/agent-definitions";
 import { MAX_CONTINUES } from "../../src/worker/router";
 import { MAIN_IMAGES_DIR_NAME } from "../../src/main/images";
 import { formatNixosSwitchReport, type NixosSwitchOutcome } from "../../src/main/nixos-switch-watcher";

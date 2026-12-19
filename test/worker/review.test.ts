@@ -221,6 +221,10 @@ describe("isSensitivePath", () => {
     "review-skills/banto-review/SKILL.md",
     "review-skills/other/x.md",
     "src/worker/banto-review.ts",
+    // agent の定義（役割の文と権限の欄）と、その読み込み（ADR-0037）
+    "agents/chief/agent.md",
+    "agents/developer/instructions.md",
+    "src/agent-definition.ts",
   ])("機微なパスとみなす: %s", (path) => {
     expect(isSensitivePath(path)).toBe(true);
   });

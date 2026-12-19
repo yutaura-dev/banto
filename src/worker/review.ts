@@ -119,6 +119,10 @@ export const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
   /^src\/(?:.+\/)?[^/]*(?:sandbox|permission|guard|hook|approval)[^/]*$/i,
   // 役割の文
   /^src\/(?:main|worker)\/instructions\.ts$/,
+  // agent の定義（役割の文と権限の欄）と、その読み込み（ADR-0037）。
+  // 役割の文と道具の並びが src/*/instructions.ts と src/app.ts から移っても、変える PR で今と同じく主人に相談するため
+  /^agents\//,
+  /^src\/agent-definition\.ts$/,
   // デプロイと監督役
   /^src\/main\/(?:deploy[^/]*|supervisor|nixos-switch[^/]*|redact)\.ts$/,
   /^src\/process-guard\.ts$/,

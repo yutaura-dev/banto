@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { loadDefaultPersonas, type Persona } from "../src/persona";
+import { type Persona } from "../src/persona";
+import { DEFAULT_PERSONAS } from "./support/agent-definitions";
 import { createPersonaReviewer, screenPersona, type PersonaReviewQuery, type PersonaReviewQueryOptions } from "../src/persona-review";
 
 const PERSONA: Persona = { name: "王翦", iconEmoji: ":banto-ousen:", character: "落ち着いていて、慎重に話す。" };
@@ -21,7 +22,7 @@ const okResult = { type: "result", subtype: "success", is_error: false, structur
 
 describe("screenPersona", () => {
   it("リポジトリの既定の人格は通す（主人が写して手直しする元にするため）", async () => {
-    const defaults = await loadDefaultPersonas();
+    const defaults = DEFAULT_PERSONAS;
 
     expect(screenPersona(defaults.chief)).toBeUndefined();
     expect(screenPersona(defaults.developer)).toBeUndefined();

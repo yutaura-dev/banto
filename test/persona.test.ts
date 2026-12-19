@@ -3,7 +3,6 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  loadDefaultPersonas,
   parsePersonaFile,
   personaChangeNotice,
   PersonaFiles,
@@ -845,17 +844,6 @@ describe("personaRejectNotice", () => {
     expect(text).toContain("invisible-char");
     expect(text).toContain("6 行目 4 文字目");
     expect(text).toContain("U+FE0F");
-  });
-});
-
-describe("loadDefaultPersonas", () => {
-  it("リポジトリに入れた既定（王翦と蒙恬）を読む", async () => {
-    const defaults = await loadDefaultPersonas();
-
-    expect(defaults.chief).toMatchObject({ name: "王翦", iconEmoji: ":banto-ousen:" });
-    expect(defaults.developer).toMatchObject({ name: "蒙恬", iconEmoji: ":banto-moten:" });
-    expect(defaults.chief.character.length).toBeGreaterThan(0);
-    expect(defaults.developer.character.length).toBeGreaterThan(0);
   });
 });
 

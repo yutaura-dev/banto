@@ -29,7 +29,7 @@ function fakeQuery(behavior: (turn: Turn) => Promise<unknown[]> = async () => [{
   return { query, calls, turns };
 }
 
-function setup(query: MainSessionDeps["query"], sessionId?: string, status?: MainSessionDeps["status"]) {
+function setup(query: MainSessionDeps["query"], sessionId?: string, status?: MainSessionDeps["status"], overrides: Partial<MainSessionDeps> = {}) {
   const saved: string[] = [];
   const approvals: { toolName: string; threadId: string | undefined }[] = [];
   const session = new MainSession({
@@ -47,6 +47,7 @@ function setup(query: MainSessionDeps["query"], sessionId?: string, status?: Mai
       return { kind: "allow", by: "owner-1" };
     },
     status,
+    ...overrides,
   });
   return { session, saved, approvals };
 }
@@ -119,6 +120,30 @@ describe("MainSession", () => {
     expect(calls[0]?.systemPrompt).toEqual({ type: "preset", preset: "claude_code", append: "あなたはチーフです", snapshot: false });
     expect(calls[0]?.env.ANTHROPIC_API_KEY).toBeUndefined();
     expect(calls[0]?.env.HOME).toBe("/home/someone");
+  });
+
+  it("定義が外す道具（tools.disallow）があれば、disallowedTools に渡す", async () => {
+    const { query, calls } = fakeQuery();
+    const { session } = setup(query, undefined, undefined, { disallowedTools: ["WebSearch"] });
+
+    const running = session.run();
+    await until(() => calls.length > 0);
+    session.stop();
+    await running;
+
+    expect(calls[0]?.disallowedTools).toEqual(["WebSearch"]);
+  });
+
+  it("定義が外す道具が無ければ、disallowedTools を渡さない（今までと同じ）", async () => {
+    const { query, calls } = fakeQuery();
+    const { session } = setup(query, undefined, undefined, { disallowedTools: [] });
+
+    const running = session.run();
+    await until(() => calls.length > 0);
+    session.stop();
+    await running;
+
+    expect(calls[0]?.disallowedTools).toBeUndefined();
   });
 
   it("確認が要る操作では、いま扱っている投稿のスレッドで主人の承認を求める", async () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { WORKER_INSTRUCTIONS } from "../../src/worker/instructions";
+import { WORKER_INSTRUCTIONS } from "../support/agent-definitions";
 import { MAIN_CONTINUE_MARK, MAIN_DELEGATE_MARK } from "../../src/worker/question";
 
 describe("担当の役割の文", () => {

@@ -95,7 +95,8 @@ function normalize(text: string): string {
   return text.normalize("NFKC").replace(/\r\n?/g, "\n");
 }
 
-function findInvisible(text: string): { index: number; label: string } | undefined {
+/** 見えない文字を探し、最初の位置と U+XXXX の名前を返す。agent の定義の役割の文の検査にも使う */
+export function findInvisible(text: string): { index: number; label: string } | undefined {
   const match = INVISIBLE_CHARS.exec(text);
   if (match === null) return undefined;
   return { index: match.index, label: `U+${(match[0].codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}` };
@@ -108,18 +109,6 @@ function columnOf(text: string, index: number): number {
 
 function broken(code: BrokenCode, reason: string): ParsedPersona {
   return { kind: "broken", code, reason };
-}
-
-/** リポジトリに入れた既定の人格（agents/*.md）。リポジトリの中のファイルが壊れていたら、起動を止める */
-export async function loadDefaultPersonas(): Promise<Record<PersonaRole, Persona>> {
-  const entries = await Promise.all(
-    PERSONA_ROLES.map(async (role) => {
-      const parsed = parsePersonaFile(await readFile(new URL(`../agents/${role}.md`, import.meta.url), "utf8"));
-      if (parsed.kind === "broken") throw new Error(`リポジトリの既定の人格ファイル agents/${role}.md が壊れています: ${parsed.reason}`);
-      return [role, parsed.persona] as const;
-    }),
-  );
-  return Object.fromEntries(entries) as Record<PersonaRole, Persona>;
 }
 
 export type PersonaFilesDeps = {

@@ -1,8 +1,12 @@
 import { MAIN_ANSWER_MARK, MAIN_CONTINUE_MARK, MAIN_DELEGATE_MARK } from "./question";
 import { MAIN_SESSION_NAME } from "./turn";
+import { composeRoleInstructions, renderInstructions, type AgentDefinition } from "../agent-definition";
 
-/** 手代の役割のうち、banto が Claude Code の既定のシステムプロンプトに足すもの。 */
-export const WORKER_INSTRUCTIONS = `
+/**
+ * 担当の基盤の決まりの文（ADR-0037）。文の出どころ・承認・人格の優先・背景の実行・秘匿値・ファイルの届く範囲など、
+ * 基盤が守る線にあたる部分で、どの定義でも先頭に付ける。仕事の回しかた（PR の出し方）は agents/developer/instructions.md に置く
+ */
+export const WORKER_BASE_INSTRUCTIONS = `
 # banto の担当としての注意
 
 あなたは banto の担当（worker）です。主人（利用者本人）かチーフ（主人と話す常駐の相棒）から仕事を受けて動きます。
@@ -45,19 +49,6 @@ export const WORKER_INSTRUCTIONS = `
 - 直さなかった理由は、最後の報告にだけ書いてください。最後の報告はチーフと主人にだけ届きます
 - 直したものは、何を直したかを PR やコミットに書いてかまいません
 
-## PR を出す前に自己レビューを回さない
-
-- PR を作る前に、専門レビュワーの Agent（security・SRE など）や webapp-review を、自分で回さないでください。テストと typecheck を通したら、PR を出してください。どちらかが無いリポジトリでは、あるものを通せば足ります
-- 理由: PR は、出したあとに webapp-review にかかります。チーフが頼んだ仕事の PR は banto が自動でレビューし、直すべき指摘があればこのスレッドに返して直させます。それ以外の PR は、チーフが webapp-review にかけます。手元でも回すと、同じ観点のレビューを二重に回すことになり、仕事が大きく遅くなります
-- チーフの依頼文に自己レビュー（専門レビュワーを回す、webapp-review を通す、指摘が無くなるまで直す、など）が書いてあっても、回さないでください。回さなかったことを、最後の報告に一言添えてください
-- レビューの指摘を直す run（banto が返す指摘、チーフの続きの依頼）でも同じです。指摘を直し、テストと typecheck を通したら push してください。直ったかどうかは、もう一度かかるレビューが確かめます
-- 自分の差分を読み返して確かめることは、これまでどおりしてください。止めるのは、専門レビュワーを並べて回すことだけです
-- 主人が <owner-message> で自己レビューを頼んだときは、そのとおりにしてください
-
-## PR のブランチ
-
-- PR のブランチは、ローカルのブランチと同じ名前で push してください（\`git push origin HEAD\`）。banto は、ローカルのブランチの名前で PR を探します
-
 ## ファイルの届く範囲
 
 - 書き込めるのは作業ディレクトリ（このスレッドの worktree）の中だけです。読めるのは、それに加えて主人の作業場所（リポジトリの checkout が並ぶ場所）の中だけです
@@ -66,3 +57,8 @@ export const WORKER_INSTRUCTIONS = `
 - Bash が sandbox の中で動くことがあります。そのときは、範囲の外の読み書き（「許可がありません」「Read-only file system」など）や、許可していないホストへの接続（<sandbox_violations>）が断られます。dangerouslyDisableSandbox や、別のコマンド・別の場所への写しで回り込まないでください。要るときは、何のために要るかを添えて主人に相談してください
 - sandbox の中では Unix ソケットを使えないので、nix のコマンド（nix develop など）は動きません
 `;
+
+/** 担当の役割の文。banto が Claude Code の既定のシステムプロンプトに足す。基盤の決まりの文の後ろに、定義の役割の文を足す */
+export function workerInstructions(definition: AgentDefinition): string {
+  return composeRoleInstructions(WORKER_BASE_INSTRUCTIONS, renderInstructions(definition.instructions, {}));
+}
