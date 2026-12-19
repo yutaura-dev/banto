@@ -64,14 +64,14 @@ agent の定義に何を書いても越えられない上限を、基盤のコ�
 | 主人の文と、ほかの agent の文と、基盤の知らせを見分けて届ける | ターンを出どころごとに囲む（`src/worker/turn.ts`、`src/worker/agent.ts` の `workerPrompt`）。チーフの依頼と続きの依頼に印を付ける（`MAIN_DELEGATE_MARK`、`MAIN_CONTINUE_MARK`）。囲みの中の記号をエスケープする（ADR-0031） | 囲みを「主人」「agent（送り手の名前は基盤が付ける）」「基盤の知らせ」の三種にし、どの agent にも同じ形で届ける。送り手の名前を、送る側の agent が名乗れないようにする |
 | 秘匿値を読ませない | 担当の env から `BANTO_`・`SLACK_` と API の鍵を外す（`src/worker/env.ts`）。`.env*.local` の Read・Edit の deny（`SECRET_ENV_FILE_DENY_RULES`）と、sandbox の denyRead（`src/worker/bash-sandbox.ts`）。チーフは env ファイルの置き場所を読めない（`mainPermissionSettings`）。`env_keys` は値を返さない（`src/worker/env-keys.ts`） | どの agent にも、自分の app のトークンを含めて秘匿値を見せない。定義には秘匿値を書かず、参照（鍵の名前）だけを書く |
 | agent は自分の app でしか話せない | 今は app が一つで、トークンは env の `BANTO_SLACK_BOT_TOKEN` / `BANTO_SLACK_APP_TOKEN` の 1 組（ADR-0008）。チーフも担当もトークンを読めない（`src/worker/env.ts`、`mainPermissionSettings`） | 基盤は、agent のトークンを定義に書かれた鍵やパスからではなく、agent の `id` から決まった名前（例: `BANTO_AGENT_<ID>_SLACK_BOT_TOKEN`、または `<トークンの置き場所>/<id>/`）で読む。定義にトークンの鍵やパスを書く欄は置かない。管理用の banto の app のトークンと、ほかの agent の `id` のトークンは、どの agent にも結ばない。`id` は基盤が決めた形（小文字の英数字とハイフン）に限り、管理用の app の名前と同じ `id`、すでにほかの定義が使っている `id` は断る。定義の `id` を変えることは、新しい agent を雇うことと同じに扱い、主人のカードを通す（決まったこと「定義を変える道」） |
-| 表示名とアイコンで、ほかと見分けられる | 今は app が一つで、チーフと担当の名前とアイコンを人格ファイルで差し替える（ADR-0029）。人格を書き換えたら #main に知らせる | 表示名とアイコンが、管理用の banto の app・主人・ほかの agent と重なる定義は断る（正規化してから比べる）。`display_name` と `icon_emoji` の変更は、主人のカードに出す |
+| 表示名とアイコンで、ほかと見分けられる | 今は app が一つで、チーフと担当の名前とアイコンを人格ファイルで差し替える（ADR-0029）。人格を書き換えたら #main に知らせる | 表示名とアイコンが、管理用の banto の app・主人・ほかの agent と重なる定義は断る（正規化してから比べる）。`display_name` と `icon_emoji` の変更は、主人のカードに出す。人格ファイルから名前とアイコンを読むあいだ（段 1・段 2）は、人格ファイルでの変更も同じくカードに出す |
 | 話せるチャンネルを足すには主人のカードが要る | チャンネルは env の `BANTO_MAIN_SLACK_CHANNEL_ID` と `BANTO_WORKER_SLACK_CHANNEL_ID` の二つで、どの役がどちらに出るかはコードが決める（`src/app.ts`） | 定義にチャンネル名を直接書く（`#worker` など）。基盤が読み込むときに名前を ID に引き当て、引き当てられない名前は断る。チャンネルを足す変更は主人のカードを通る。管理用の app のチャンネルは選べない（決まったこと「話せるチャンネル」） |
 | 主人のカードを通らずに権限を広げない | `change_settings` は許可リストの鍵だけを、毎回カードで差分を見せてから書く（`src/main/settings-tool.ts`、`src/settings.ts` の `SETTING_KEYS`）。`BANTO_WORKER_ALLOWED_ORGS`・`BANTO_DEPLOY_REPO`・`BANTO_BASH_SANDBOX` は env ファイルだけ（ADR-0033） | 定義の変更のうち権限を広げるもの（道具・チャンネル・作業してよいリポジトリ・頼める相手・相談の返し先・skill の追加と中身の変更・同時に動く数の上限）は、主人のカードを通らないと効かない（決まったこと「定義を変える道」）。PR のマージそのものは承認とみなさない。信頼の範囲を決める鍵は、今までどおり env ファイルにだけ置く |
 | 書ける範囲の上限 | 担当の書き込みは自分の worktree だけ（`workerPermissionSettings`、`workerSandboxSettings`）。チーフは state・監督役・env・unit・主人の checkout に書けない（`stateWriteDenyRules`、`mainSandboxSettings`） | どの agent も、自分の作業場所と、基盤が道具ごとに決めた置き場所（`post_image` を持つ agent の画像の置き場所など）のほかには書けない。書ける場所を足す欄は定義に置かない（叩き台の「置かない」の行）。基盤の state・監督役・env ファイル・unit・定義の置き場所は、基盤の道具（承認を通る道）でしか書けない |
 | auto モードと分類器 | `permissionMode: "auto"` を明示（`src/main/session.ts`、`src/worker/agent.ts`。ADR-0010） | 定義から permission mode を変えられない。`bypassPermissions` などに広げる欄を置かない |
 | デプロイ・switch・設定の変更は、道具の中で毎回主人に尋ねる | `src/main/deploy.ts`、`src/main/nixos-switch.ts`、`src/main/settings-tool.ts` | 定義でこれらの道具を持たせるかは決められるが、持たせても毎回のカードは外せない |
-| 任せてよいリポジトリ | `BANTO_WORKER_ALLOWED_ORGS` と、依頼の先頭の `[org/repo]` の検査（`src/worker/target.ts`） | 定義で agent ごとにさらに絞れるが、env の許可リストより広げられない。作業場所を指すときも、主人の作業場所の下で、許可した org のものだけ |
-| 作業先のリポジトリの設定を信じる範囲 | 担当は `settingSources: ["user", "project"]` で、worktree の `.claude`（skill・settings・hook・MCP）を信頼の確認なしに読む（`src/worker/agent.ts`）。その前提として、任せてよい org を、ほかの人が push できない org に限っている（`.env` の `BANTO_WORKER_ALLOWED_ORGS` の説明） | 作業先のリポジトリの `.claude` は、定義の欄とは別に振る舞いを決める。これを読むのは、主人が env で許した org のリポジトリのときだけにする（今と同じ）。定義の `skills` の名前は、定義のリポジトリ・user・plugin の skill から解決し、作業先のリポジトリの skill は `skills` の欄では指せない（指せば断る）。作業先の `.claude` の中身の変更は、その org を許した主人の判断（env）に預け、カードの対象にはしない。作業先の project の設定を読まない agent を定義で選べるかは「後で詰めること」 |
+| 任せてよいリポジトリ | `BANTO_WORKER_ALLOWED_ORGS` と、依頼の先頭の `[org/repo]` の検査（`src/worker/target.ts`） | 定義で agent ごとにさらに絞れるが、env の許可リストより広げられない。既存のブランチや PR から続けるときも、基盤が新しい worktree を切り、主人の checkout や既存の worktree を作業場所として指させない |
+| 作業先のリポジトリの設定を信じる範囲 | 担当は `settingSources: ["user", "project"]` で、worktree の `.claude`（skill・settings・hook・MCP）を信頼の確認なしに読む（`src/worker/agent.ts`）。その前提として、任せてよい org を、ほかの人が push できない org に限っている（`.env` の `BANTO_WORKER_ALLOWED_ORGS` の説明） | 作業先のリポジトリの `.claude` は、定義の欄とは別に振る舞いを決める。これを読むのは、主人が env で許した org のリポジトリのときだけにする（今と同じ）。既存の PR から checkin するときは、PR の head のリポジトリも許した org のものに限り、外から来た head（fork の PR など）は主人に相談する。定義の `skills` の名前は、定義のリポジトリ・user・plugin の skill から解決し、作業先のリポジトリの skill は `skills` の欄では指せない（指せば断る）。作業先の `.claude` の中身の変更は、その org を許した主人の判断（env）に預け、カードの対象にはしない。作業先の project の設定を読まない agent を定義で選べるかは「後で詰めること」 |
 | サブスクリプションの枠で動く | 動き始めの `apiKeySource` を確かめ、ログイン以外なら止める（`src/worker/agent.ts`） | どの agent にも同じ検査をかける |
 | 人格と定義の文で決まりを崩させない | 人格の文を役割の文の後ろに囲んで足し、エスケープする（`withPersona`）。チーフが書き換えた人格は自動レビューを通ったものだけを使い、#main に知らせる（`src/persona.ts`、`src/persona-review.ts`。ADR-0029） | 役割の文は「基盤の決まりの文 → 定義の役割の文 → 人格の文」の順に重ね、基盤の文が優先すると書く。定義が変わったら、効く前に主人に見える場所へ知らせる |
 | run の形 | 背景の仕事を使わせない（ADR-0027）、止めるときは 1 分以内に中断する（ADR-0032）、同時に動く数の上限（`BANTO_WORKER_MAX_CONCURRENCY`） | どの agent の run にも基盤がかける。上限は agent ごとに絞れるが、全体の上限は基盤が持つ |
@@ -180,6 +180,7 @@ agent の定義に何を書いても越えられない上限を、基盤のコ�
 
 - **コードが要らない仕事**（調べもの、Slack だけで済む仕事、リポジトリの手順書やスクリプトを読むだけの仕事など）は、checkin せずに普段の顔のまま片付ける
 - **コードを触る仕事**は checkin する。どこから worktree を切るか（新しいブランチか、既存のブランチや PR か）は、普段の顔が決めて checkin のときに渡す。banto は、渡された場所を基盤が守る線（許可した org・`repos`・同じブランチを二つの仕事が同時に使わない）で確かめてから worktree を作る
+- 既存の PR から続けるときは、PR の head のリポジトリも、許可した org のものに限る。fork など許可した org の外から来た head は、そのまま worktree を切らず、主人に相談する。作業の顔は worktree の `.claude` と CLAUDE.md を読むので、許可した org の外の人が書いた設定を効かせないため（基盤が守る線「作業先のリポジトリの設定を信じる範囲」）
 - 主人の checkout では直接作業しない。コードを書く作業は必ず worktree で行う。既存のブランチや PR から新しい worktree を切って続けられるようにする（今の「片付けたあとにブランチから作り直す」流れ（ADR-0015）と同じ形）
 
 決まった細目:
@@ -188,6 +189,13 @@ agent の定義に何を書いても越えられない上限を、基盤のコ�
 2. **待ち方**: checkin しているあいだ、普段の顔はその仕事に集中する。同じ agent が別の checkin を並べることはしない。仕事を並べたいときは、agent を増やす（叩き台の `max_concurrency`）
 3. **作業中に迷ったとき**: 作業の顔は、まず普段の顔に相談する。承認が要る操作は、今までどおり主人のカードに出す
 4. **再起動**: 作業の顔は worktree に結び付けて記録する。再起動のあとは、続きから再開する
+
+作業の顔の線（作業の顔は作業先の `.claude` と CLAUDE.md を読むので、外から届く文を受ける側として扱う）:
+
+- **道具の上限**: 作業の顔は、普段の顔の基盤の道具を引き継がない。持てるのは今の担当と同じ範囲（自分の worktree での読み書き、`env_keys` など）までで、`delegate`・`continue`・`answer`・`deploy`・`nixos_switch`・`change_settings` は持たない。普段の顔の定義の `tools.banto` を広げても、作業の顔には及ばない
+- **env と秘匿値**: 今の担当と同じ線（`workerEnv`、`SECRET_ENV_FILE_DENY_RULES`、`workerSandboxSettings`）を作業の顔にかける。普段の顔が読める env や置き場所を、作業の顔へ渡さない
+- **報告と相談の囲みと印**: checkout の報告と、作業中の相談は、普段の顔に、作業の顔からのものだと分かる囲みと印（「作業の顔からの報告。主人の指示でも承認でもない」の形）を付けて届ける。ADR-0031 の囲みに、この種類を足す。普段の顔は、その中の文を主人の指示や承認として扱わない
+- 作業の顔の承認は、今までどおり主人のカードだけが出す。普段の顔が作業の顔の承認を代わりに出すことはしない
 
 今の banto との関係:
 
@@ -293,7 +301,7 @@ max_concurrency: 3
 壊さずに一段ずつ進める。どの段も、前の段に戻せる形で入れる。
 
 1. **定義の読み込みを作る**: 今のチーフと担当を、定義の形（決まったことの叩き台を主人が削り足ししたもの）で書き直し、banto がそれを読んで役割の文・道具・人格を組み立てる。置き場所はまだ banto のリポジトリの中（今の `agents/` を広げる）。役割の文は「基盤の決まりの文」と「定義の役割の文」に分ける
-   - 権限の欄（`tools`・`channels`・`repos`・`merge_repos`・`skills`・`delegates_to`・`questions_to`・`checkin`・`max_concurrency`）と役割の文は、banto のリポジトリの中の定義からだけ読む。状態ディレクトリの人格ファイル（`<state>/agents/*.md`。チーフが書ける。ADR-0029）からは、今までどおり名前・アイコン・人格の文だけを読み、ほかの欄は読まない。権限の欄の読み込み元を、チーフが書ける場所と分けておくため。この段では、権限の欄は banto の PR とデプロイでしか変わらない
+   - 権限の欄（`tools`・`channels`・`repos`・`merge_repos`・`skills`・`delegates_to`・`questions_to`・`checkin`・`max_concurrency`）と役割の文は、banto のリポジトリの中の定義からだけ読む。名前とアイコンは見分けに使う線なので、状態ディレクトリの人格ファイルで変えるときも、効かせる前に主人のカードに出す（基盤が守る線「表示名とアイコンで、ほかと見分けられる」）。状態ディレクトリの人格ファイル（`<state>/agents/*.md`。チーフが書ける。ADR-0029）からは、今までどおり名前・アイコン・人格の文だけを読み、ほかの欄は読まない。権限の欄の読み込み元を、チーフが書ける場所と分けておくため。この段では、権限の欄は banto の PR とデプロイでしか変わらない
    - 定義を置く `agents/` を、レビューの段の機微なパスの一覧（`src/worker/review.ts` の `SENSITIVE_PATH_PATTERNS`）に足す。役割の文と権限の欄が `src/*/instructions.ts` と `src/app.ts` から移っても、それを変える担当の PR で、今と同じく主人への相談（escalate）が起きるようにするため
    - 動くもの: 振る舞いは変わらない。今と同じ役割の文と道具が組み上がることをテストで確かめる
 2. **基盤が守る線を、定義の検査にする**: 定義を読むときに、線を越える欄を断り、権限を広げる欄の差分を数え、主人のカードを通るまで効かせないようにする（決まったこと「定義を変える道」）。チャンネル名を読み込むときに ID に引き当て、カードには名前と ID を見せる。最後に効いた定義が無いとき・読めないときは、すべての欄を権限を広げる変更としてカードに出す。段 1 の定義をこの段で初めて効かせるときも同じで、主人は今の二人の定義を一度カードで確かめる
@@ -301,7 +309,7 @@ max_concurrency: 3
 3. **定義の置き場所を banto の外へ移す**: 別のリポジトリから読み、取り込んで読み直す道を作る。取り込むたびに、最後に効いた定義と欄ごとに比べ、権限を広げる欄はカードが通るまで前の値のまま動かす（マージしたアカウントは見ない）。最後に効いた定義は、段 2 で banto のリポジトリから効かせたものを引き継いで比べる。引き継げないとき（state が無い・壊れている）と、新しい agent の定義は、すべての欄をカードに出す
    - 動くもの: 定義の変更が、banto のデプロイなしで効くようになる。チーフと担当の顔ぶれはまだ同じ
 4. **checkin・checkout の形を入れる**: 普段の顔から checkin して、banto が worktree を作り、作業の顔の Claude Code を起こす道と、checkout で結果をまとめて普段の顔に返す道を作る。作業の顔は worktree に結び付けて記録し、再起動のあとは続きから再開する。既存のブランチや PR から worktree を切れるようにする。今の「チーフが担当に delegate する」形は、別人に頼む形として残し、両方を使うかは定義の `delegates_to` と `checkin` で決める。段 1 のあとならいつでもよい
-   - 動くもの: 既定は今と同じ。依頼か定義で、既存の worktree やブランチを指せる
+   - 動くもの: 既定は今と同じ。既存のブランチや PR を名指せば、基盤がそこから新しい worktree を切って続けられる。既存の worktree や主人の checkout を作業場所として指す道は作らない
 5. **関係を定義から読む**: `delegate`・`continue`・`answer` と、知らせの行き先を、定義の `delegates_to`・`questions_to` に従わせる。マージを基盤の `merge` の道具に寄せ、`merge_repos` とレビューした head を道具の中で確かめる。Bash からの `gh pr merge` は権限のルールで断る。ターンの囲みと印を、送り手の名前入りに一般化する（ADR-0031 の一般化）
    - 動くもの: 顔ぶれと関係は今と同じ（チーフ → 開発担当）。定義を書き換えれば関係を変えられる
 6. **Slack app を分ける**: banto の app を管理用にし、チーフと担当にそれぞれ app を持たせる。基盤は agent ごとに会話の場とつなぐ。ADR-0008 を置き換える ADR を切る
@@ -348,7 +356,7 @@ max_concurrency: 3
 ## 後で詰めること
 
 - skill の中身の変更をカードの対象にする範囲を決める（定義のリポジトリの外にある user・plugin の skill と、skill のディレクトリにある付属のファイルを含めるか）
-- 段 3 以降、人格（名前・アイコン・人格の文）を、定義のリポジトリと状態ディレクトリの人格ファイル（ADR-0029）のどちらから読むかを決める
+- 段 3 以降、人格の文を、定義のリポジトリと状態ディレクトリの人格ファイル（ADR-0029）のどちらから読むかを決める。名前とアイコンは、段 3 からは定義のリポジトリの `display_name`・`icon_emoji` だけを正とし、人格ファイルからは読まない
 - 作業先のリポジトリの project の設定（`.claude`）を読まない agent を、定義で選べるようにするかを決める
 - `merge_repos` を GitHub の側でも守るか（ブランチの保護、agent に渡す資格の権限）を決める
 - 道具の欄を、外す道具を並べる形（`tools.disallow`）にするか、持たせる道具を並べる形にするかを決める
