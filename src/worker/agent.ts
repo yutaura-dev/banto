@@ -1,25 +1,25 @@
 import type { McpServerConfig } from "@anthropic-ai/claude-agent-sdk";
-import { denialMessage, type ApprovalOutcome } from "./approval";
 import { workerEnv } from "./env";
 import type { BashSandboxSettings } from "./bash-sandbox";
 import { workerPermissionSettings, type SessionSettings, type WorkerFileAccessOptions } from "./file-access";
 import type { WorkerRun } from "./plan";
 import { WORKER_INSTRUCTIONS } from "./instructions";
 import { ProgressTracker, type WorkerEvent } from "./progress";
-import { ASK_USER_QUESTION, parseQuestions, unansweredMessage, type QuestionOutcome, type QuestionRequest } from "./question";
+import { ASK_USER_QUESTION, OWNER_QUESTION_DENIAL, parseQuestions, unansweredMessage, type QuestionOutcome, type QuestionRequest } from "./question";
 
 export type ApprovalRequest = { id: string; toolName: string; input: Record<string, unknown> };
 
+export type PermissionDecision = { behavior: "allow"; updatedInput?: Record<string, unknown> } | { behavior: "deny"; message: string };
+
 export type RunHooks = {
   onEvent: (event: WorkerEvent) => void;
-  askApproval: (request: ApprovalRequest, signal: AbortSignal) => Promise<ApprovalOutcome>;
-  /** 相談を答える側に回す。回す先が無ければ undefined を返し、承認として尋ねる。 */
+  /** 主人の承認を求める。待たずに返し、許可が無ければカードを出して断る（ADR-0027） */
+  requestApproval: (toolName: string, input: Record<string, unknown>) => Promise<PermissionDecision>;
+  /** 相談を答える側に回す。回す先が無ければ undefined を返す。 */
   askQuestion: (request: QuestionRequest, signal: AbortSignal) => Promise<QuestionOutcome | undefined>;
 };
 
 export type WorkerOutcome = { ok: true; result: string } | { ok: false; error: string };
-
-type PermissionDecision = { behavior: "allow"; updatedInput?: Record<string, unknown> } | { behavior: "deny"; message: string };
 
 /** Agent SDK の query に渡す設定のうち、banto が使うもの。 */
 export type AgentQueryOptions = {
@@ -92,14 +92,13 @@ export function createAgentRunner(options: AgentRunnerOptions) {
         systemPrompt: { type: "preset", preset: "claude_code", append: WORKER_INSTRUCTIONS, snapshot: false },
         abortController,
         canUseTool: async (toolName, input, { signal }) => {
-          const questions = toolName === ASK_USER_QUESTION ? parseQuestions(input) : undefined;
-          if (questions !== undefined) {
-            const answer = await hooks.askQuestion({ id: crypto.randomUUID(), questions }, signal);
-            if (answer?.kind === "answered") return { behavior: "allow", updatedInput: { ...input, answers: answer.answers } };
-            if (answer !== undefined) return { behavior: "deny", message: unansweredMessage(answer) };
-          }
-          const outcome = await hooks.askApproval({ id: crypto.randomUUID(), toolName, input }, signal);
-          return outcome.kind === "allow" ? { behavior: "allow" } : { behavior: "deny", message: denialMessage(outcome) };
+          if (toolName !== ASK_USER_QUESTION) return hooks.requestApproval(toolName, input);
+          const questions = parseQuestions(input);
+          const answer = questions === undefined ? undefined : await hooks.askQuestion({ id: crypto.randomUUID(), questions }, signal);
+          if (answer?.kind === "answered") return { behavior: "allow", updatedInput: { ...input, answers: answer.answers } };
+          if (answer !== undefined) return { behavior: "deny", message: unansweredMessage(answer) };
+          // 承認のカードにしない理由: カードでは許可か拒否しか選べず答えを渡せないうえ、許可しても答えの無いまま呼び直すだけになるため（ADR-0027）
+          return { behavior: "deny", message: OWNER_QUESTION_DENIAL };
         },
       },
     });

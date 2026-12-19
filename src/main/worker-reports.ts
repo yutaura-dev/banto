@@ -54,14 +54,16 @@ export class DelegatedWorkers {
       if (origin !== "delegate") return;
       this.deps.push(report(threadId, "interrupted", INTERRUPTED_REPORT));
     },
-    finished: (threadId, outcome) => {
+    finished: (threadId, outcome, awaitingApproval) => {
       if (!this.delegated.has(threadId)) return;
-      this.deps.push(outcome.ok ? report(threadId, "done", outcome.result) : report(threadId, "failed", outcome.error));
+      if (!outcome.ok) return this.deps.push(report(threadId, "failed", outcome.error));
+      // done と分ける理由: 承認を待って run を終えただけの手代を、番頭が「終わった」と主人に伝えないため（ADR-0027）
+      this.deps.push(report(threadId, awaitingApproval ? "awaiting-approval" : "done", outcome.result));
     },
-    awaitingApproval: (threadId, request, cardUrl) => {
+    awaitingApproval: (threadId, toolName, cardUrl) => {
       if (!this.delegated.has(threadId)) return;
       const url = cardUrl === undefined ? "" : ` url="${escape(cardUrl)}"`;
-      this.deps.push(`<worker-approval-pending thread_id="${escape(threadId)}" tool="${escape(request.toolName)}"${url} />`);
+      this.deps.push(`<worker-approval-pending thread_id="${escape(threadId)}" tool="${escape(toolName)}"${url} />`);
     },
   };
 
@@ -145,7 +147,7 @@ export class DelegatedWorkers {
   }
 }
 
-function report(threadId: string, status: "done" | "failed" | "interrupted", body: string): string {
+function report(threadId: string, status: "done" | "awaiting-approval" | "failed" | "interrupted", body: string): string {
   return `<worker-report thread_id="${escape(threadId)}" status="${status}">\n${escape(body)}\n</worker-report>`;
 }
 

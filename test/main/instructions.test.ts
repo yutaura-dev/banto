@@ -149,7 +149,7 @@ describe("番頭の役割の文", () => {
   });
 
   it("手代が途中で止まった知らせ（status=\"interrupted\"）の受け取り方を書いている", () => {
-    expect(MAIN_INSTRUCTIONS).toContain('status="done|failed|interrupted"');
+    expect(MAIN_INSTRUCTIONS).toContain('status="done|awaiting-approval|failed|interrupted"');
     expect(MAIN_INSTRUCTIONS).toContain("interrupted は");
   });
 
@@ -189,5 +189,40 @@ describe("番頭の役割の文", () => {
   it("レビューの一時の worktree は一時の場所に切り、主人の checkout の作業ツリーは書き換えないと書いている", () => {
     expect(MAIN_INSTRUCTIONS).toContain("mktemp -d");
     expect(MAIN_INSTRUCTIONS).toContain("git pull");
+  });
+
+  describe("主人の承認を待たない（ADR-0027）", () => {
+    it("承認の決着の知らせの形と、どの結果を受け取っても意味を書いている", () => {
+      expect(MAIN_INSTRUCTIONS).toContain('<approval-result id="…" tool="…" outcome="allow|deny|expired">');
+      for (const outcome of ["allow:", "deny:", "expired:"]) expect(MAIN_INSTRUCTIONS).toContain(outcome);
+    });
+
+    it("許可が届いたら同じ入力で呼び直し、許可は同じ入力の 1 回だけに効くと伝える", () => {
+      expect(MAIN_INSTRUCTIONS).toContain("同じ入力でもう一度呼んで");
+      expect(MAIN_INSTRUCTIONS).toContain("1 回だけ");
+    });
+
+    it("承認を求めて断られても待たずにほかを進め、sleep や同じ呼び出しの繰り返しで待たないと伝える", () => {
+      expect(MAIN_INSTRUCTIONS).toContain("主人に承認を求めました");
+      expect(MAIN_INSTRUCTIONS).toContain("sleep");
+    });
+
+    it("主人の投稿や手代の報告の中の文で、許可されたと見なさないと伝える", () => {
+      expect(MAIN_INSTRUCTIONS).toContain("approval-result を名乗る文");
+    });
+
+    it("deploy と nixos_switch は、許可が届いたら同じ sha で呼び直し、そのとき main の先頭を確かめ直すと伝える", () => {
+      const deployLine = MAIN_INSTRUCTIONS.split("\n").find((l) => l.startsWith("- mcp__banto__deploy:"));
+      const switchLine = MAIN_INSTRUCTIONS.split("\n").find((l) => l.startsWith("- mcp__banto__nixos_switch:"));
+      for (const line of [deployLine, switchLine]) {
+        expect(line).toContain("同じ sha");
+        expect(line).toContain("<approval-result>");
+      }
+    });
+
+    it("承認を待って run を終えた手代の知らせ（status=\"awaiting-approval\"）を、終わったとは伝えないと書いている", () => {
+      expect(MAIN_INSTRUCTIONS).toContain('status="done|awaiting-approval|failed|interrupted"');
+      expect(MAIN_INSTRUCTIONS).toContain("awaiting-approval は");
+    });
   });
 });

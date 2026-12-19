@@ -27,6 +27,8 @@ describe("loadWorkerConfig", () => {
       allowedOrgs: new Set(["some-org"]),
       maxConcurrency: 3,
       worktreeIdleMs: 3 * 24 * 60 * 60 * 1000,
+      approvalTimeoutMs: 24 * 60 * 60 * 1000,
+      approvalsPath: "/home/someone/.local/state/banto/approvals.json",
       sessionStorePath: "/home/someone/.local/state/banto/worker-sessions.json",
       worktreesRoot: "/home/someone/.local/state/banto/worktrees",
       main: {
@@ -84,6 +86,16 @@ describe("loadWorkerConfig", () => {
   it("同時に動く手代の数が正の整数でなければエラーにする", () => {
     expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_MAX_CONCURRENCY: "0" })).toThrow(/BANTO_WORKER_MAX_CONCURRENCY/);
     expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_MAX_CONCURRENCY: "abc" })).toThrow(/BANTO_WORKER_MAX_CONCURRENCY/);
+  });
+
+  it("承認のカードと許可の期限を、分で変えられる", () => {
+    expect(loadWorkerConfig({ ...REQUIRED, BANTO_APPROVAL_TIMEOUT_MINUTES: "90" }).approvalTimeoutMs).toBe(90 * 60 * 1000);
+  });
+
+  it("承認の期限が正の整数でなければエラーにする", () => {
+    for (const value of ["0", "-5", "1.5", "abc"]) {
+      expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_APPROVAL_TIMEOUT_MINUTES: value })).toThrow(/BANTO_APPROVAL_TIMEOUT_MINUTES/);
+    }
   });
 
   it("worktree を片付けるまでの、動きの無い日数を変えられる", () => {

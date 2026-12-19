@@ -1,6 +1,6 @@
 import { Actions, Button, Card, CardText, type CardElement } from "chat";
 import type { ApprovalRequest } from "../../worker/agent";
-import type { ApprovalOutcome } from "../../worker/approval";
+import type { ApprovalOutcome } from "../../worker/approval-desk";
 
 export const APPROVE_ACTION_ID = "banto-approve";
 export const DENY_ACTION_ID = "banto-deny";
@@ -15,8 +15,6 @@ export function describeOutcome(outcome: ApprovalOutcome): string {
       return "❌ 主人が拒否しました";
     case "expired":
       return "⌛ 判断がないまま期限が切れました（実行していません）";
-    case "cancelled":
-      return "🔁 banto の再起動のため取り消しました（実行していません）";
   }
 }
 
@@ -28,7 +26,7 @@ export function approvalCard(request: ApprovalRequest, ownerId: string): CardEle
       CardText(`<@${ownerId}>`),
       CardText(inputPreview(request)),
       Actions([
-        // visibleTo は見た目を絞るだけで、押せる人の判定は ApprovalBook が持つ
+        // visibleTo は見た目を絞るだけで、押せる人の判定は ApprovalDesk が持つ
         Button({ id: APPROVE_ACTION_ID, label: "許可", style: "primary", value: request.id, visibleTo: [ownerId] }),
         Button({ id: DENY_ACTION_ID, label: "拒否", style: "danger", value: request.id, visibleTo: [ownerId] }),
       ]),

@@ -1,12 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import type { ApprovalRequest, RunHooks, WorkerOutcome } from "../../src/worker/agent";
-import { ApprovalBook, type ApprovalOutcome } from "../../src/worker/approval";
+import type { PermissionDecision, RunHooks, WorkerOutcome } from "../../src/worker/agent";
+import type { Requester, RequestResult } from "../../src/worker/approval-desk";
 import type { WorkerMessage } from "../../src/worker/message";
 import type { WorkerRun, WorkerSession } from "../../src/worker/plan";
 import type { RepoTarget } from "../../src/worker/target";
 import type { WorkerEvent } from "../../src/worker/progress";
 import type { RestoreResult } from "../../src/worker/workspace";
-import { WorkerRouter } from "../../src/worker/router";
+import { approvalResultPrompt, WorkerRouter } from "../../src/worker/router";
 import { WorkQueue } from "../../src/worker/work-queue";
 import type { QuestionOutcome, QuestionRequest } from "../../src/worker/question";
 import type { RunRecord } from "../../src/worker/run-journal";
@@ -25,7 +25,7 @@ type QuestionDeskCall = { threadId: string; request: QuestionRequest; timeoutMs:
 
 function setup(
   behavior: Behavior = async () => ({ ok: true, result: "" }),
-  approvalTimeoutMs = 1_000,
+  questionTimeoutMs = 1_000,
   questionDesk: (call: QuestionDeskCall) => Promise<QuestionOutcome> | undefined = () => undefined,
 ) {
   const questionCalls: QuestionDeskCall[] = [];
@@ -36,11 +36,11 @@ function setup(
   const touched: string[] = [];
   const workspace: { restoreResult: RestoreResult } = { restoreResult: { ok: true, recreated: false } };
   const replies: { threadId: string; events: WorkerEvent[]; finished: boolean }[] = [];
-  const cards: { threadId: string; request: ApprovalRequest; settled?: ApprovalOutcome }[] = [];
+  const approvalRequests: { requester: Requester; toolName: string; input: Record<string, unknown> }[] = [];
+  const desk: { result: RequestResult; pending: number } = { result: { kind: "asked", id: "a-1", url: "https://example.invalid/card-1" }, pending: 0 };
   const timeline: string[] = [];
   const steps: string[] = [];
   const observed: { event: string; threadId: string; detail: unknown }[] = [];
-  const approvals = new ApprovalBook(new Set([OWNER]));
   const journal = new Map<string, RunRecord>();
   const router = new WorkerRouter({
     trustedAuthorIds: new Set([OWNER]),
@@ -77,19 +77,21 @@ function setup(
         timeline.push(`reply-${replies.length}`);
         return { push: (event) => void reply.events.push(event), finish: async () => void (reply.finished = true) };
       },
-      postApprovalRequest: async (threadId, request) => {
-        const card: (typeof cards)[number] = { threadId, request };
-        cards.push(card);
-        timeline.push(`card-${cards.length}`);
-        return { url: async () => `https://example.invalid/card-${cards.length}`, settle: async (outcome) => void (card.settled = outcome) };
-      },
     },
     queue: new WorkQueue(3),
-    approvals,
-    approvalTimeoutMs,
+    approvals: {
+      request: async (requester, toolName, input) => {
+        approvalRequests.push({ requester, toolName, input });
+        timeline.push(`approval-${approvalRequests.length}`);
+        return desk.result;
+      },
+      pendingCount: () => desk.pending,
+    },
+    questionTimeoutMs,
     observer: {
-      finished: (threadId, outcome) => void observed.push({ event: "finished", threadId, detail: outcome }),
-      awaitingApproval: (threadId, request, cardUrl) => void observed.push({ event: "awaiting-approval", threadId, detail: { tool: request.toolName, cardUrl } }),
+      finished: (threadId, outcome, awaitingApproval) =>
+        void observed.push({ event: awaitingApproval ? "finished-awaiting-approval" : "finished", threadId, detail: outcome }),
+      awaitingApproval: (threadId, toolName, cardUrl) => void observed.push({ event: "awaiting-approval", threadId, detail: { tool: toolName, cardUrl } }),
       resumed: (threadId, origin) => void observed.push({ event: "resumed", threadId, detail: origin }),
       interrupted: (threadId, origin) => void observed.push({ event: "interrupted", threadId, detail: origin }),
     },
@@ -106,19 +108,10 @@ function setup(
       },
     },
   });
-  return { router, sessions, runs, replies, cards, approvals, timeline, prepared, observed, questionCalls, restored, touched, workspace, steps, journal };
+  return { router, sessions, runs, replies, approvalRequests, desk, timeline, prepared, observed, questionCalls, restored, touched, workspace, steps, journal };
 }
 
-// 承認待ちが登録されるまでの非同期の段数に、テストを依存させない
-async function decideWhenAsked(approvals: ApprovalBook, id: string, userId: string, decision: "allow" | "deny"): Promise<void> {
-  for (let attempt = 0; attempt < 100; attempt++) {
-    if (approvals.decide(id, userId, decision) !== "unknown") return;
-    await Promise.resolve();
-  }
-  throw new Error(`承認待ち ${id} が登録されませんでした`);
-}
-
-const ask = (hooks: RunHooks) => hooks.askApproval({ id: "a-1", toolName: "Write", input: { file_path: "a.txt" } }, new AbortController().signal);
+const ask = (hooks: RunHooks) => hooks.requestApproval("Write", { file_path: "a.txt" });
 
 describe("WorkerRouter", () => {
   it("主人がリポジトリを指定してスレッドを始めると、その worktree を用意して新しいセッションで手代が動く", async () => {
@@ -283,77 +276,150 @@ describe("WorkerRouter", () => {
     ]);
   });
 
-  it("確認が要る操作では、そのスレッドに承認のカードを出し、主人の判断を手代に返す", async () => {
-    const decisions: ApprovalOutcome[] = [];
-    const { router, cards, approvals } = setup(async (hooks) => {
-      const pending = ask(hooks);
-      await decideWhenAsked(approvals, "a-1", OWNER, "allow");
-      decisions.push(await pending);
-      return { ok: true, result: "" };
+  describe("主人の承認", () => {
+    it("確認が要る操作は、そのスレッドの手代として、run の起点を添えて承認の受付に回す", async () => {
+      const { router, approvalRequests } = setup(async (hooks) => {
+        await ask(hooks);
+        return { ok: true, result: "" };
+      });
+
+      await router.handle(message());
+
+      expect(approvalRequests).toEqual([{ requester: { kind: "worker", threadId: "thread-1", origin: "owner" }, toolName: "Write", input: { file_path: "a.txt" } }]);
     });
 
-    await router.handle(message());
+    it("同じ中身の許可があれば、そのまま通す", async () => {
+      const decisions: PermissionDecision[] = [];
+      const { router, desk, observed } = setup(async (hooks) => {
+        decisions.push(await ask(hooks));
+        return { ok: true, result: "" };
+      });
+      desk.result = { kind: "granted", id: "a-1" };
 
-    expect(cards.map((card) => [card.threadId, card.request.toolName])).toEqual([["thread-1", "Write"]]);
-    expect(decisions).toEqual([{ kind: "allow", by: OWNER }]);
-  });
+      await router.handle(message());
 
-  it("判断が決まったら、承認のカードにその結果を残す", async () => {
-    const { router, cards, approvals } = setup(async (hooks) => {
-      const pending = ask(hooks);
-      await decideWhenAsked(approvals, "a-1", OWNER, "deny");
-      await pending;
-      return { ok: true, result: "" };
+      expect(decisions).toEqual([{ behavior: "allow" }]);
+      expect(observed.map(({ event }) => event)).toEqual(["finished"]);
     });
 
-    await router.handle(message());
+    it("許可が無くカードを出したときは、待たずに断り、カードのリンクとともに番頭に知らせる", async () => {
+      const decisions: PermissionDecision[] = [];
+      const { router, observed } = setup(async (hooks) => {
+        decisions.push(await ask(hooks));
+        return { ok: true, result: "" };
+      });
 
-    expect(cards[0]?.settled).toEqual({ kind: "deny", by: OWNER });
-  });
+      await router.handle(message());
 
-  it("主人が判断しないまま期限が来たら、期限切れとして手代に返し、カードにも残す", async () => {
-    const decisions: ApprovalOutcome[] = [];
-    const { router, cards } = setup(async (hooks) => {
-      decisions.push(await ask(hooks));
-      return { ok: true, result: "" };
-    }, 5);
-
-    await router.handle(message());
-
-    expect(decisions).toEqual([{ kind: "expired" }]);
-    expect(cards[0]?.settled).toEqual({ kind: "expired" });
-  });
-
-  it("承認のカードのあとの途中経過は、カードより後ろの新しい返信に流す", async () => {
-    const { router, replies, approvals, timeline } = setup(async (hooks) => {
-      hooks.onEvent({ kind: "text", text: "消します" });
-      const pending = ask(hooks);
-      await decideWhenAsked(approvals, "a-1", OWNER, "deny");
-      await pending;
-      hooks.onEvent({ kind: "text", text: "拒否されたので消していません" });
-      return { ok: true, result: "" };
+      expect(decisions).toEqual([{ behavior: "deny", message: expect.stringContaining("主人に承認を求めました。結果はあとで届きます。ほかにできることを先に進めてください") }]);
+      expect(observed[0]).toEqual({ event: "awaiting-approval", threadId: "thread-1", detail: { tool: "Write", cardUrl: "https://example.invalid/card-1" } });
     });
 
-    await router.handle(message());
+    it("同じ中身を求め済み・上限・カードを出せなかったときは、番頭に知らせずに理由を添えて断る", async () => {
+      for (const result of [
+        { kind: "already-asked", id: "a-1" },
+        { kind: "too-many", limit: 20 },
+        { kind: "card-failed", error: "Slack が落ちています" },
+      ] as const) {
+        const decisions: PermissionDecision[] = [];
+        const { router, desk, observed } = setup(async (hooks) => {
+          decisions.push(await ask(hooks));
+          return { ok: true, result: "" };
+        });
+        desk.result = result;
 
-    expect(timeline).toEqual(["reply-1", "card-1", "reply-2"]);
-    expect(replies.map((reply) => [reply.events, reply.finished])).toEqual([
-      [[{ kind: "text", text: "消します" }], true],
-      [[{ kind: "text", text: "拒否されたので消していません" }], true],
-    ]);
-  });
+        await router.handle(message());
 
-  it("途中経過が何も無いうちは、返信を開かない", async () => {
-    const { router, approvals, timeline } = setup(async (hooks) => {
-      const pending = ask(hooks);
-      await decideWhenAsked(approvals, "a-1", OWNER, "allow");
-      await pending;
-      return { ok: true, result: "" };
+        expect(decisions[0]?.behavior).toBe("deny");
+        expect(observed.map(({ event }) => event)).toEqual(["finished"]);
+      }
     });
 
-    await router.handle(message());
+    it("承認の受付に回す前に、開いていた返信を閉じ、そのあとの途中経過は新しい返信に流す", async () => {
+      const { router, replies, timeline } = setup(async (hooks) => {
+        hooks.onEvent({ kind: "text", text: "消します" });
+        await ask(hooks);
+        hooks.onEvent({ kind: "text", text: "承認を待つあいだに別の作業をします" });
+        return { ok: true, result: "" };
+      });
 
-    expect(timeline).toEqual(["card-1"]);
+      await router.handle(message());
+
+      expect(timeline).toEqual(["reply-1", "approval-1", "reply-2"]);
+      expect(replies.map((reply) => [reply.events, reply.finished])).toEqual([
+        [[{ kind: "text", text: "消します" }], true],
+        [[{ kind: "text", text: "承認を待つあいだに別の作業をします" }], true],
+      ]);
+    });
+
+    it("途中経過が何も無いうちは、返信を開かない", async () => {
+      const { router, timeline } = setup(async (hooks) => {
+        await ask(hooks);
+        return { ok: true, result: "" };
+      });
+
+      await router.handle(message());
+
+      expect(timeline).toEqual(["approval-1"]);
+    });
+
+    it("承認を待ったまま終えた run は、承認待ちとして番頭に知らせ、記録からは消す", async () => {
+      const { router, desk, observed, journal } = setup(async (hooks) => {
+        await ask(hooks);
+        return { ok: true, result: "Write の承認を待っています" };
+      });
+      desk.pending = 1;
+
+      await router.handle(message());
+
+      expect(observed.at(-1)).toEqual({ event: "finished-awaiting-approval", threadId: "thread-1", detail: { ok: true, result: "Write の承認を待っています" } });
+      expect([...journal.values()]).toEqual([]);
+    });
+  });
+
+  describe("承認の決着のあと", () => {
+    it("そのスレッドのセッションを同じ worktree で再開し、結果を伝える", async () => {
+      const { router, sessions, runs } = setup();
+      sessions.set("thread-1", { sessionId: "session-1", cwd: "/worktrees/x" });
+
+      await router.continueAfterApproval("thread-1", "delegate", "主人が許可しました");
+
+      expect(runs).toEqual([{ run: { kind: "resume", sessionId: "session-1", cwd: "/worktrees/x" }, prompt: "主人が許可しました" }]);
+    });
+
+    it("カードを出したときの run の起点を引き継ぎ、番頭の依頼なら相談も番頭に回す", async () => {
+      const seen: RunRecord[][] = [];
+      const { router, sessions, journal, questionCalls } = setup(async (hooks) => {
+        seen.push([...journal.values()]);
+        await hooks.askQuestion({ id: "q-1", questions: [] }, new AbortController().signal);
+        return { ok: true, result: "" };
+      });
+      sessions.set("thread-1", { sessionId: "session-1", cwd: "/worktrees/x" });
+
+      await router.continueAfterApproval("thread-1", "delegate", "主人が許可しました");
+
+      expect(seen).toEqual([[{ threadId: "thread-1", origin: "delegate", resumes: 0 }]]);
+      expect(questionCalls).toHaveLength(1);
+    });
+
+    it("対応の無いスレッドでは、手代を動かさない", async () => {
+      const { router, runs } = setup();
+
+      await router.continueAfterApproval("thread-unknown", "owner", "主人が許可しました");
+
+      expect(runs).toEqual([]);
+    });
+
+    it("止め始めたあとに届いた決着は、手代を動かさず、立ち上がり直したあとに再開できるよう記録だけ残す", async () => {
+      const { router, sessions, runs, journal } = setup();
+      sessions.set("thread-1", { sessionId: "session-1", cwd: "/worktrees/x" });
+      void router.shutdown();
+
+      await router.continueAfterApproval("thread-1", "delegate", "主人が許可しました");
+
+      expect(runs).toEqual([]);
+      expect([...journal.values()]).toEqual([{ threadId: "thread-1", origin: "delegate", resumes: 0 }]);
+    });
   });
 
   it("手代が失敗したら、失敗したことを返信に流す", async () => {
@@ -424,18 +490,6 @@ describe("WorkerRouter", () => {
       expect(observed).toEqual([{ event: "finished", threadId: "thread-1", detail: { ok: false, error: expect.stringContaining("missing") } }]);
     });
 
-    it("手代が主人の承認を待ち始めたら、承認のカードを出したうえで、そのカードのリンクと一緒に知らせる", async () => {
-      const { router, approvals, observed } = setup(async (hooks) => {
-        await ask(hooks);
-        return { ok: true, result: "" };
-      });
-
-      const handling = router.handle(message());
-      await decideWhenAsked(approvals, "a-1", OWNER, "allow");
-      await handling;
-
-      expect(observed[0]).toEqual({ event: "awaiting-approval", threadId: "thread-1", detail: { tool: "Write", cardUrl: "https://example.invalid/card-1" } });
-    });
   });
 
   describe("相談", () => {
@@ -448,9 +502,9 @@ describe("WorkerRouter", () => {
       await accepted.done;
     }
 
-    it("番頭が頼んだ run の相談は、そのスレッドと承認と同じ期限を添えて回し、答えを手代に返す", async () => {
+    it("番頭が頼んだ run の相談は、そのスレッドと相談の期限を添えて回し、答えを手代に返す", async () => {
       const outcomes: (QuestionOutcome | undefined)[] = [];
-      const { router, cards, questionCalls } = setup(
+      const { router, approvalRequests, questionCalls } = setup(
         async (hooks) => {
           outcomes.push(await hooks.askQuestion(request, new AbortController().signal));
           return { ok: true, result: "" };
@@ -465,7 +519,7 @@ describe("WorkerRouter", () => {
         { threadId: "thread-9", request, timeoutMs: 1_234 },
       ]);
       expect(outcomes).toEqual([answered]);
-      expect(cards).toEqual([]);
+      expect(approvalRequests).toEqual([]);
     });
 
     it("回す先が受け取らない相談は、回す先が無いとして手代に返す", async () => {
@@ -480,10 +534,11 @@ describe("WorkerRouter", () => {
       expect(outcomes).toStrictEqual([undefined]);
     });
 
-    it("主人が #worker で始めた run の相談は、回す先に渡さず、承認のカードになる", async () => {
-      const { router, cards, questionCalls } = setup(
+    it("主人が #worker で始めた run の相談は、回す先に渡さない", async () => {
+      const outcomes: (QuestionOutcome | undefined)[] = [];
+      const { router, questionCalls } = setup(
         async (hooks) => {
-          if ((await hooks.askQuestion(request, new AbortController().signal)) === undefined) await ask(hooks);
+          outcomes.push(await hooks.askQuestion(request, new AbortController().signal));
           return { ok: true, result: "" };
         },
         5,
@@ -493,13 +548,14 @@ describe("WorkerRouter", () => {
       await router.handle(message());
 
       expect(questionCalls).toEqual([]);
-      expect(cards).toHaveLength(1);
+      expect(outcomes).toStrictEqual([undefined]);
     });
 
-    it("番頭が頼んだスレッドでも、主人が直接続けた run の相談はカードになる", async () => {
-      const { router, cards, questionCalls } = setup(
+    it("番頭が頼んだスレッドでも、主人が直接続けた run の相談は回す先に渡さない", async () => {
+      const outcomes: (QuestionOutcome | undefined)[] = [];
+      const { router, questionCalls } = setup(
         async (hooks) => {
-          if ((await hooks.askQuestion(request, new AbortController().signal)) === undefined) await ask(hooks);
+          outcomes.push(await hooks.askQuestion(request, new AbortController().signal));
           return { ok: true, result: "" };
         },
         5,
@@ -510,7 +566,7 @@ describe("WorkerRouter", () => {
       await router.handle(message({ threadId: "thread-9", startsThread: false, text: "続けて" }));
 
       expect(questionCalls.map(({ threadId }) => threadId)).toEqual(["thread-9"]);
-      expect(cards).toHaveLength(1);
+      expect(outcomes).toStrictEqual([answered, undefined]);
     });
 
     it("番頭に回した相談は、来たこと・番頭の答えの中身・決着を、スレッドに一行ずつ残す", async () => {
@@ -754,24 +810,8 @@ describe("WorkerRouter の run の記録と、banto が止まったあとの再�
     expect([...journal.values()]).toEqual([]);
   });
 
-  it("再起動のために承認が取り消された run は、終わっても記録に残し、番頭に終わったとは知らせない", async () => {
-    const { router, journal, approvals, observed } = setup(async (hooks) => {
-      await ask(hooks);
-      return { ok: true, result: "取り消されたので止めました" };
-    });
-    const handling = router.handle(message());
-    await new Promise((resolve) => setTimeout(resolve, 1));
-
-    void router.shutdown();
-    approvals.cancelAll();
-    await handling;
-
-    expect([...journal.values()]).toEqual([{ threadId: THREAD, origin: "owner", resumes: 0 }]);
-    expect(observed.filter(({ event }) => event === "finished")).toEqual([]);
-  });
-
-  it("再起動のために相談が取り消された run も、終わっても記録に残す", async () => {
-    const { router, journal } = setup(
+  it("再起動のために相談が取り消された run は、終わっても記録に残し、番頭に終わったとは知らせない", async () => {
+    const { router, journal, observed } = setup(
       async (hooks) => {
         await hooks.askQuestion({ id: "q-1", questions: [] }, new AbortController().signal);
         return { ok: true, result: "" };
@@ -784,5 +824,41 @@ describe("WorkerRouter の run の記録と、banto が止まったあとの再�
     if (accepted.ok) await accepted.done;
 
     expect([...journal.values()]).toEqual([{ threadId: "thread-9", origin: "delegate", resumes: 0 }]);
+    expect(observed.filter(({ event }) => event === "finished")).toEqual([]);
+  });
+});
+
+describe("approvalResultPrompt", () => {
+  const settlement = { id: "a-1", toolName: "Bash", input: { command: "rm -rf build" } };
+
+  it("許可されたら、同じ入力でもう一度呼べば 1 回だけ通ることと、その道具と入力を伝える", () => {
+    const text = approvalResultPrompt({ ...settlement, outcome: { kind: "allow", by: OWNER } });
+
+    expect(text).toContain("許可しました");
+    expect(text).toContain("同じ入力");
+    expect(text).toContain("1 回");
+    expect(text).toContain("Bash");
+    expect(text).toContain("rm -rf build");
+  });
+
+  it("拒否されたら、行わず、別の手で同じことをしないよう伝える", () => {
+    const text = approvalResultPrompt({ ...settlement, outcome: { kind: "deny", by: OWNER } });
+
+    expect(text).toContain("拒否しました");
+    expect(text).toContain("別の手");
+  });
+
+  it("期限が切れたら、行っていないことと、要るならもう一度呼べることを伝える", () => {
+    const text = approvalResultPrompt({ ...settlement, outcome: { kind: "expired" } });
+
+    expect(text).toContain("期限が切れました");
+    expect(text).toContain("もう一度");
+  });
+
+  it("入力が長ければ、途中で切って切ったことを書く", () => {
+    const text = approvalResultPrompt({ ...settlement, input: { content: "x".repeat(5_000) }, outcome: { kind: "allow", by: OWNER } });
+
+    expect(text.length).toBeLessThan(3_000);
+    expect(text).toContain("省きました");
   });
 });

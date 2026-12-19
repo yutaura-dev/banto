@@ -53,9 +53,4 @@ describe("describeOutcome", () => {
     expect(describeOutcome({ kind: "deny", by: "U-owner" })).toBe("❌ 主人が拒否しました");
     expect(describeOutcome({ kind: "expired" })).toBe("⌛ 判断がないまま期限が切れました（実行していません）");
   });
-
-  it("再起動で取り消した承認は、実行していないことと合わせて示す", () => {
-    expect(describeOutcome({ kind: "cancelled" })).toContain("再起動");
-    expect(describeOutcome({ kind: "cancelled" })).toContain("実行していません");
-  });
 });

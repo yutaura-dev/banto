@@ -1,6 +1,7 @@
 import type { StreamChunk } from "chat";
 import type { ApprovalRequest } from "../../worker/agent";
-import type { ApprovalCard, Conversation, ReplyStream } from "../../worker/router";
+import type { ApprovalOutcome, CardRef } from "../../worker/approval-desk";
+import type { Conversation, ReplyStream } from "../../worker/router";
 import { ChunkChannel, realPacing, type Pacing } from "./chunk-channel";
 import { ProgressCard } from "./progress-card";
 import { approvalCard, settledApprovalCard } from "./render";
@@ -8,8 +9,12 @@ import { splitForMessage } from "./split-text";
 
 /** Chat SDK の Thread のうち、banto が使う部分。 */
 export type ChatThread = {
-  post(content: AsyncIterable<StreamChunk> | ReturnType<typeof approvalCard>): Promise<{ id: string; edit(next: ReturnType<typeof approvalCard>): Promise<unknown> }>;
+  /** threadId は、投稿が属するスレッド。チャンネルのトップレベルへの投稿では、その投稿が始めるスレッドになる */
+  post(content: AsyncIterable<StreamChunk> | ReturnType<typeof approvalCard>): Promise<{ id: string; threadId?: string }>;
 };
+
+/** 出したメッセージを、スレッドとメッセージの ID で書き換える口。立ち上がり直したあとも承認のカードを書き換えるのに使う */
+export type EditMessage = (threadId: string, messageId: string, content: ReturnType<typeof approvalCard>) => Promise<unknown>;
 
 /** スレッドの中のメッセージへのリンクを作る口。作れなかったときは undefined。 */
 export type MessageUrl = (threadId: string, messageId: string) => Promise<string | undefined>;
@@ -26,6 +31,8 @@ export type ChatConversationOptions = {
   onError?: (error: unknown, threadId: string) => void;
   /** 承認のカードへのリンクの作り方。渡さなければカードにリンクは付かない */
   messageUrl?: MessageUrl;
+  /** 承認のカードを決着の形に書き換える口。渡さなければ書き換えは失敗する */
+  editMessage?: EditMessage;
 };
 
 // カードの更新のあいだにあける時間。手代が 3 人同時に動いても、chat.appendStream の Tier 4（毎分 100 回ほど）に収まる長さ
@@ -42,6 +49,7 @@ export class ChatConversation implements Conversation {
   private readonly messageLimit: number;
   private readonly onError: (error: unknown, threadId: string) => void;
   private readonly messageUrl: MessageUrl | undefined;
+  private readonly editMessage: EditMessage | undefined;
 
   constructor(
     private readonly thread: (threadId: string) => ChatThread,
@@ -53,6 +61,7 @@ export class ChatConversation implements Conversation {
     this.messageLimit = options.messageLimit ?? DEFAULT_MESSAGE_LIMIT;
     this.onError = options.onError ?? ((error, threadId) => console.error("posting a reply failed", { threadId, error }));
     this.messageUrl = options.messageUrl;
+    this.editMessage = options.editMessage;
   }
 
   openReply(threadId: string): ReplyStream {
@@ -88,16 +97,21 @@ export class ChatConversation implements Conversation {
     };
   }
 
-  async postApprovalRequest(threadId: string, request: ApprovalRequest): Promise<ApprovalCard> {
+  /** 承認のカードを出し、書き換えに使う場所と、カードそのものへのリンクを返す。 */
+  async postApprovalRequest(threadId: string, request: ApprovalRequest): Promise<{ card: CardRef; url: string | undefined }> {
     const sent = await this.thread(threadId).post(approvalCard(request, this.ownerId));
-    const messageUrl = this.messageUrl;
-    return {
-      url: async () => messageUrl?.(threadId, sent.id),
-      settle: async (outcome) => {
-        // 書き換えの失敗で決着を失敗させない理由: 判断はもう決まっており、カードの見た目のために手代の操作を止めることはないため
-        await sent.edit(settledApprovalCard(request, outcome)).catch((error: unknown) => this.onError(error, threadId));
-      },
-    };
+    // リンクを作れなくても失敗にしない理由: カードはもう出ており、失敗にすると押せるボタンを承認待ちから外してしまうため
+    const url = await this.messageUrl?.(threadId, sent.id).catch((error: unknown) => {
+      this.onError(error, threadId);
+      return undefined;
+    });
+    return { card: { threadId: sent.threadId ?? threadId, messageId: sent.id }, url };
+  }
+
+  /** 承認のカードを、決着を書き込んだ形に置き換える。押せるボタンが残ると二重の操作を招き、誰がどう判断したかの記録も残らないため */
+  async settleApprovalRequest(card: CardRef, request: ApprovalRequest, outcome: ApprovalOutcome): Promise<void> {
+    if (this.editMessage === undefined) throw new Error("承認のカードを書き換える口がありません");
+    await this.editMessage(card.threadId, card.messageId, settledApprovalCard(request, outcome));
   }
 
   private openSegment(threadId: string, after: Promise<void>): Segment {

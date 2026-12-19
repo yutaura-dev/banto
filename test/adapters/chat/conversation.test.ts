@@ -2,16 +2,16 @@ import { describe, expect, it } from "bun:test";
 import { ChatConversation, type ChatThread } from "../../../src/adapters/chat/conversation";
 
 function fakeThreads() {
-  const posted: { threadId: string; content: unknown; streamed?: unknown[]; edits: unknown[] }[] = [];
+  const posted: { threadId: string; content: unknown; streamed?: unknown[] }[] = [];
   const thread = (threadId: string): ChatThread => ({
     post: async (content) => {
-      const record: (typeof posted)[number] = { threadId, content, edits: [] };
+      const record: (typeof posted)[number] = { threadId, content };
       posted.push(record);
       if (typeof content === "object" && content !== null && Symbol.asyncIterator in content) {
         record.streamed = [];
         for await (const chunk of content as AsyncIterable<unknown>) record.streamed.push(chunk);
       }
-      return { id: `${posted.length}.000`, edit: async (next) => void record.edits.push(next) };
+      return { id: `${posted.length}.000` };
     },
   });
   return { thread, posted };
@@ -56,18 +56,49 @@ describe("ChatConversation", () => {
     expect(streamed).toEqual([{ threadId: "slack:C:1", chunks: [{ type: "markdown_text", text: "はい\n\n" }] }]);
   });
 
-  it("承認のカードを同じスレッドに出し、決着したら結果を書き込んだカードに置き換える", async () => {
+  it("承認のカードを同じスレッドに出し、立ち上がり直したあとも書き換えられるよう、出した場所を返す", async () => {
     const { thread, posted } = fakeThreads();
     const conversation = new ChatConversation(thread, "U-owner", { pacing: NO_WAIT });
 
-    const card = await conversation.postApprovalRequest("slack:C:1", { id: "a-1", toolName: "Write", input: { file_path: "a.txt" } });
-    await card.settle({ kind: "allow", by: "U-owner" });
+    const { card } = await conversation.postApprovalRequest("slack:C:1", { id: "a-1", toolName: "Write", input: { file_path: "a.txt" } });
 
     expect(posted[0]?.threadId).toBe("slack:C:1");
     expect(JSON.stringify(posted[0]?.content)).toContain("a-1");
-    expect(posted[0]?.edits).toHaveLength(1);
-    expect(JSON.stringify(posted[0]?.edits[0])).toContain("許可しました");
-    expect(JSON.stringify(posted[0]?.edits[0])).not.toContain("a-1");
+    expect(card).toEqual({ threadId: "slack:C:1", messageId: "1.000" });
+  });
+
+  it("投稿がスレッドを返したときは、そのスレッドをカードの場所にする", async () => {
+    const conversation = new ChatConversation(
+      () => ({ post: async () => ({ id: "9.000", threadId: "slack:C:9.000" }) }),
+      "U-owner",
+      { pacing: NO_WAIT },
+    );
+
+    const { card } = await conversation.postApprovalRequest("slack:C", { id: "a-1", toolName: "Write", input: {} });
+
+    expect(card).toEqual({ threadId: "slack:C:9.000", messageId: "9.000" });
+  });
+
+  it("決着したら、出した場所の ID でカードを結果を書き込んだものに置き換える", async () => {
+    const { thread } = fakeThreads();
+    const edits: { threadId: string; messageId: string; content: unknown }[] = [];
+    const conversation = new ChatConversation(thread, "U-owner", {
+      pacing: NO_WAIT,
+      editMessage: async (threadId, messageId, content) => void edits.push({ threadId, messageId, content }),
+    });
+
+    await conversation.settleApprovalRequest({ threadId: "slack:C:1", messageId: "1.000" }, { id: "a-1", toolName: "Write", input: {} }, { kind: "allow", by: "U-owner" });
+
+    expect(edits.map(({ threadId, messageId }) => ({ threadId, messageId }))).toEqual([{ threadId: "slack:C:1", messageId: "1.000" }]);
+    expect(JSON.stringify(edits[0]?.content)).toContain("許可しました");
+    expect(JSON.stringify(edits[0]?.content)).not.toContain("a-1");
+  });
+
+  it("書き換えの口を渡していなければ、カードの書き換えは失敗する", async () => {
+    const { thread } = fakeThreads();
+    const conversation = new ChatConversation(thread, "U-owner", { pacing: NO_WAIT });
+
+    await expect(conversation.settleApprovalRequest({ threadId: "slack:C:1", messageId: "1.000" }, { id: "a-1", toolName: "Write", input: {} }, { kind: "expired" })).rejects.toThrow();
   });
 
   it("承認のカードを出したら、そのカードのメッセージへのリンクを返す", async () => {
@@ -81,20 +112,33 @@ describe("ChatConversation", () => {
       },
     });
 
-    const card = await conversation.postApprovalRequest("slack:C:1", { id: "a-1", toolName: "Write", input: {} });
-    const url = await card.url();
+    const { url } = await conversation.postApprovalRequest("slack:C:1", { id: "a-1", toolName: "Write", input: {} });
 
     expect(asked).toEqual([{ threadId: "slack:C:1", messageId: "1.000" }]);
     expect(url).toBe("https://example.invalid/1.000");
+  });
+
+  it("リンクを作れなくても、カードは出したものとして返す", async () => {
+    const { thread } = fakeThreads();
+    const conversation = new ChatConversation(thread, "U-owner", {
+      pacing: NO_WAIT,
+      messageUrl: async () => {
+        throw new Error("permalink failed");
+      },
+    });
+
+    const posted = await conversation.postApprovalRequest("slack:C:1", { id: "a-1", toolName: "Write", input: {} });
+
+    expect(posted).toEqual({ card: { threadId: "slack:C:1", messageId: "1.000" }, url: undefined });
   });
 
   it("リンクの作り方を渡さなければ、承認のカードのリンクは無い", async () => {
     const { thread } = fakeThreads();
     const conversation = new ChatConversation(thread, "U-owner", { pacing: NO_WAIT });
 
-    const card = await conversation.postApprovalRequest("slack:C:1", { id: "a-1", toolName: "Write", input: {} });
+    const { url } = await conversation.postApprovalRequest("slack:C:1", { id: "a-1", toolName: "Write", input: {} });
 
-    expect(await card.url()).toBeUndefined();
+    expect(url).toBeUndefined();
   });
 });
 
@@ -182,23 +226,5 @@ describe("ChatConversation の長い返信と失敗", () => {
     await reply.finish();
 
     expect(messages[1]).toEqual([{ type: "markdown_text", text: "あとの文\n\n" }]);
-  });
-
-  it("承認のカードの書き換えに失敗しても、決着そのものは失敗させず、失敗を知らせる", async () => {
-    const errors: unknown[] = [];
-    const thread = (): ChatThread => ({
-      post: async () => ({
-        id: "1.000",
-        edit: async () => {
-          throw new Error("msg_too_long");
-        },
-      }),
-    });
-    const conversation = new ChatConversation(thread, "U-owner", { pacing: NO_WAIT, onError: (error) => void errors.push(error) });
-
-    const card = await conversation.postApprovalRequest("slack:C:1", { id: "a-1", toolName: "Write", input: {} });
-    await card.settle({ kind: "allow", by: "U-owner" });
-
-    expect(errors).toHaveLength(1);
   });
 });

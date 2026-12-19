@@ -21,7 +21,7 @@ import { slackOutgoingMessage } from "./adapters/slack/message-link";
 import { planStatusSurface } from "./adapters/slack/status-message";
 import { nativeStreamReply } from "./adapters/slack/stream";
 import { createDelegateHandler } from "./main/delegate";
-import { createDeployHandler, deployCardInput } from "./main/deploy";
+import { createDeployHandler } from "./main/deploy";
 import { SupervisorInstaller } from "./main/supervisor";
 import { DeployResultWatcher } from "./main/deploy-report";
 import { createNixosSwitchHandler } from "./main/nixos-switch";
@@ -37,8 +37,10 @@ import { FileMainState } from "./main/state-store";
 import { createPostImageHandler } from "./main/post-image";
 import { createMainToolHandlers } from "./main/tools";
 import { DelegatedWorkers } from "./main/worker-reports";
-import { createAgentRunner, type ApprovalRequest, type WorkerTools } from "./worker/agent";
-import { ApprovalBook, type ApprovalOutcome } from "./worker/approval";
+import { approvalResultReport, MAIN_APPROVAL_FOLLOW_UP } from "./main/approval-result";
+import { createAgentRunner, type WorkerTools } from "./worker/agent";
+import { ApprovalDesk, pendingDenial, type ApprovalSettlement } from "./worker/approval-desk";
+import { FileApprovalStore } from "./worker/approval-store";
 import {
   commandDirsToReveal,
   findCheckoutGitDirs,
@@ -51,7 +53,7 @@ import {
 import { loadWorkerConfig } from "./worker/config";
 import { createEnvKeysHandler } from "./worker/env-keys";
 import type { WorkerRun } from "./worker/plan";
-import { WorkerRouter, type RecoveredRun } from "./worker/router";
+import { approvalResultPrompt, WorkerRouter, type RecoveredRun } from "./worker/router";
 import { FileRunJournal } from "./worker/run-journal";
 import { FileSessionStore } from "./worker/session-store";
 import { WorkQueue } from "./worker/work-queue";
@@ -59,8 +61,12 @@ import { WorkspacePreparer } from "./worker/workspace";
 import { WorktreeSweeper, type SweepResult } from "./worker/worktree-sweeper";
 import { installProcessGuards } from "./process-guard";
 
-// 承認待ちの手代は同時実行の枠を使い続けるので、主人が離れている間に枠が埋まりきらない長さにする
-const APPROVAL_TIMEOUT_MS = 60 * 60 * 1000;
+// 番頭への相談は、今は待つ形のまま（ADR-0027）。待つあいだ手代は枠を使い続けるので、承認の期限より短くする
+const QUESTION_TIMEOUT_MS = 60 * 60 * 1000;
+// 決着していない承認のカードの上限。暴走した手代がカードで #main や #worker を埋めないため（ADR-0027）
+const MAX_PENDING_APPROVALS = 20;
+// 1 分おき: 期限は時間の単位なので、これより細かく見ても切れる時刻はほとんど変わらない
+const APPROVAL_SWEEP_INTERVAL_MS = 60 * 1000;
 const MAIN_RESTART_DELAY_MS = 5_000;
 const DEPLOY_RESULT_POLL_MS = 5_000;
 const NIXOS_SWITCH_POLL_MS = 5_000;
@@ -94,7 +100,8 @@ const workerRuns = await FileRunJournal.open(join(dirname(config.sessionStorePat
 await mkdir(config.main.cwd, { recursive: true });
 const imagesDir = mainImagesDir(config.main.cwd);
 await mkdir(imagesDir, { recursive: true });
-const approvals = new ApprovalBook(new Set([config.ownerId]));
+const approvalFile = await FileApprovalStore.open(config.approvalsPath);
+console.log("approvals loaded", { pending: approvalFile.state.pending.length, grants: approvalFile.state.grants.length });
 const trustedAuthorIds = new Set([config.ownerId]);
 
 const slack = createSlackAdapter({ mode: "socket", botToken: config.slack.botToken, appToken: config.slack.appToken });
@@ -137,20 +144,16 @@ function threadAs(persona: Persona, threadId: string): ChatThread {
 
 // 起動して auth.test で分かるまでは undefined。分からないあいだの返信は、ネイティブの流し方を使わずに投稿で流す
 let slackTeamId: string | undefined;
+// 承認のカードを ID で書き換える理由: 再起動のあとも、出したカードに決着を書き込めるようにするため（ADR-0027）
+const editMessage = (threadId: string, messageId: string, content: Parameters<typeof slack.editMessage>[2]) => slack.editMessage(threadId, messageId, content);
 const conversation = new ChatConversation((threadId) => threadAs(workerPersona, threadId), config.ownerId, {
   messageUrl: slackMessageUrl(slack),
+  editMessage,
   streamReply: personas.speaking(
     workerPersona,
     nativeStreamReply(slack, () => ({ userId: config.ownerId, teamId: slackTeamId }), (threadId, chunks) => bot.thread(threadId).post(chunks)),
   ),
 });
-
-async function askOwner(where: ChatConversation, threadId: string, request: ApprovalRequest, signal: AbortSignal): Promise<ApprovalOutcome> {
-  const card = await where.postApprovalRequest(threadId, request);
-  const outcome = await approvals.wait(request.id, { timeoutMs: APPROVAL_TIMEOUT_MS, signal });
-  await card.settle(outcome);
-  return outcome;
-}
 
 const mainChannelId = `slack:${config.slack.mainChannelId}`;
 const workerChannelId = `slack:${config.slack.channelId}`;
@@ -224,8 +227,9 @@ const router = new WorkerRouter({
   }),
   conversation,
   queue: workQueue,
-  approvals,
-  approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
+  // 包んで渡す理由: approvals は決着を router に届けるので router より後に作り、ここではまだ参照できないため
+  approvals: { request: (requester, toolName, input) => approvals.request(requester, toolName, input), pendingCount: (requester) => approvals.pendingCount(requester) },
+  questionTimeoutMs: QUESTION_TIMEOUT_MS,
   observer: delegatedWorkers.observer,
   questions: delegatedWorkers.questions,
   runs: workerRuns,
@@ -236,6 +240,33 @@ const mainChannelConversation = new ChatConversation(() => {
   const channel = bot.channel(mainChannelId);
   return { post: personas.speaking(mainPersona, (content: Parameters<ChatThread["post"]>[0]) => channel.post(content)) };
 }, config.ownerId);
+
+// 決着を相手に届ける。許可そのものは approvals が持ち、ここでは結果を伝えるだけ（ADR-0027）
+function deliverApprovalResult(settlement: ApprovalSettlement): void {
+  const { requester } = settlement;
+  if (requester.kind === "main") return mainSession.push(approvalResultReport(settlement), mainChannelId);
+  router
+    .continueAfterApproval(requester.threadId, requester.origin, approvalResultPrompt(settlement))
+    .catch((error: unknown) => console.error("worker failed", { threadId: requester.threadId, error }));
+}
+
+const approvals = new ApprovalDesk({
+  approverIds: new Set([config.ownerId]),
+  cards: {
+    post: (requester, request) =>
+      requester.kind === "main"
+        ? mainChannelConversation.postApprovalRequest(mainChannelId, request)
+        : conversation.postApprovalRequest(requester.threadId, request),
+    settle: (card, request, outcome) => conversation.settleApprovalRequest(card, request, outcome),
+  },
+  store: approvalFile.store,
+  initial: approvalFile.state,
+  timeoutMs: config.approvalTimeoutMs,
+  maxPending: MAX_PENDING_APPROVALS,
+  now: () => Date.now(),
+  newId: () => crypto.randomUUID(),
+  onSettled: deliverApprovalResult,
+});
 const mainTools = createMainToolHandlers({
   conversation: {
     post: personas.speaking(mainPersona, (text: string) => postMainText(bot.channel(mainChannelId), text)),
@@ -278,13 +309,7 @@ const deploy =
           unitsDir: config.supervisor.unitsDir,
           reloadUnits: async () => void (await run("systemctl", ["--user", "daemon-reload"])),
         }),
-        askOwner: (sha, supervisorChanges) =>
-          askOwner(
-            mainChannelConversation,
-            mainChannelId,
-            { id: crypto.randomUUID(), toolName: "mcp__banto__deploy", input: deployCardInput(sha, supervisorChanges) },
-            new AbortController().signal,
-          ),
+        requestApproval: (input) => approvals.request({ kind: "main" }, "mcp__banto__deploy", input),
       });
 const nixosRepo = config.nixosRepo;
 const nixosSwitchUnit = (sha: string) => `nixos-switch@${sha}.service`;
@@ -319,13 +344,7 @@ const nixosSwitch =
     ? undefined
     : createNixosSwitchHandler({
         mainHead: async () => (await run("git", ["ls-remote", nixosRepo, "refs/heads/main"])).stdout.split("\t")[0] ?? "",
-        askOwner: (sha) =>
-          askOwner(
-            mainChannelConversation,
-            mainChannelId,
-            { id: crypto.randomUUID(), toolName: "mcp__banto__nixos_switch", input: { sha } },
-            new AbortController().signal,
-          ),
+        requestApproval: (input) => approvals.request({ kind: "main" }, "mcp__banto__nixos_switch", input),
         switcher: nixosSwitchWatcher,
       });
 const delegate = createDelegateHandler({
@@ -413,7 +432,10 @@ const mainSession = new MainSession({
   // post_image を入れる理由: 上げられるのは番頭の画像の置き場の中の画像だけで、それ以外は道具の中で断るため（ADR-0023）
   allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__post_image", "mcp__banto__deploy", "mcp__banto__nixos_switch", "mcp__banto__delegate", "mcp__banto__answer"],
   appendSystemPrompt: MAIN_INSTRUCTIONS,
-  askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),
+  requestApproval: async (toolName, input) => {
+    const result = await approvals.request({ kind: "main" }, toolName, input);
+    return result.kind === "granted" ? { behavior: "allow" } : { behavior: "deny", message: pendingDenial(result, MAIN_APPROVAL_FOLLOW_UP) };
+  },
   claudeExecutable: config.claudeExecutable,
   status: mainStatus,
   ...(mainSandbox === undefined ? {} : { sandbox: mainSandbox }),
@@ -475,16 +497,18 @@ bot.onNewMessage(onMessage);
 bot.onNewMention(onMessage);
 bot.onAction([APPROVE_ACTION_ID, DENY_ACTION_ID], async (event) => {
   if (event.value === undefined) return;
-  const result = approvals.decide(event.value, event.user.userId, event.actionId === APPROVE_ACTION_ID ? "allow" : "deny");
+  const result = await approvals.decide(event.value, event.user.userId, event.actionId === APPROVE_ACTION_ID ? "allow" : "deny");
   if (result !== "accepted") console.warn("approval action ignored", { result, userId: event.user.userId });
 });
 
-// 手代と同じキューを使う理由: 動いている・承認や相談を待っている手代の worktree を消さず、片付け中に届いた返信を後に回すため
+// 手代と同じキューを使う理由: 動いている・相談を待っている手代の worktree を消さず、片付け中に届いた返信を後に回すため。
+// 承認を待つ手代は run を終えているので busy ではないが、片付けても決着のあとの再開で作り直せる
 const worktreeSweeper = new WorktreeSweeper({ sessions, queue: workQueue, workspaces, idleMs: config.worktreeIdleMs, now: () => Date.now() });
 
 let stopping = false;
 let deployResultTimer: ReturnType<typeof setInterval> | undefined;
 let worktreeSweepTimer: ReturnType<typeof setInterval> | undefined;
+let approvalSweepTimer: ReturnType<typeof setInterval> | undefined;
 
 function logSweepResult({ threadId, cwd, result }: SweepResult): void {
   if (result.kind === "removed") console.log("worktree removed; the branch is kept", { threadId, cwd, unpushedCommits: result.unpushedCommits });
@@ -514,6 +538,10 @@ function sweepImages(): void {
     .catch((error: unknown) => console.error("image sweep failed", { error }));
 }
 
+function expireApprovals(): void {
+  approvals.expire().catch((error: unknown) => console.error("approval sweep failed", { error }));
+}
+
 function checkDeployResult(): void {
   deployResults.check().catch((error: unknown) => console.error("deploy result check failed", { error }));
 }
@@ -526,11 +554,12 @@ async function shutdown(signal: string): Promise<void> {
   // 見張りの記録は残すので、立ち上がり直したあとに続きを見張る
   nixosSwitchWatcher?.stop();
   clearInterval(worktreeSweepTimer);
+  // 承認のカードと許可は記録に残し、立ち上がり直したあとも効かせる（ADR-0027）。取り消さない
+  clearInterval(approvalSweepTimer);
   worktreeSweeper.stop();
   await rm(config.readyPath, { force: true });
   const drained = router.shutdown();
-  // 承認待ちを取り消す理由: 主人がいないと承認は決まらず、待つと再起動が止まったままになるため。取り消した操作は実行しない
-  approvals.cancelAll();
+  // 相談の待ちを取り消す理由: 番頭のセッションも止まるので答えは来ず、待つと再起動が止まったままになるため
   delegatedWorkers.cancelQuestions();
   mainSession.stop();
   await Promise.race([drained, new Promise((resolve) => setTimeout(resolve, SHUTDOWN_GRACE_MS))]);
@@ -552,6 +581,9 @@ await router
   .recover()
   .then((recovered) => recovered.forEach(logRecoveredRun))
   .catch((error: unknown) => console.error("recovering interrupted workers failed", { error }));
+// 手代の再開のあとに見回る理由: 止まっていたあいだに切れた承認を知らせて手代を再開するとき、再開済みの run と順番を揃えるため
+expireApprovals();
+approvalSweepTimer = setInterval(expireApprovals, APPROVAL_SWEEP_INTERVAL_MS);
 caughtUp = catchUpMain().catch((error: unknown) => console.error("main catch-up failed", { error }));
 void keepMainRunning();
 // 起動時に一度読むだけにしない理由: 監督役が結果を書くのは本体が ready を書いて 30 秒様子を見たあとで、起動した時点ではまだ無いため。
