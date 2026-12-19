@@ -21,7 +21,7 @@ export type PullRequestRef = { number: number; url: string; headSha: string };
 /**
  * レビューの段を終えられなかった理由の決まったコード。journald で数えて、どこで止まりやすいかを追えるようにする。
  * レビュー役の 1 回: checkout-failed・materials-failed・plugin-missing・timeout・aborted・skill-not-used・not-structured・reviewer-error・api-key。
- * 段: no-target・pr-lookup-failed・pr-mismatch・pr-missing・fix-failed・restore-failed・stage-timeout
+ * 段: no-target・pr-lookup-failed・pr-mismatch・pr-missing・no-pr・fix-failed・restore-failed・stage-timeout
  */
 export type ReviewFailureReason =
   | "checkout-failed"
@@ -37,6 +37,7 @@ export type ReviewFailureReason =
   | "pr-lookup-failed"
   | "pr-mismatch"
   | "pr-missing"
+  | "no-pr"
   | "fix-failed"
   | "restore-failed"
   | "stage-timeout";
@@ -54,6 +55,7 @@ export type ReviewOutcome =
  * レビューの段の結果。番頭への worker-report に付ける（ADR-0026）。
  * pr が無いのは、PR を探すこと自体に失敗したとき。verdict は最後に終えたレビューの結果。
  * alerts は banto が差分から見つけた相談の理由、sensitiveFixPaths は手代に直させた指摘のうち機微なパスにあるもの。
+ * reason は、段を終えられなかったときの決まったコード（error と組で付く）。番頭が何で止まったかを文を読まずに分けられるようにする
  */
 export type ReviewReport = {
   pr?: PullRequestRef;
@@ -62,6 +64,7 @@ export type ReviewReport = {
   verdict?: ReviewVerdict;
   alerts?: string[];
   sensitiveFixPaths?: string[];
+  reason?: ReviewFailureReason;
   error?: string;
 };
 
@@ -99,6 +102,14 @@ export const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
   // 信頼と承認（手代と番頭のセッションの権限・環境変数・作業場所）
   /^src\/worker\/(?:accept|approval|target|workspace|file-access|env|env-keys|agent)\.ts$/,
   /^src\/main\/session\.ts$/,
+  // 送り手の判定と承認のカード（会話の場から届くものを主人のものと決め、カードを描く）
+  /^src\/main\/inbox\.ts$/,
+  /^src\/adapters\/chat\/(?:translate|render|conversation)\.ts$/,
+  // 番頭の道具と手代への依頼、worktree の片付け
+  /^src\/main\/(?:delegate|tools)\.ts$/,
+  /^src\/worker\/(?:worktree-sweeper|plan)\.ts$/,
+  // banto のプロセスで動く git の入口
+  /^src\/git\.ts$/,
   /^src\/(?:.+\/)?[^/]*(?:sandbox|permission|guard|hook|approval)[^/]*$/i,
   // 役割の文
   /^src\/(?:main|worker)\/instructions\.ts$/,

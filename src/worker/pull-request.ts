@@ -1,7 +1,14 @@
+import { checkoutRepo, type Git, type GitRepo } from "../git";
 import type { PullRequestRef } from "./review";
 import type { RepoTarget } from "./target";
 
 export type CommandRunner = (command: string, args: string[], options: { cwd: string; timeout: number }) => Promise<{ stdout: string }>;
+
+/**
+ * 手代の worktree。checkout は元の checkout、repo は worktree を名指した git の場所（src/git.ts）。
+ * git に worktree の .git のファイルから探させない理由は workspace.ts の worktreeRepo と同じ
+ */
+export type WorkerWorktree = { checkout: string; repo: GitRepo };
 
 /** gh と git の 1 回の呼び出しの期限。GitHub が応えないときに、レビューの段がいつまでも止まらないようにする */
 export const GH_TIMEOUT_MS = 2 * 60 * 1000;
@@ -15,14 +22,20 @@ const PR_URL = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)$/;
 /**
  * worktree の今のブランチに紐づく、開いた PR を引く（ADR-0026）。
  * 報告の文の URL を使わない理由: 手代は参考にした別の PR の URL も書くので、どれがこの仕事の PR か決められないため。
- * PR が無ければ undefined を返す。gh そのものが失敗したら（ネットワークなど）PR の有無が分からないので投げる。
+ * ブランチを banto の git で読んで gh に名指す理由: gh に手代の worktree で git を動かさせないため。
+ * PR が無ければ（HEAD がブランチに無いときも）undefined を返す。gh そのものが失敗したら（ネットワークなど）PR の有無が分からないので投げる。
  * 依頼のリポジトリの PR でない、head が fork、head が worktree の HEAD と違う、のどれかなら、
  * 別の PR を取り違えてレビューしないよう投げる
  */
-export async function findPullRequest(cwd: string, target: Pick<RepoTarget, "org" | "repo">, run: CommandRunner): Promise<PullRequestRef | undefined> {
+export async function findPullRequest(worktree: WorkerWorktree, target: Pick<RepoTarget, "org" | "repo">, run: CommandRunner, git: Git): Promise<PullRequestRef | undefined> {
+  const branch = await currentBranch(worktree, git);
+  if (branch === undefined) return undefined;
   let stdout: string;
   try {
-    ({ stdout } = await run("gh", ["pr", "view", "--json", "number,url,state,headRefOid,isCrossRepository"], { cwd, timeout: GH_TIMEOUT_MS }));
+    ({ stdout } = await run("gh", ["pr", "view", branch, "--repo", `${target.org}/${target.repo}`, "--json", "number,url,state,headRefOid,isCrossRepository"], {
+      cwd: worktree.checkout,
+      timeout: GH_TIMEOUT_MS,
+    }));
   } catch (error) {
     const stderr = commandError(error);
     if (NO_PULL_REQUEST.test(stderr)) return undefined;
@@ -38,9 +51,30 @@ export async function findPullRequest(cwd: string, target: Pick<RepoTarget, "org
     throw new PullRequestMismatchError(`PR（${url}）が依頼のリポジトリ（${target.org}/${target.repo}）のものではありません`);
   }
   if (isCrossRepository) throw new PullRequestMismatchError(`PR（${url}）の head が fork にあります`);
-  const head = (await run("git", ["rev-parse", "HEAD"], { cwd, timeout: GH_TIMEOUT_MS })).stdout.trim();
+  const head = (await gitOrThrow(git, ["rev-parse", "HEAD"], worktree.checkout, worktree.repo)).trim();
   if (head !== headRefOid) throw new PullRequestMismatchError(`PR の head（${headRefOid}）が worktree の HEAD（${head}）と違います。push していない変更か、別の PR です`);
   return { number, url, headSha: headRefOid };
+}
+
+/**
+ * worktree の今のブランチが origin に push されているか。PR が見つからないときに、相談にするかを決めるのに使う（ADR-0026）。
+ * HEAD がブランチに無ければ false。origin に届かなければ投げる
+ */
+export async function isBranchPushed(worktree: WorkerWorktree, git: Git): Promise<boolean> {
+  const branch = await currentBranch(worktree, git);
+  if (branch === undefined) return false;
+  const listed = await gitOrThrow(git, ["ls-remote", "--heads", "origin", `refs/heads/${branch}`], worktree.checkout, checkoutRepo(worktree.checkout));
+  return listed.trim() !== "";
+}
+
+async function currentBranch(worktree: WorkerWorktree, git: Git): Promise<string | undefined> {
+  const branch = await git(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: worktree.checkout, repo: worktree.repo, timeout: GH_TIMEOUT_MS }).then(
+    (stdout) => stdout.trim(),
+    () => undefined,
+  );
+  if (branch === undefined || branch === "") return undefined;
+  if (!BRANCH_NAME.test(branch)) throw new Error("worktree のブランチの名前の形を読めませんでした");
+  return branch;
 }
 
 /** banto が取った、レビュー役に読ませるもの。files は差分にあるファイル、projectInstructions はリポジトリの CLAUDE.md の写し */
@@ -55,14 +89,20 @@ const BRANCH_NAME = /^(?!-)[A-Za-z0-9._/-]+$/;
 const REGULAR_FILE_MODES = new Set(["100644", "100755"]);
 
 /**
- * レビュー役に渡す差分と PR の情報を取る（ADR-0026）。checkout は head の SHA を切り出した使い捨ての checkout。
+ * レビュー役に渡す差分と PR の情報を取る（ADR-0026）。checkout は主人の作業場所の checkout（手代の worktree の元）。
+ * 使い捨ての checkout で取らない理由: 取るものはどれもコミットと ref だけで決まり、作業ツリーが要らないため。
  * banto の側で取る理由: レビュー役に Bash を持たせないため。
  * 差分とファイルの一覧を gh pr diff ではなく git で取る理由: 名前を変えたファイルの元の名前、バイナリ、mode だけの変更、
  * 引用の要る名前まで、-z の出力で漏れなく取るため。
  * 取れなければ投げる。差分を読めないまま「問題なし」にさせないため
  */
-export async function fetchReviewMaterials(checkout: string, pr: PullRequestRef, run: CommandRunner): Promise<ReviewMaterials> {
-  const detailsText = await runOrThrow(run, "gh", ["pr", "view", String(pr.number), "--json", "title,body,baseRefName,baseRefOid,headRefName,headRefOid"], checkout);
+export async function fetchReviewMaterials(checkout: string, pr: PullRequestRef, run: CommandRunner, git: Git): Promise<ReviewMaterials> {
+  const repo = checkoutRepo(checkout);
+  const inCheckout = (args: string[]) => gitOrThrow(git, args, checkout, repo);
+  const [, owner, name] = PR_URL.exec(pr.url) ?? [];
+  if (owner === undefined || name === undefined) throw new Error(`PR の URL の形を読めませんでした: ${pr.url}`);
+  // --repo で名指す理由: gh に checkout の remote を git で読ませないため
+  const detailsText = await runOrThrow(run, "gh", ["pr", "view", String(pr.number), "--repo", `${owner}/${name}`, "--json", "title,body,baseRefName,baseRefOid,headRefName,headRefOid"], checkout);
   const details = JSON.parse(detailsText) as Record<string, unknown>;
   if (details.headRefOid !== pr.headSha) throw new Error(`差分を取るあいだに PR の head が ${pr.headSha} から動きました`);
   const { baseRefName, baseRefOid } = details;
@@ -70,13 +110,13 @@ export async function fetchReviewMaterials(checkout: string, pr: PullRequestRef,
     throw new Error("PR の base の名前か SHA の形を読めませんでした");
   }
   // base を取ってくる理由: worktree を作ったあとに base が進んでいると、手元に base の SHA が無く merge-base を引けないため
-  await runOrThrow(run, "git", ["fetch", "--quiet", "--no-tags", "origin", `refs/heads/${baseRefName}`], checkout);
-  const mergeBase = (await runOrThrow(run, "git", ["merge-base", baseRefOid, pr.headSha], checkout)).trim();
-  const files = parseNameStatus(await runOrThrow(run, "git", ["diff", "--name-status", "-z", "--find-renames", "--no-ext-diff", mergeBase, pr.headSha], checkout));
+  await inCheckout(["fetch", "--quiet", "--no-tags", "origin", `refs/heads/${baseRefName}`]);
+  const mergeBase = (await inCheckout(["merge-base", baseRefOid, pr.headSha])).trim();
+  const files = parseNameStatus(await inCheckout(["diff", "--name-status", "-z", "--find-renames", "--no-ext-diff", mergeBase, pr.headSha]));
   if (files.length === 0) throw new Error(`PR #${pr.number} に変えたファイルがありません`);
   // --no-ext-diff と --no-textconv を付ける理由: PR の .gitattributes から、主人の設定にある外部の diff を動かさせないため
-  const diff = await runOrThrow(run, "git", ["diff", "--patch", "--find-renames", "--no-ext-diff", "--no-textconv", mergeBase, pr.headSha], checkout);
-  const projectInstructions = await readProjectInstructions(checkout, pr.headSha, run);
+  const diff = await inCheckout(["diff", "--patch", "--find-renames", "--no-ext-diff", "--no-textconv", mergeBase, pr.headSha]);
+  const projectInstructions = await readProjectInstructions(pr.headSha, inCheckout);
   return {
     diff,
     details: JSON.stringify({ ...details, changedFiles: files }, null, 2),
@@ -108,13 +148,21 @@ export function parseNameStatus(output: string): string[] {
  * worktree のファイルを読まない理由: worktree のファイルは、PR の head の中身と同じとは限らないため。
  * 普通のファイルでないもの（symlink や submodule）は、中身も渡さない
  */
-async function readProjectInstructions(checkout: string, headSha: string, run: CommandRunner): Promise<string | undefined> {
-  const entry = await runOrThrow(run, "git", ["ls-tree", "-l", "-z", headSha, "--", "CLAUDE.md"], checkout);
+async function readProjectInstructions(headSha: string, inCheckout: (args: string[]) => Promise<string>): Promise<string | undefined> {
+  const entry = await inCheckout(["ls-tree", "-l", "-z", headSha, "--", "CLAUDE.md"]);
   const match = /^(\d{6}) blob ([0-9a-f]{40}) +(\d+)\tCLAUDE\.md\0?$/.exec(entry);
   if (match === null) return undefined;
   const [, mode = "", blob = "", size = ""] = match;
   if (!REGULAR_FILE_MODES.has(mode) || Number(size) > MAX_PROJECT_INSTRUCTIONS_BYTES) return undefined;
-  return runOrThrow(run, "git", ["cat-file", "blob", blob], checkout);
+  return inCheckout(["cat-file", "blob", blob]);
+}
+
+async function gitOrThrow(git: Git, args: string[], cwd: string, repo: GitRepo): Promise<string> {
+  try {
+    return await git(args, { cwd, repo, timeout: GH_TIMEOUT_MS });
+  } catch (error) {
+    throw new Error(commandError(error));
+  }
 }
 
 async function runOrThrow(run: CommandRunner, command: string, args: string[], cwd: string): Promise<string> {

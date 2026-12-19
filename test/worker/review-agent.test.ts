@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -47,6 +47,7 @@ type Extra = {
   timeoutMs?: number;
   createWorkspace?: () => Promise<never>;
   pluginSource?: string | undefined;
+  env?: Record<string, string>;
 };
 
 function runner(script: Script, extra: Extra = {}) {
@@ -58,7 +59,7 @@ function runner(script: Script, extra: Extra = {}) {
     return script(params.options, params.prompt);
   };
   const review = createReviewRunner({
-    env: { HOME: "/home/someone", BANTO_SECRET: "x" },
+    env: extra.env ?? { HOME: "/home/someone", BANTO_SECRET: "x" },
     query,
     newSessionId: () => "review-session",
     materials: extra.materials ?? (async () => MATERIALS),
@@ -100,6 +101,63 @@ function reviews(result: Record<string, unknown>): Script {
 }
 
 describe("createReviewRunner", () => {
+  it("差分と PR の情報は、使い捨ての checkout ではなく、切り出した元の checkout で取らせる", async () => {
+    const seen: string[] = [];
+    const { review } = runner(reviews({ structured_output: CLEAN }), {
+      materials: async (source) => {
+        seen.push(source);
+        return MATERIALS;
+      },
+    });
+
+    await review(CWD, PR, () => {});
+
+    expect(seen).toEqual([CWD]);
+  });
+
+  it("レビュー役の env から、設定や plugin を読み込ませる Claude Code の変数を外す", async () => {
+    const { review, calls } = runner(reviews({ structured_output: CLEAN }), {
+      env: {
+        HOME: "/home/someone",
+        CLAUDE_CONFIG_DIR: "/x",
+        CLAUDE_CODE_PLUGIN_DIRS: "/x",
+        CLAUDE_CODE_EXPERIMENTAL_SOMETHING: "1",
+        CLAUDE_PLUGIN_ROOT: "/x",
+        CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: "1",
+        ANTHROPIC_BASE_URL: "https://example.invalid",
+        CLAUDE_CODE_USE_BEDROCK: "1",
+      },
+    });
+
+    await review(CWD, PR, () => {});
+
+    expect(calls[0]?.options.env).toEqual({ HOME: "/home/someone" });
+  });
+
+  it.each(["security-reviewer", "sre-reviewer"])("必須の専門レビュワー（%s）を写せなければ、レビュー役を起こさずに plugin-missing で失敗にする", async (name) => {
+    await rm(join(pluginSource, "agents", `${name}.md`));
+    const { review, calls } = runner(reviews({ structured_output: CLEAN }));
+
+    const outcome = await review(CWD, PR, () => {});
+
+    expect(outcome).toMatchObject({ ok: false, reason: "plugin-missing", error: expect.stringContaining(name) });
+    expect(calls).toEqual([]);
+  });
+
+  it("必須でない専門レビュワーを写せなかったときは、名前を warn で出して続ける", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { review } = runner(reviews({ structured_output: CLEAN }));
+
+      const outcome = await review(CWD, PR, () => {});
+
+      expect(outcome.ok).toBe(true);
+      expect(warn).toHaveBeenCalledWith("specialist reviewers missing from plugin", expect.objectContaining({ missing: expect.arrayContaining(["api-design-reviewer"]) }));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("手代の worktree から head を切り出した使い捨ての checkout で、新しいセッションのレビュー役に、webapp-review でその PR をレビューするよう頼み、終わったら消す", async () => {
     const { review, calls, workspaces, removed } = runner(reviews({ structured_output: CLEAN }));
 

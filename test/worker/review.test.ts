@@ -199,6 +199,17 @@ describe("isSensitivePath", () => {
     "src/worker/AGENTS.md",
     "docs/.claude/settings.json",
     "test/.claude/skills/x/SKILL.md",
+    // 送り手の判定・承認のカード・番頭の道具と手代への依頼・片付け
+    "src/main/inbox.ts",
+    "src/main/delegate.ts",
+    "src/main/tools.ts",
+    "src/adapters/chat/translate.ts",
+    "src/adapters/chat/render.ts",
+    "src/adapters/chat/conversation.ts",
+    "src/worker/worktree-sweeper.ts",
+    "src/worker/plan.ts",
+    // banto が呼ぶ git の入口
+    "src/git.ts",
   ])("機微なパスとみなす: %s", (path) => {
     expect(isSensitivePath(path)).toBe(true);
   });

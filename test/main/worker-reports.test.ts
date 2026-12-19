@@ -67,6 +67,14 @@ describe("DelegatedWorkers", () => {
       expect(pushed[0]).toContain('<review rounds="0" fixes="0" outcome="failed" escalate="true">\nレビューを終えられませんでした: PR を探せませんでした: gh\n相談する理由: banto のレビューを終えられなかった');
     });
 
+    it("push したのに PR が見つからなかったら、reason に no-pr を付けて failed にし、escalate を true にする", () => {
+      const { workers, pushed } = setup();
+
+      workers.observer.finished(DELEGATED, { ok: true, result: "済み" }, { rounds: 0, fixes: 0, reason: "no-pr", error: "作業ブランチは push されていますが、開いた PR が見つかりませんでした" });
+
+      expect(pushed[0]).toContain('<review rounds="0" fixes="0" outcome="failed" escalate="true" reason="no-pr">');
+    });
+
     it("レビュー役が相談を求めたら escalate を true にし、理由をエスケープして添える", () => {
       const { workers, pushed } = setup();
 

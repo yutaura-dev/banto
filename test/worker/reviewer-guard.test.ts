@@ -38,6 +38,14 @@ describe("reviewerToolDecision", () => {
     ]);
   });
 
+  it("専門レビュワーを頼むときは、description・prompt・subagent_type だけを受け付ける", () => {
+    expect(reviewerToolDecision("Agent", { subagent_type: "security-reviewer", prompt: "x", description: "d" }).allow).toBe(true);
+  });
+
+  it.each(["name", "team_name", "mode", "cwd", "unknown_future_option"])("専門レビュワーでも、許可していない入力（%s）が付いていたら断る", (key) => {
+    expect(reviewerToolDecision("Agent", { subagent_type: "security-reviewer", prompt: "x", [key]: "x" }).allow).toBe(false);
+  });
+
   it.each(["isolation", "run_in_background", "model"])("専門レビュワーでも %s が付いていたら断る", (key) => {
     expect(reviewerToolDecision("Agent", { subagent_type: "security-reviewer", prompt: "x", [key]: key === "run_in_background" ? false : "x" }).allow).toBe(false);
   });

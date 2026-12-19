@@ -812,15 +812,26 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
     | { ok: true; verdict: Verdict; alerts?: string[]; deniedTools?: string[] }
     | { ok: false; reason: ReviewFailureReason; error: string; files?: string[]; alerts?: string[] };
 
-  function fakeReviewer(outcomes: FakeOutcome[], pr: typeof PR | "none" | Error = PR, during?: (signal: AbortSignal) => void | Promise<void>) {
+  function fakeReviewer(
+    outcomes: FakeOutcome[],
+    pr: typeof PR | "none" | Error = PR,
+    during?: (signal: AbortSignal) => void | Promise<void>,
+    pushed: boolean | Error = false,
+    onFind?: () => void | Promise<void>,
+  ) {
     const finds: { cwd: string; target: unknown }[] = [];
     const reviews: ReviewCall[] = [];
     const signals: AbortSignal[] = [];
     const reviewer: PullRequestReviewer = {
       find: async (cwd, target) => {
         finds.push({ cwd, target });
+        await onFind?.();
         if (pr instanceof Error) throw pr;
         return pr === "none" ? undefined : pr;
+      },
+      pushed: async () => {
+        if (pushed instanceof Error) throw pushed;
+        return pushed;
       },
       review: async (cwd, pr, onEvent, signal) => {
         reviews.push({ cwd, pr });
@@ -862,6 +873,52 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
 
     expect(reviews).toEqual([]);
     expect(observed).toEqual([{ event: "finished", threadId: THREAD, detail: { ok: true, result: "調べました" }, review: undefined }]);
+  });
+
+  it("作業ブランチが push されているのに PR が見つからなければ、no-pr の失敗として番頭に渡し、相談にさせる", async () => {
+    const { reviewer, reviews } = fakeReviewer([], "none", undefined, true);
+    const { router, observed, reviewLogs } = setup(async () => ({ ok: true, result: "push しました" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+
+    expect(reviews).toEqual([]);
+    expect(observed).toEqual([
+      { event: "finished", threadId: THREAD, detail: { ok: true, result: "push しました" }, review: { rounds: 0, fixes: 0, reason: "no-pr", error: expect.stringContaining("PR") } },
+    ]);
+    expect(reviewLogs).toEqual([{ event: "stage", fields: expect.objectContaining({ outcome: "failed", reason: "no-pr" }) }]);
+  });
+
+  it("PR が見つからず、push されたかも確かめられなければ、pr-lookup-failed の失敗として番頭に渡す", async () => {
+    const { reviewer } = fakeReviewer([], "none", undefined, new Error("could not read from remote"));
+    const { router, observed, reviewLogs } = setup(async () => ({ ok: true, result: "済みました" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+
+    expect(observed[0]?.review).toMatchObject({ reason: "pr-lookup-failed", error: expect.stringContaining("remote") });
+    expect(reviewLogs).toEqual([{ event: "stage", fields: expect.objectContaining({ outcome: "failed", reason: "pr-lookup-failed" }) }]);
+  });
+
+  it("PR を探しているあいだに止める合図が来たら、レビューを始めずに記録を残して止まる", async () => {
+    let routerRef: WorkerRouter | undefined;
+    const { reviewer, reviews } = fakeReviewer([{ ok: true, verdict: CLEAN }], PR, undefined, false, () => void routerRef?.shutdown());
+    const { router, journal, observed } = setup(async () => ({ ok: true, result: "済みました" }), 1_000, undefined, reviewer);
+    routerRef = router;
+
+    await delegate(router);
+
+    expect(reviews).toEqual([]);
+    expect(observed.filter(({ event }) => event === "finished")).toEqual([]);
+    expect(journal.get(THREAD)?.review).toMatchObject({ reviews: 0, fixing: false });
+  });
+
+  it("段のログの elapsedMs は、段に入った時刻（再起動をまたいでも残る startedAt）から測る", async () => {
+    let clock = 100;
+    const { reviewer } = fakeReviewer([{ ok: true, verdict: CLEAN }], PR, () => void (clock = 400));
+    const { router, reviewLogs } = setup(async () => ({ ok: true, result: "済みました" }), 1_000, undefined, reviewer, { now: () => clock });
+
+    await delegate(router);
+
+    expect(reviewLogs.find(({ event }) => event === "stage")?.fields.elapsedMs).toBe(300);
   });
 
   it("主人が直接始めた run はレビューしない", async () => {
@@ -948,7 +1005,7 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
     if (recovered?.kind === "resumed") await recovered.done;
 
     expect(finds).toEqual([]);
-    expect(observed.at(-1)?.review).toEqual({ rounds: 0, fixes: 0, error: expect.stringContaining("リポジトリ") });
+    expect(observed.at(-1)?.review).toEqual({ rounds: 0, fixes: 0, reason: "no-target", error: expect.stringContaining("リポジトリ") });
   });
 
   it("レビュー役が失敗したら、直させずに、失敗したことを付けて番頭に渡す", async () => {
@@ -958,7 +1015,7 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
     await delegate(router);
 
     expect(runs).toHaveLength(1);
-    expect(observed[0]?.review).toEqual({ pr: PR, rounds: 0, fixes: 0, error: expect.stringContaining("結果を返さなかった") });
+    expect(observed[0]?.review).toEqual({ pr: PR, rounds: 0, fixes: 0, reason: "not-structured", error: expect.stringContaining("結果を返さなかった") });
   });
 
   it("直す run が失敗したら、繰り返しをやめ、直前のレビューの結果と失敗したことを付けて番頭に渡す", async () => {
@@ -978,7 +1035,7 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
         event: "finished",
         threadId: THREAD,
         detail: { ok: true, result: "済みました" },
-        review: { pr: PR, rounds: 1, fixes: 0, verdict: MUST_FIX, error: expect.stringContaining("push できない") },
+        review: { pr: PR, rounds: 1, fixes: 0, verdict: MUST_FIX, reason: "fix-failed", error: expect.stringContaining("push できない") },
       },
     ]);
   });
@@ -989,7 +1046,7 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
 
     await delegate(router);
 
-    expect(observed[0]?.review).toEqual({ rounds: 0, fixes: 0, error: expect.stringContaining("HEAD") });
+    expect(observed[0]?.review).toEqual({ rounds: 0, fixes: 0, reason: "pr-lookup-failed", error: expect.stringContaining("HEAD") });
   });
 
   it("レビュー役の途中経過と、レビューの流れを手代のスレッドに残す", async () => {
@@ -1068,7 +1125,7 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
     if (recovered?.kind === "resumed") await recovered.done;
 
     expect(reviewLogs).toEqual([{ event: "stage", fields: expect.objectContaining({ outcome: "failed", reason: "restore-failed" }) }]);
-    expect(observed.at(-1)?.review).toEqual({ rounds: 0, fixes: 0, error: expect.stringContaining("ブランチが無い") });
+    expect(observed.at(-1)?.review).toEqual({ rounds: 0, fixes: 0, reason: "restore-failed", error: expect.stringContaining("ブランチが無い") });
   });
 
   it("レビュー役が差分を取れたあとに失敗したら、変えたファイルと相談の理由を番頭に渡す結果に載せる", async () => {
@@ -1077,7 +1134,7 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
 
     await delegate(router);
 
-    expect(observed[0]?.review).toEqual({ pr: PR, rounds: 0, fixes: 0, alerts: ["機微なパスを変えています: deploy/x"], error: expect.stringContaining("期限") });
+    expect(observed[0]?.review).toEqual({ pr: PR, rounds: 0, fixes: 0, alerts: ["機微なパスを変えています: deploy/x"], reason: "timeout", error: expect.stringContaining("期限") });
   });
 
   it("段全体の期限の既定は 90 分", () => {
@@ -1093,7 +1150,7 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
 
     expect(reviews).toHaveLength(1);
     expect(runs).toHaveLength(1);
-    expect(observed[0]?.review).toEqual({ pr: PR, rounds: 1, fixes: 0, verdict: MUST_FIX, error: expect.stringContaining("期限") });
+    expect(observed[0]?.review).toEqual({ pr: PR, rounds: 1, fixes: 0, verdict: MUST_FIX, reason: "stage-timeout", error: expect.stringContaining("期限") });
     expect(reviewLogs.at(-1)?.fields.reason).toBe("stage-timeout");
   });
 
@@ -1107,7 +1164,7 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
     if (recovered?.kind === "resumed") await recovered.done;
 
     expect(reviews).toEqual([]);
-    expect(observed.at(-1)?.review).toEqual({ rounds: 0, fixes: 0, error: expect.stringContaining("期限") });
+    expect(observed.at(-1)?.review).toEqual({ rounds: 0, fixes: 0, reason: "stage-timeout", error: expect.stringContaining("期限") });
   });
 
   it("段全体の期限が来たら、走っているレビューを止める合図を送る", async () => {
@@ -1156,6 +1213,7 @@ describe("WorkerRouter の、番頭が頼んだ手代の PR のレビュー（AD
       undefined,
       {
         find: reviewer.find,
+        pushed: reviewer.pushed,
         review: async (cwd, pr, onEvent, signal) => {
           seen.push(journalRef?.get(THREAD)?.review);
           return reviewer.review(cwd, pr, onEvent, signal);

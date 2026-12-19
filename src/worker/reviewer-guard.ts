@@ -38,9 +38,10 @@ export const SPECIALIST_REVIEWERS: readonly string[] = [
 
 export const REVIEWER_PLUGIN_NAME = "yutaura-toolkit";
 
-// 断る理由: isolation は手代の worktree などを作らせ、run_in_background は期限と結果の確かめの外で動かし、
-// model は主人の決めたモデルの外で動かすため。どれも webapp-review の専門レビュワーには要らない
-const FORBIDDEN_SUBAGENT_OPTIONS = ["isolation", "run_in_background", "model"];
+// 専門レビュワーを頼むときに受け付ける入力。許可リストにする理由: isolation（worktree を作らせる）・run_in_background
+// （期限と結果の確かめの外で動かす）・model（主人の決めたモデルの外で動かす）のように、道具の版が上がると増える入力を、
+// 一つずつ断り漏らさないため。webapp-review が専門レビュワーを頼むのに要るのは、この 3 つだけ
+const ALLOWED_SUBAGENT_INPUTS: ReadonlySet<string> = new Set(["description", "prompt", "subagent_type"]);
 
 const WEBAPP_REVIEW_SKILLS: ReadonlySet<string> = new Set(["yutaura-toolkit:webapp-review", "webapp-review"]);
 
@@ -62,7 +63,7 @@ function subagentDecision(input: Record<string, unknown>): ToolDecision {
   if (typeof name !== "string" || !SPECIALIST_REVIEWERS.includes(name)) {
     return { allow: false, reason: `レビュー役が頼めるのは専門レビュワー（${SPECIALIST_REVIEWERS.join(", ")}）だけです` };
   }
-  const forbidden = FORBIDDEN_SUBAGENT_OPTIONS.filter((key) => input[key] !== undefined);
+  const forbidden = Object.keys(input).filter((key) => !ALLOWED_SUBAGENT_INPUTS.has(key) && input[key] !== undefined);
   if (forbidden.length > 0) return { allow: false, reason: `専門レビュワーを頼むときに ${forbidden.join("・")} は指定できません` };
   return { allow: true };
 }

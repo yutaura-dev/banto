@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import type { Git, GitRepo } from "../../src/git";
 import {
   fetchReviewMaterials,
   findPullRequest,
@@ -6,28 +7,39 @@ import {
   MAX_PROJECT_INSTRUCTIONS_BYTES,
   parseNameStatus,
   PullRequestMismatchError,
+  isBranchPushed,
   type CommandRunner,
 } from "../../src/worker/pull-request";
 
-const CWD = "/worktrees/o/r/s-1";
+const CHECKOUT_DIR = "/repos/o/r";
+const WORKTREE_REPO: GitRepo = { gitDir: "/repos/o/r/.git/worktrees/s-1", commonDir: "/repos/o/r/.git", workTree: "/worktrees/o/r/s-1" };
+const WORKTREE = { checkout: CHECKOUT_DIR, repo: WORKTREE_REPO };
+const BRANCH = "banto/s-1";
 const TARGET = { org: "o", repo: "r" };
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
 const PR_VIEW = { number: 12, url: "https://github.com/o/r/pull/12", state: "OPEN", headRefOid: HEAD, isCrossRepository: false };
 
-type Call = { command: string; args: string[]; cwd: string; timeout: number };
+type Call = { command: string; args: string[]; cwd: string; timeout: number | undefined; repo?: GitRepo };
 
 /** コマンドと最初の 2 つの引数（gh pr view、git rev-parse HEAD など）で、返す結果を決める */
 function runner(results: Record<string, { stdout: string } | Error>) {
   const calls: Call[] = [];
-  const run: CommandRunner = async (command, args, { cwd, timeout }) => {
-    calls.push({ command, args, cwd, timeout });
+  const answer = (command: string, args: string[]) => {
     const key = [command, ...args.slice(0, 2)].join(" ");
     const result = results[key];
     if (result === undefined) throw new Error(`想定していないコマンド: ${key}`);
     if (result instanceof Error) throw result;
     return result;
   };
-  return { run, calls };
+  const run: CommandRunner = async (command, args, { cwd, timeout }) => {
+    calls.push({ command, args, cwd, timeout });
+    return answer(command, args);
+  };
+  const git: Git = async (args, { cwd, timeout, repo }) => {
+    calls.push({ command: "git", args, cwd, timeout, ...(repo === undefined ? {} : { repo }) });
+    return answer("git", args).stdout;
+  };
+  return { run, git, calls };
 }
 
 function ghError(stderr: string): Error {
@@ -35,77 +47,129 @@ function ghError(stderr: string): Error {
 }
 
 function found(view: Record<string, unknown> = PR_VIEW, head = HEAD) {
-  return runner({ "gh pr view": { stdout: JSON.stringify(view) }, "git rev-parse HEAD": { stdout: `${head}\n` } });
+  return runner({
+    "git symbolic-ref --quiet": { stdout: `${BRANCH}\n` },
+    "gh pr view": { stdout: JSON.stringify(view) },
+    "git rev-parse HEAD": { stdout: `${head}\n` },
+  });
 }
 
 describe("findPullRequest", () => {
   it("worktree の今のブランチの PR を gh で引き、開いていれば番号と URL と head の SHA を返す", async () => {
-    const { run, calls } = found();
+    const { run, git, calls } = found();
 
-    const pr = await findPullRequest(CWD, TARGET, run);
+    const pr = await findPullRequest(WORKTREE, TARGET, run, git);
 
-    expect(calls[0]).toEqual({ command: "gh", args: ["pr", "view", "--json", "number,url,state,headRefOid,isCrossRepository"], cwd: CWD, timeout: GH_TIMEOUT_MS });
+    expect(calls[0]).toMatchObject({ command: "git", args: ["symbolic-ref", "--quiet", "--short", "HEAD"], repo: WORKTREE_REPO });
+    expect(calls[1]).toEqual({
+      command: "gh",
+      args: ["pr", "view", BRANCH, "--repo", "o/r", "--json", "number,url,state,headRefOid,isCrossRepository"],
+      cwd: CHECKOUT_DIR,
+      timeout: GH_TIMEOUT_MS,
+    });
+    expect(calls[2]).toMatchObject({ command: "git", args: ["rev-parse", "HEAD"], repo: WORKTREE_REPO });
     expect(pr).toEqual({ number: 12, url: "https://github.com/o/r/pull/12", headSha: HEAD });
   });
 
   it("gh と git には期限を付けて呼ぶ", async () => {
-    const { run, calls } = found();
+    const { run, git, calls } = found();
 
-    await findPullRequest(CWD, TARGET, run);
+    await findPullRequest(WORKTREE, TARGET, run, git);
 
     expect(calls.every((call) => call.timeout === GH_TIMEOUT_MS)).toBe(true);
   });
 
   it("リポジトリの名前の大文字小文字の違いは同じとみなす", async () => {
-    const { run } = found({ ...PR_VIEW, url: "https://github.com/O/R/pull/12" });
+    const { run, git } = found({ ...PR_VIEW, url: "https://github.com/O/R/pull/12" });
 
-    expect(await findPullRequest(CWD, TARGET, run)).toEqual({ number: 12, url: "https://github.com/O/R/pull/12", headSha: HEAD });
+    expect(await findPullRequest(WORKTREE, TARGET, run, git)).toEqual({ number: 12, url: "https://github.com/O/R/pull/12", headSha: HEAD });
   });
 
   it("PR の base のリポジトリが依頼の target と違えば投げる", async () => {
-    const { run } = found({ ...PR_VIEW, url: "https://github.com/other/r/pull/12" });
+    const { run, git } = found({ ...PR_VIEW, url: "https://github.com/other/r/pull/12" });
 
-    expect(findPullRequest(CWD, TARGET, run)).rejects.toThrow("依頼のリポジトリ");
-    expect(findPullRequest(CWD, TARGET, run)).rejects.toBeInstanceOf(PullRequestMismatchError);
+    expect(findPullRequest(WORKTREE, TARGET, run, git)).rejects.toThrow("依頼のリポジトリ");
+    expect(findPullRequest(WORKTREE, TARGET, run, git)).rejects.toBeInstanceOf(PullRequestMismatchError);
   });
 
   it("head が fork の PR なら投げる", async () => {
-    const { run } = found({ ...PR_VIEW, isCrossRepository: true });
+    const { run, git } = found({ ...PR_VIEW, isCrossRepository: true });
 
-    expect(findPullRequest(CWD, TARGET, run)).rejects.toThrow("fork");
-    expect(findPullRequest(CWD, TARGET, run)).rejects.toBeInstanceOf(PullRequestMismatchError);
+    expect(findPullRequest(WORKTREE, TARGET, run, git)).rejects.toThrow("fork");
+    expect(findPullRequest(WORKTREE, TARGET, run, git)).rejects.toBeInstanceOf(PullRequestMismatchError);
   });
 
   it("PR の head が worktree の HEAD と違えば投げる", async () => {
-    const { run } = found(PR_VIEW, "ffffffffffffffffffffffffffffffffffffffff");
+    const { run, git } = found(PR_VIEW, "ffffffffffffffffffffffffffffffffffffffff");
 
-    expect(findPullRequest(CWD, TARGET, run)).rejects.toThrow("HEAD");
-    expect(findPullRequest(CWD, TARGET, run)).rejects.toBeInstanceOf(PullRequestMismatchError);
+    expect(findPullRequest(WORKTREE, TARGET, run, git)).rejects.toThrow("HEAD");
+    expect(findPullRequest(WORKTREE, TARGET, run, git)).rejects.toBeInstanceOf(PullRequestMismatchError);
   });
 
   it("閉じたかマージ済みの PR は無いものとする", async () => {
-    const { run } = found({ ...PR_VIEW, state: "MERGED" });
+    const { run, git } = found({ ...PR_VIEW, state: "MERGED" });
 
-    expect(await findPullRequest(CWD, TARGET, run)).toBeUndefined();
+    expect(await findPullRequest(WORKTREE, TARGET, run, git)).toBeUndefined();
   });
 
   it("ブランチに PR が無ければ undefined を返す", async () => {
-    const { run } = runner({ "gh pr view": ghError('no pull requests found for branch "banto/s-1"') });
+    const { run, git } = runner({ "git symbolic-ref --quiet": { stdout: BRANCH }, "gh pr view": ghError('no pull requests found for branch "banto/s-1"') });
 
-    expect(await findPullRequest(CWD, TARGET, run)).toBeUndefined();
+    expect(await findPullRequest(WORKTREE, TARGET, run, git)).toBeUndefined();
   });
 
   it("それ以外の失敗は、PR の有無が分からないので投げる", async () => {
-    const { run } = runner({ "gh pr view": ghError("error connecting to api.github.com") });
+    const { run, git } = runner({ "git symbolic-ref --quiet": { stdout: BRANCH }, "gh pr view": ghError("error connecting to api.github.com") });
 
-    expect(findPullRequest(CWD, TARGET, run)).rejects.toThrow("api.github.com");
-    expect(findPullRequest(CWD, TARGET, run)).rejects.not.toBeInstanceOf(PullRequestMismatchError);
+    expect(findPullRequest(WORKTREE, TARGET, run, git)).rejects.toThrow("api.github.com");
+    expect(findPullRequest(WORKTREE, TARGET, run, git)).rejects.not.toBeInstanceOf(PullRequestMismatchError);
   });
 
   it("形の読めない出力は投げる", async () => {
-    const { run } = runner({ "gh pr view": { stdout: "{}" } });
+    const { run, git } = runner({ "git symbolic-ref --quiet": { stdout: BRANCH }, "gh pr view": { stdout: "{}" } });
 
-    expect(findPullRequest(CWD, TARGET, run)).rejects.toThrow();
+    expect(findPullRequest(WORKTREE, TARGET, run, git)).rejects.toThrow();
+  });
+
+  it("HEAD がブランチに無ければ、gh に尋ねずに undefined を返す", async () => {
+    const { run, git, calls } = runner({ "git symbolic-ref --quiet": new Error("not a symbolic ref") });
+
+    expect(await findPullRequest(WORKTREE, TARGET, run, git)).toBeUndefined();
+    expect(calls.some((call) => call.command === "gh")).toBe(false);
+  });
+
+  it("ブランチの名前が - で始まるなど形が読めなければ、gh に渡さずに投げる", async () => {
+    const { run, git, calls } = runner({ "git symbolic-ref --quiet": { stdout: "--upload-pack=x" } });
+
+    expect(findPullRequest(WORKTREE, TARGET, run, git)).rejects.toThrow("ブランチ");
+    expect(calls.some((call) => call.command === "gh")).toBe(false);
+  });
+});
+
+describe("isBranchPushed", () => {
+  it("今のブランチが origin にあれば true を返す。origin は元の checkout の設定で引く", async () => {
+    const { git, calls } = runner({ "git symbolic-ref --quiet": { stdout: BRANCH }, "git ls-remote --heads": { stdout: `${HEAD}\trefs/heads/${BRANCH}\n` } });
+
+    expect(await isBranchPushed(WORKTREE, git)).toBe(true);
+    expect(calls[1]).toMatchObject({ args: ["ls-remote", "--heads", "origin", `refs/heads/${BRANCH}`], repo: { gitDir: "/repos/o/r/.git" } });
+  });
+
+  it("origin に無ければ false を返す", async () => {
+    const { git } = runner({ "git symbolic-ref --quiet": { stdout: BRANCH }, "git ls-remote --heads": { stdout: "" } });
+
+    expect(await isBranchPushed(WORKTREE, git)).toBe(false);
+  });
+
+  it("HEAD がブランチに無ければ false を返す", async () => {
+    const { git } = runner({ "git symbolic-ref --quiet": new Error("not a symbolic ref") });
+
+    expect(await isBranchPushed(WORKTREE, git)).toBe(false);
+  });
+
+  it("origin に届かなければ投げる", async () => {
+    const { git } = runner({ "git symbolic-ref --quiet": { stdout: BRANCH }, "git ls-remote --heads": ghError("could not read from remote") });
+
+    expect(isBranchPushed(WORKTREE, git)).rejects.toThrow("remote");
   });
 });
 
@@ -123,7 +187,7 @@ describe("parseNameStatus", () => {
 });
 
 describe("fetchReviewMaterials", () => {
-  const CHECKOUT = "/state/reviews/r-1/checkout";
+  const CHECKOUT = "/repos/o/r";
   const PR = { number: 12, url: "https://github.com/o/r/pull/12", headSha: HEAD };
   const BASE = "fedcba9876543210fedcba9876543210fedcba98";
   const MERGE_BASE = "1111111111111111111111111111111111111111";
@@ -145,13 +209,13 @@ describe("fetchReviewMaterials", () => {
     });
   }
 
-  it("PR の情報を gh で、差分と変えたファイルを使い捨ての checkout の git で、merge-base から head までで取る", async () => {
-    const { run, calls } = materialsRunner();
+  it("PR の情報を gh で、差分と変えたファイルを元の checkout の git で、merge-base から head までで取る", async () => {
+    const { run, git, calls } = materialsRunner();
 
-    const materials = await fetchReviewMaterials(CHECKOUT, PR, run);
+    const materials = await fetchReviewMaterials(CHECKOUT, PR, run, git);
 
     expect(calls.map(({ command, args }) => [command, ...args].join(" "))).toEqual([
-      "gh pr view 12 --json title,body,baseRefName,baseRefOid,headRefName,headRefOid",
+      "gh pr view 12 --repo o/r --json title,body,baseRefName,baseRefOid,headRefName,headRefOid",
       "git fetch --quiet --no-tags origin refs/heads/main",
       `git merge-base ${BASE} ${HEAD}`,
       `git diff --name-status -z --find-renames --no-ext-diff ${MERGE_BASE} ${HEAD}`,
@@ -159,6 +223,7 @@ describe("fetchReviewMaterials", () => {
       `git ls-tree -l -z ${HEAD} -- CLAUDE.md`,
     ]);
     expect(calls.every((call) => call.timeout === GH_TIMEOUT_MS && call.cwd === CHECKOUT)).toBe(true);
+    expect(calls.filter((call) => call.command === "git").every((call) => call.repo?.gitDir === `${CHECKOUT}/.git`)).toBe(true);
     expect(materials.diff).toBe(DIFF);
     expect(materials.files).toEqual(["src/a.ts", "old.ts", ".github/new.yml"]);
     expect(materials.diffLines).toBe(DIFF.split("\n").length);
@@ -167,55 +232,55 @@ describe("fetchReviewMaterials", () => {
   });
 
   it("head の CLAUDE.md が普通のファイルなら、git の中身として写しを持つ", async () => {
-    const { run, calls } = materialsRunner({ "git ls-tree -l": { stdout: `100644 blob ${BLOB}     120\tCLAUDE.md\0` } });
+    const { run, git, calls } = materialsRunner({ "git ls-tree -l": { stdout: `100644 blob ${BLOB}     120\tCLAUDE.md\0` } });
 
-    const materials = await fetchReviewMaterials(CHECKOUT, PR, run);
+    const materials = await fetchReviewMaterials(CHECKOUT, PR, run, git);
 
     expect(calls.at(-1)?.args).toEqual(["cat-file", "blob", BLOB]);
     expect(materials.projectInstructions).toBe("# 指示");
   });
 
   it("CLAUDE.md が symlink なら、リンク先の文字列も含めて読まない", async () => {
-    const { run, calls } = materialsRunner({ "git ls-tree -l": { stdout: `120000 blob ${BLOB}      11\tCLAUDE.md\0` } });
+    const { run, git, calls } = materialsRunner({ "git ls-tree -l": { stdout: `120000 blob ${BLOB}      11\tCLAUDE.md\0` } });
 
-    const materials = await fetchReviewMaterials(CHECKOUT, PR, run);
+    const materials = await fetchReviewMaterials(CHECKOUT, PR, run, git);
 
     expect(calls.some((call) => call.args[0] === "cat-file")).toBe(false);
     expect(materials.projectInstructions).toBeUndefined();
   });
 
   it("CLAUDE.md が上限より大きければ読まない", async () => {
-    const { run, calls } = materialsRunner({ "git ls-tree -l": { stdout: `100644 blob ${BLOB} ${MAX_PROJECT_INSTRUCTIONS_BYTES + 1}\tCLAUDE.md\0` } });
+    const { run, git, calls } = materialsRunner({ "git ls-tree -l": { stdout: `100644 blob ${BLOB} ${MAX_PROJECT_INSTRUCTIONS_BYTES + 1}\tCLAUDE.md\0` } });
 
-    const materials = await fetchReviewMaterials(CHECKOUT, PR, run);
+    const materials = await fetchReviewMaterials(CHECKOUT, PR, run, git);
 
     expect(calls.some((call) => call.args[0] === "cat-file")).toBe(false);
     expect(materials.projectInstructions).toBeUndefined();
   });
 
   it("変えたファイルの一覧を取れなければ投げる", async () => {
-    const { run } = materialsRunner({ "git diff --name-status": ghError("fatal: bad object") });
+    const { run, git } = materialsRunner({ "git diff --name-status": ghError("fatal: bad object") });
 
-    expect(fetchReviewMaterials(CHECKOUT, PR, run)).rejects.toThrow("bad object");
+    expect(fetchReviewMaterials(CHECKOUT, PR, run, git)).rejects.toThrow("bad object");
   });
 
   it("変えたファイルが無ければ投げる", async () => {
-    const { run } = materialsRunner({ "git diff --name-status": { stdout: "" } });
+    const { run, git } = materialsRunner({ "git diff --name-status": { stdout: "" } });
 
-    expect(fetchReviewMaterials(CHECKOUT, PR, run)).rejects.toThrow("変えたファイル");
+    expect(fetchReviewMaterials(CHECKOUT, PR, run, git)).rejects.toThrow("変えたファイル");
   });
 
   it("取るあいだに PR の head が動いたら投げる", async () => {
-    const { run } = materialsRunner({}, { ...DETAILS, headRefOid: "ffff" });
+    const { run, git } = materialsRunner({}, { ...DETAILS, headRefOid: "ffff" });
 
-    expect(fetchReviewMaterials(CHECKOUT, PR, run)).rejects.toThrow("head");
+    expect(fetchReviewMaterials(CHECKOUT, PR, run, git)).rejects.toThrow("head");
   });
 
   it("base の名前や SHA の形が読めなければ、git に渡さずに投げる", async () => {
     const bad = materialsRunner({}, { ...DETAILS, baseRefName: "--upload-pack=x" });
     const badSha = materialsRunner({}, { ...DETAILS, baseRefOid: "HEAD~1" });
 
-    expect(fetchReviewMaterials(CHECKOUT, PR, bad.run)).rejects.toThrow("base");
-    expect(fetchReviewMaterials(CHECKOUT, PR, badSha.run)).rejects.toThrow("base");
+    expect(fetchReviewMaterials(CHECKOUT, PR, bad.run, bad.git)).rejects.toThrow("base");
+    expect(fetchReviewMaterials(CHECKOUT, PR, badSha.run, badSha.git)).rejects.toThrow("base");
   });
 });

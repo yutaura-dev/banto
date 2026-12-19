@@ -13,8 +13,9 @@
 ### いつレビューの段に進むか
 
 - 起点が番頭の依頼（`delegate`）の run が成功で終わったとき、番頭に worker-report を渡す前に、レビューの段に進む。主人が #worker で直接動かした run（起点 `owner`）は、主人が自分で見ているので進まない
-- PR は、手代の worktree で `gh pr view` を走らせて見つける。今のブランチに紐づく開いた PR があれば、それをこの run が作ったか更新した PR とみなす。番頭の依頼はいつも新しい worktree とブランチ（`banto/<セッション ID>`）で始まるので、そのブランチの PR はこの仕事のものと言える
-  - PR が無い（`no pull requests found`）か、開いていない run は、レビューの段を飛ばし、今までどおりの worker-report を渡す
+- PR は、手代の worktree の今のブランチを banto の git で読み、そのブランチを `gh pr view <ブランチ> --repo <org>/<repo>` で引いて見つける。gh に手代の worktree で git を動かさせないため。今のブランチに紐づく開いた PR があれば、それをこの run が作ったか更新した PR とみなす。番頭の依頼はいつも新しい worktree とブランチ（`banto/<セッション ID>`）で始まるので、そのブランチの PR はこの仕事のものと言える
+  - PR が無い（`no pull requests found`）か、開いていない run のうち、作業ブランチを origin に push していないものは、PR を作らない仕事（調べものなど）とみなし、レビューの段を飛ばして今までどおりの worker-report を渡す
+  - 作業ブランチを push したのに開いた PR が無い run は、`failed`（理由のコード `no-pr`）で番頭に渡し、必ず相談にする。PR を作り損ねたか別の場所に作った作業を、レビューを通さずに番頭が完了と受け取らないため。push したかを確かめられなければ `pr-lookup-failed` にする
   - `gh` そのものが失敗したとき（ネットワークなど）は、PR の有無が分からないので、レビューを終えられなかったこと（`failed`）を worker-report に付ける
 - 取り違えないよう、次をすべて確かめる。1 つでも合わなければレビューせず、`failed` で番頭に渡す
   - PR の base のリポジトリが、依頼の target（`<org>/<repo>`）と一致する。target は run の記録（worker-runs.json）に残し、立ち上がり直したあとも確かめられるようにする
@@ -27,25 +28,28 @@
 
 - 同じスレッドで、手代とは別の Agent SDK のセッション（新しいセッション ID）を立てる。手代のセッションを使わない理由は、作った本人の文脈に引きずられず、PR だけを見て判断させるため
 - レビュー役の作業ディレクトリは、手代の worktree ではなく、PR の head の SHA を `git worktree add --detach` で切り出した使い捨ての checkout にする。手代の worktree には、コミットしていないファイルや `.worktreeinclude` で写したファイルがあり、PR の外のものをレビュー役に読ませうるため
-  - 置き場所は banto の state の下（`<state>/reviews/`）。手代の sandbox から読めない場所にし、レビュー役に渡すものを手代に書き換えさせない。checkout を作るときは git の hook を動かさない
-  - レビューが終わったら（失敗でも）消し、git の worktree の登録も片付ける。banto が途中で止まって残ったものは、次の起動で、run の再開より先に片付ける
-- PR の差分と情報は、banto が TypeScript の側で取る。タイトルと本文と base は `gh pr view` で、差分と変えたファイルの一覧は、使い捨ての checkout で merge-base から head までの `git diff`（一覧は `--name-status -z --find-renames`）で取る。名前を変えたファイルは元の名前と新しい名前の両方を、バイナリや mode だけの変更、引用の要る名前も拾う。外部の diff と textconv は動かさない。取ったものは読むだけのファイルとして置き、そのパスを prompt で渡す。専門レビュワーにもパスで渡せる
+  - 置き場所は banto の state の下（`<state>/reviews/`）。手代の sandbox から読めない場所にし、レビュー役に渡すものを手代に書き換えさせない
+  - 切り出す元は、手代の worktree ではなく、その元の checkout（主人の作業場所）にする。worktree の中は手代が書けるので、git に別の `.git` を読ませうるため
+  - レビューが終わったら（失敗でも）消し、git の worktree の登録も片付ける。作る途中で失敗したときも、ロックを外して登録を消してから失敗にする。banto が途中で止まって残ったものは、次の起動で、run の再開より先に 1 件ずつ片付け、1 件の失敗でほかを止めない
+- PR の差分と情報は、banto が TypeScript の側で取る。タイトルと本文と base は `gh pr view` で、差分と変えたファイルの一覧は、元の checkout で merge-base から head までの `git diff`（一覧は `--name-status -z --find-renames`）で取る。名前を変えたファイルは元の名前と新しい名前の両方を、バイナリや mode だけの変更、引用の要る名前も拾う。外部の diff と textconv は動かさない。取ったものは読むだけのファイルとして置き、そのパスを prompt で渡す。専門レビュワーにもパスで渡せる
   - 差分かファイルの一覧を取れなかったときは、レビュー役を起こさずに `failed` にする。差分を読めないまま「問題なし」と返されるのを防ぐため
 - リポジトリの CLAUDE.md は、ファイルとして読まず、head の git の中身として取る。普通のファイル（mode 100644 / 100755）で、上限（64 KiB）以下のときだけ写しを渡す。symlink などはリンク先の文字列も渡さない。レビューの対象のデータとして渡し、レビュー役への指示としては扱わせない
 - レビュー役には「webapp-review スキルでその PR をレビューし、結果を決まった形で返す」とだけ頼む。結果は Agent SDK の `outputFormat`（JSON Schema）で受け取る。形は指摘の一覧（severity `Critical` / `High` / `Medium` / `Low`、場所、要約）と、主人に相談すべきか（`escalate: boolean` と `escalation_reason: string`）。構造化の結果が無いときは、最後の文の中の JSON を読む。どちらも無ければ、レビューを終えられなかったものとして扱う
 - レビュー役が webapp-review スキルを呼ばずに終わったら、結果があっても `failed` にする
 - レビュー役に許す道具は、Read・Grep・Glob・Skill（webapp-review だけ）・Agent（専門レビュワー）と、構造化の結果を返す道具だけ。**Bash は持たせない**
-  - Agent（と古い名前の Task）は、`subagent_type` が専門レビュワー（yutaura-toolkit の `*-reviewer`。一覧は定数 `SPECIALIST_REVIEWERS` にしてテストで固定する）のときだけ通す。`isolation`・`run_in_background`・`model` が付いていたら断る。どれも専門レビュワーには要らず、期限・結果の確かめ・主人の決めたモデルの外で動かせてしまうため
+  - Agent（と古い名前の Task）は、`subagent_type` が専門レビュワー（yutaura-toolkit の `*-reviewer`。一覧は定数 `SPECIALIST_REVIEWERS` にしてテストで固定する）のときだけ通す。入力は `description`・`prompt`・`subagent_type` だけを受け付け、ほかが付いていたら断る。`isolation`・`run_in_background`・`model` のように、期限・結果の確かめ・主人の決めたモデルの外で動かせる入力が、道具の版が上がるたびに増えうるので、断るものを並べるのではなく許すものを並べる
   - `PreToolUse` の hook で、すべての道具の呼び出し（専門レビュワーの subagent の分も含む）を道具の名前で決める。許す道具には決定を返さずに素通りさせ、断るときだけ deny を返す。許すときに allow を返すと、設定の deny ルール（`.env*.local` を読ませない、など）と読む範囲の制限より先に通してしまうため
   - Bash と書き換える道具は `disallowedTools` にも入れ、道具の一覧から外す
   - コマンドの文字列を見て Bash を許す仕組みは持たない。文字列の判定は抜けられるので、要る情報は banto の側で取って渡す
 - `settingSources` は空（`[]`）にし、ファイルの設定を一つも読ませない。SDK はこれを `--setting-sources` の空の指定として渡し、主人の `~/.claude/settings.json`（hook と、入れてある plugin の一覧）も、PR のブランチの `.claude` の設定と CLAUDE.md も読まない。主人の hook（PermissionRequest・Stop・SessionStart など）がレビュー役のセッションで動くと、主人への知らせや PR の見張りなど、読むだけの役に要らない操作が動くため
 - webapp-review と専門レビュワーは、SDK の `plugins` で明示して渡す。主人の入れた yutaura-toolkit（`~/.claude/plugins/installed_plugins.json` で場所を引く）から、webapp-review の SKILL.md と専門レビュワーの agent だけを、レビュー 1 回分の置き場所に写した plugin を作り、`skipMcpDiscovery` を付けて渡す（`--plugin-dir-no-mcp`）。plugin.json は写さずに作る。元の plugin には hook もあり、そのまま渡すとレビュー役の中で動くため。skill は `skills` で webapp-review だけにする。見つからなければ `failed` にする
+  - 専門レビュワーのうち `security-reviewer` と `sre-reviewer` を写せなければ、`failed`（`plugin-missing`）にする。banto の変更の多くは信頼の境界と運用に関わるため。ほかを写せなかったときは、その名前をログに出して続ける
+- レビュー役の環境変数は、手代と同じく banto と Slack の値と API の認証情報を外したうえで、設定・plugin・API の行き先を足したり変えたりできる Claude Code の変数（`CLAUDE_CONFIG_DIR`・`CLAUDE_CODE_PLUGIN_DIRS`・`CLAUDE_CODE_EXPERIMENTAL_*` など）も名指しで外す
 - banto の MCP の道具（`delegate`・`post`・`reply`・`deploy`・`nixos_switch`・`answer`・`post_image`・`env_keys` など）は、レビュー役の run にそもそも渡さない。`mcpServers` を空にし、`strictMcpConfig` で主人の設定や plugin の MCP も読ませず、`disallowedTools` にも `mcp__banto` を入れる。hook で断るだけにしない理由は、見えている道具は呼ぼうとされ、信頼できない diff の指示で手代を頼む・#main に投稿する・デプロイを尋ねるといった操作に近づくため
 - 権限のモードは `default` にし、`canUseTool` は常に断る。hook で通したもの以外は、主人のカードにも番頭の相談にも行かない。レビュー役が主人に尋ねる操作は、そもそも出ない
 - ファイルの届く範囲（ADR-0019 と同じ仕組み）は、レビュー 1 回分の置き場所（checkout・banto が取ったもの・plugin）の中だけにする。主人の作業場所や `~/.claude` は読ませない。Bash を持たせないので、Bash の sandbox（ADR-0021）は渡さない
 - レビュー役の 1 回の run には期限（30 分）を付ける。超えたら止めて `failed`（期限切れ）にする
-- banto を止めるとき（shutdown）は、走っているレビュー役に止める合図を送り、すぐ止める。止めたレビューの結果は使わず、そのレビューの前の進み具合を記録に残し、立ち上がり直したあとにレビューからやり直す
+- banto を止めるとき（shutdown）は、走っているレビュー役に止める合図を送り、すぐ止める。合図がレビューを始める前に来ていたときも、取りこぼさずに止める。PR を探しているあいだに来たら、レビューを始めない。止めたレビューの結果は使わず、そのレビューの前の進み具合を記録に残し、立ち上がり直したあとにレビューからやり直す
 
 ### 直させる繰り返し
 
@@ -57,7 +61,7 @@
 - 直したら、もう一度レビューの段に進む。手代に返して直させるのは 2 回まで（`MAX_FIX_ROUNDS`）。レビューは最大 3 回になる。3 回目でも直すべき指摘が残れば、繰り返しをやめ、残った指摘を付けて番頭に渡す
 - 直す run が失敗したとき、レビュー役が失敗したときも、繰り返しをやめ、そのことを付けて番頭に渡す
 - スレッドには、レビューを始めること、結果の temperature、手代に返して直させることを一行ずつ残す。主人はスレッドで流れを見られる
-- 各回と段の終わりに、構造化したログ（スレッド、PR、何回目か、結果、かかった時間、断った道具）を journald に出す。失敗のときは、決まった理由のコード（`checkout-failed`・`materials-failed`・`plugin-missing`・`timeout`・`aborted`・`skill-not-used`・`not-structured`・`reviewer-error`・`api-key`・`no-target`・`pr-lookup-failed`・`pr-mismatch`・`pr-missing`・`fix-failed`・`restore-failed`・`stage-timeout`）も出す。作業場所を戻せずに続けられなかった経路も、同じ段の終わりのログを通す
+- 各回と段の終わりに、構造化したログ（スレッド、PR、何回目か、結果、かかった時間、断った道具）を journald に出す。失敗のときは、決まった理由のコード（`checkout-failed`・`materials-failed`・`plugin-missing`・`timeout`・`aborted`・`skill-not-used`・`not-structured`・`reviewer-error`・`api-key`・`no-target`・`pr-lookup-failed`・`pr-mismatch`・`pr-missing`・`no-pr`・`fix-failed`・`restore-failed`・`stage-timeout`）も出す。作業場所を戻せずに続けられなかった経路も、同じ段の終わりのログを通す。段の終わりのかかった時間は、記録に残した段に入った時刻から測る
 - レビューの段全体にも期限（90 分、`REVIEW_STAGE_TIMEOUT_MS`）を付ける。段に入った時刻を記録に残し、再起動をまたいでも同じ時刻から測る。期限は、次のレビューや直しを始める前と、走っているレビューに効く。過ぎたら続きを止め、`failed`（`stage-timeout`）で番頭に渡す。直しの run は途中で止めない（手代の承認や相談の途中で切ると、操作が中途半端に残るため）
 - `BANTO_WORKER_REVIEW=off` で、レビューの段を通らないようにできる（既定は `on`）。レビューの段が壊れたときに、env だけで番頭のレビューに戻すため
 
@@ -75,9 +79,21 @@
 </worker-report>
 ```
 
+- `failed` のときは、`reason` に決まった理由のコード（`no-pr` など）を載せる。番頭が、何で止まったかを文を読まずに分けられるようにするため
 - `head` はレビューした PR の head の SHA。`rounds` はレビューの回数、`fixes` は手代に直させた回数。`outcome` は、`passed`（直すべき指摘が無い）、`unresolved`（上限まで直させても残った）、`failed`（レビューか直す run を終えられなかった。理由を本文に書く）
 - 指摘と失敗の理由は、信頼できない入力として改行を消し、長さを切り詰めてエスケープする
 - 番頭の役割の文は、`passed` と `unresolved` の PR にレビューを自分で頼み直さないことを伝える。`failed` のときと、`<review>` が付いていないのに PR があるときだけ、番頭が自分で webapp-review をかける
+
+### banto が呼ぶ git を固める
+
+- 手代の Bash の sandbox は、commit や fetch のために元の checkout の `.git` に書ける。banto のプロセス（sandbox の外）が同じ `.git` で git を呼ぶと、手代の書いた設定や hook が sandbox の外で動きうる。そこで、banto のプロセスで動く git（worktree の作成・削除・fetch、PR を探すとき、差分を取るとき、デプロイの先頭を確かめるときを含むすべて）を、共通の入口（`src/git.ts`）に通す
+- 入口では次を必ず付ける
+  - hook・fsmonitor・属性のファイル・LFS の filter を無効にする設定と、システムの設定と属性を読まない環境変数
+  - 属性を読む木を空のツリーにする（`GIT_ATTR_SOURCE`）。PR の `.gitattributes` が名指す filter を、checkout や status で動かさないため。`core.attributesFile` を空にするだけでは、木の `.gitattributes` と `.git/info/attributes` が残る
+  - 設定にある filter をすべて拾い、コマンドを空にする上書き。filter の名前は自由に名指せるので、LFS のように名前を決め打ちしても足りないため
+  - リポジトリの場所を、git に探させずに環境変数で名指す（`GIT_DIR`・`GIT_COMMON_DIR`・`GIT_WORK_TREE`）。手代の worktree の `.git` のファイルや、`.git` の中に置いたファイルで、別の `.git` の設定へ向けさせないため。手代の worktree は、元の checkout とスレッドの ID から場所を決める
+- 手代の Bash の sandbox では、元の checkout の `.git` のうち `config`・`hooks`・`info` を書けなくする。入口で固めるのと二重にする。commit や fetch で書く objects と refs は書けるまま
+- 固めた結果、banto が作る worktree では LFS のファイルが実体ではなくポインタのまま置かれ、`.gitattributes` の改行の変換もされない。worktree を片付けるかの判定では、変更があるように見えて片付けずに残る側に倒れうる（消してはいけないものを消す側には倒れない）
 
 ### 主人に相談するか（escalate）
 
@@ -150,6 +166,9 @@ ADR-0025 は、番頭が自分で webapp-review をかける前提で決まり�
 - **機微でないパス（docs/・test/・トップの *.md）を列挙して、それ以外をすべて機微とする**: 足し忘れは無くなるが、コードを変える PR がほとんど主人への相談になる。主人の方針（webapp-review を信頼し、仕組みそのものを変える PR だけ相談する）と合わないので、機微なものを列挙する形にした
 - **escalate をレビュー役の判断だけにする**: 直しの上限に達したか、Critical/High を残したかは banto のコードが確かめられる。モデルの判断の揺れで相談が抜けないよう、両方を合わせる
 - **レビューの結果を毎回主人に伝える**: 主人が要らないと決めた。主人の注意を、判断が要るものだけに使う
+- **banto の git の設定を `-c` で決め打ちするだけにする**: filter の名前と、リポジトリの場所の探し方は手代が決めうるので、決め打ちでは漏れる。設定から filter を拾って空にし、場所は環境変数で名指す
+- **checkout を `--no-checkout` のあと `read-tree` と `checkout-index` で作る**: `checkout-index` も属性と filter を読むので、それだけでは足りない。属性を読む木を空にし、filter を空にする方が、checkout 以外（status など）にも同じように効く
+- **PR が無ければ、push したかに関係なく段を飛ばす**: PR を作り損ねた作業が、レビューも相談も通らずに番頭に完了として渡る
 - **banto の MCP の道具をレビュー役に渡したまま hook だけで断る**: 断られることは守れるが、見えている道具は呼ぼうとされ、hook の決まりを誤って緩めたときの守りが残らない
 - **繰り返しの上限を置かない**: 直しきれない指摘で止まらず、主人に届かない。トークンも際限なく使う
 

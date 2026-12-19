@@ -53,14 +53,41 @@ export type ReviewRunnerOptions = {
   query: ReviewQuery;
   /** レビュー 1 回分の置き場所（使い捨ての checkout を含む）を作り、消す */
   workspaces: { create(source: string, headSha: string): Promise<ReviewWorkspace>; remove(dir: string): Promise<void> };
-  /** レビュー役に読ませる差分と PR の情報を、banto の側で使い捨ての checkout で取る */
-  materials: (checkout: string, pr: PullRequestRef) => Promise<ReviewMaterials>;
+  /** レビュー役に読ませる差分と PR の情報を、banto の側で取る。source は使い捨ての checkout を切り出した元の checkout */
+  materials: (source: string, pr: PullRequestRef) => Promise<ReviewMaterials>;
   /** 主人の入れた yutaura-toolkit の plugin のディレクトリ。見つからなければ undefined */
   pluginSource: () => Promise<string | undefined>;
   timeoutMs?: number;
   claudeExecutable?: string;
   newSessionId?: () => string;
 };
+
+/** 写せなければレビューを失敗にする専門レビュワー */
+export const REQUIRED_SPECIALISTS: readonly string[] = ["security-reviewer", "sre-reviewer"];
+
+// 設定・plugin・接続先を、banto が渡したものの外から読み込ませる Claude Code の変数。手代の env から、さらに外す。
+// 名指しで外す理由: レビュー役は settingSources を空にし、plugin を写しだけにして、読むものを絞っている。
+// これらの変数は、その外から設定や plugin を足したり、API の行き先を変えたりできるため
+const REVIEWER_HIDDEN_ENV_KEYS = new Set([
+  "CLAUDE_CONFIG_DIR",
+  "CLAUDE_CODE_PLUGIN_DIRS",
+  "CLAUDE_PLUGIN_ROOT",
+  "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
+  "CLAUDE_ENV_FILE",
+  "CLAUDE_CODE_SHELL_PREFIX",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_CUSTOM_HEADERS",
+]);
+const REVIEWER_HIDDEN_ENV_PREFIXES = ["CLAUDE_CODE_EXPERIMENTAL_"];
+
+export function reviewerEnv(env: Record<string, string | undefined>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(workerEnv(env)).filter(([key]) => !REVIEWER_HIDDEN_ENV_KEYS.has(key) && !REVIEWER_HIDDEN_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))),
+  );
+}
 
 /** レビュー役の 1 回の期限。超えたら止めて失敗にする。webapp-review が専門レビュワーを並べて動かしても足りる長さ */
 export const REVIEW_TIMEOUT_MS = 30 * 60 * 1000;
@@ -88,7 +115,7 @@ type RunResult = { ok: true; verdict: ReviewVerdict } | Failure;
  * signal は banto を止めるときの合図。来たらレビュー役を止めて aborted で返す
  */
 export function createReviewRunner(options: ReviewRunnerOptions) {
-  const env = workerEnv(options.env);
+  const env = reviewerEnv(options.env);
   const newSessionId = options.newSessionId ?? (() => crypto.randomUUID());
   const timeoutMs = options.timeoutMs ?? REVIEW_TIMEOUT_MS;
 
@@ -102,7 +129,7 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
     try {
       let materials: ReviewMaterials;
       try {
-        materials = await options.materials(workspace.checkout, pr);
+        materials = await options.materials(workspace.source, pr);
       } catch (error) {
         // レビュー役を起こさない理由: 差分を読めないまま「問題なし」と返されるのを防ぐため
         return { ok: false, reason: "materials-failed", error: `PR の差分を取れませんでした: ${errorLine(errorMessage(error))}` };
@@ -112,11 +139,18 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
       const source = await options.pluginSource().catch(() => undefined);
       if (source === undefined) return { ok: false, reason: "plugin-missing", error: "主人の入れた yutaura-toolkit の plugin が見つかりませんでした", ...known };
       let pluginDir: string;
+      let missing: string[];
       try {
-        pluginDir = await buildReviewerPlugin(source, join(workspace.dir, "plugin"));
+        ({ dir: pluginDir, missing } = await buildReviewerPlugin(source, join(workspace.dir, "plugin")));
       } catch (error) {
         return { ok: false, reason: "plugin-missing", error: `webapp-review を用意できませんでした: ${errorLine(errorMessage(error))}`, ...known };
       }
+      const missingRequired = REQUIRED_SPECIALISTS.filter((name) => missing.includes(name));
+      // 必須の観点が欠けたら失敗にする理由: banto の変更の多くは信頼の境界と運用に関わり、その観点を通さない結果を、通ったものとして番頭に渡さないため
+      if (missingRequired.length > 0) {
+        return { ok: false, reason: "plugin-missing", error: `専門レビュワー（${missingRequired.join("・")}）が plugin に見つかりませんでした`, ...known };
+      }
+      if (missing.length > 0) console.warn("specialist reviewers missing from plugin", { missing });
       const paths = await placeMaterials(join(workspace.dir, MATERIALS_DIR), materials);
       const deniedTools: string[] = [];
       let skillUsed = false;
@@ -257,7 +291,7 @@ function reviewerSettings(dir: string): SessionSettings {
  * 主人の yutaura-toolkit から、webapp-review の skill と専門レビュワーの agent だけを写した plugin を作る。
  * plugin.json も写さずに作る理由: 元の plugin.json は hook や MCP を名指せるので、写すとそれも読まれるため
  */
-async function buildReviewerPlugin(source: string, target: string): Promise<string> {
+async function buildReviewerPlugin(source: string, target: string): Promise<{ dir: string; missing: string[] }> {
   await mkdir(join(target, ".claude-plugin"), { recursive: true });
   await writeFile(
     join(target, ".claude-plugin", "plugin.json"),
@@ -266,11 +300,13 @@ async function buildReviewerPlugin(source: string, target: string): Promise<stri
   await mkdir(join(target, "skills", "webapp-review"), { recursive: true });
   await writeFile(join(target, "skills", "webapp-review", "SKILL.md"), await readFile(join(source, "skills", "webapp-review", "SKILL.md"), "utf8"));
   await mkdir(join(target, "agents"));
+  const missing: string[] = [];
   for (const name of SPECIALIST_REVIEWERS) {
     const agent = await readFile(join(source, "agents", `${name}.md`), "utf8").catch(() => undefined);
-    if (agent !== undefined) await writeFile(join(target, "agents", `${name}.md`), agent);
+    if (agent === undefined) missing.push(name);
+    else await writeFile(join(target, "agents", `${name}.md`), agent);
   }
-  return target;
+  return { dir: target, missing };
 }
 
 /** 取ったものを読むだけのファイルとして置く。レビュー役にも専門レビュワーにも、パスで渡せるようにするため */

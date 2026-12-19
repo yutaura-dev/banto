@@ -166,6 +166,8 @@ function formatReview(review: ReviewReport): string {
     `fixes="${review.fixes}"`,
     `outcome="${outcome}"`,
     `escalate="${reasons.length > 0}"`,
+    // 決まったコードなのでそのまま載せる。番頭が、何で止まったかを文を読まずに分けられるようにするため
+    ...(review.error === undefined || review.reason === undefined ? [] : [`reason="${escape(review.reason)}"`]),
   ].join(" ");
   const lines = [
     // 失敗の文も gh やレビュー役の出力を含むので、指摘と同じく 1 行にして切り詰め、エスケープする

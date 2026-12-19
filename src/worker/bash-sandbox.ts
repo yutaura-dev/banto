@@ -10,7 +10,7 @@ export type BashSandboxSettings = {
   enabled: true;
   failIfUnavailable: true;
   allowUnsandboxedCommands: false;
-  filesystem: { allowWrite: string[]; denyRead: string[]; allowRead?: string[] };
+  filesystem: { allowWrite: string[]; denyWrite?: string[]; denyRead: string[]; allowRead?: string[] };
   network: { allowedDomains: string[] };
 };
 
@@ -60,10 +60,15 @@ export type WorkerSandboxOptions = {
 export function workerSandboxSettings(options: WorkerSandboxOptions): BashSandboxSettings {
   const home = resolve(options.home);
   const underHome = (path: string) => path === home || path.startsWith(`${home}/`);
+  const gitDir = options.checkout === undefined ? undefined : join(resolve(options.checkout), ".git");
   return {
     ...BASE_SETTINGS,
     filesystem: {
-      allowWrite: [...(options.checkout === undefined ? [] : [join(resolve(options.checkout), ".git")]), ...writableCaches(home)],
+      allowWrite: [...(gitDir === undefined ? [] : [gitDir]), ...writableCaches(home)],
+      // .git の中でもここを書けなくする理由: banto のプロセス（sandbox の外）が同じ .git で git を呼ぶので、手代が設定・hook・
+      // info/attributes を書けると、banto の git の中で手代の決めたコマンドが動きうるため（ADR-0026）。banto の git も設定で固めるが、
+      // ここでも止めて二重にする。commit や fetch で書く objects と refs は書けるまま
+      denyWrite: gitDir === undefined ? [] : ["config", "hooks", "info"].map((name) => join(gitDir, name)),
       denyRead: [home, ...options.secretEnvFiles],
       allowRead: unique([
         resolve(options.reposRoot),

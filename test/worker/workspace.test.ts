@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -52,6 +52,25 @@ afterEach(async () => {
 });
 
 describe("WorkspacePreparer", () => {
+  it("checkout の .git に仕込まれた hook と fsmonitor を、worktree を作るときにも片付けるときにも動かさない", async () => {
+    const markers = join(root, "markers");
+    await run("mkdir", [markers]);
+    const script = join(root, "mark.sh");
+    await writeFile(script, `#!/bin/sh\ntouch "${markers}/$(basename "$0")-$$"\n`);
+    await chmod(script, 0o755);
+    for (const hook of ["post-checkout", "reference-transaction"]) {
+      await writeFile(join(checkout, ".git", "hooks", hook), `#!/bin/sh\ntouch "${markers}/${hook}"\n`);
+      await chmod(join(checkout, ".git", "hooks", hook), 0o755);
+    }
+    await git(checkout, "config", "core.fsmonitor", script);
+
+    const result = await preparer.prepare({ org: "some-org", repo: "some-repo" }, "thread-1");
+    if (!result.ok) throw new Error(result.error);
+    await preparer.remove(result.cwd);
+
+    expect(await readdir(markers)).toEqual([]);
+  });
+
   it("origin を fetch し、既定のブランチの最新から、スレッド用のブランチの worktree を切る", async () => {
     const result = await preparer.prepare({ org: "some-org", repo: "some-repo" }, "thread-1");
 
