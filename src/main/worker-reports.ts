@@ -1,4 +1,4 @@
-import { escalationReasons, findingLine, needsFix, oneLine, type ReviewReport } from "../worker/review";
+import { errorLine, escalationReasons, findingLine, needsFix, oneLine, type ReviewReport } from "../worker/review";
 import { MAIN_ANSWER_MARK, visibleText, type QuestionOutcome, type QuestionRequest, type WorkerQuestion } from "../worker/question";
 import type { QuestionDesk, WorkerObserver } from "../worker/router";
 import { escape } from "./prompt";
@@ -54,6 +54,10 @@ export class DelegatedWorkers {
     interrupted: (threadId, origin) => {
       if (origin !== "delegate") return;
       this.deps.push(report(threadId, "interrupted", INTERRUPTED_REPORT));
+    },
+    stoppedInReview: (threadId, origin, outcome, review) => {
+      if (origin !== "delegate") return;
+      this.deps.push(outcome.ok ? report(threadId, "done", outcome.result, review) : report(threadId, "failed", outcome.error));
     },
     finished: (threadId, outcome, review) => {
       if (!this.delegated.has(threadId)) return;
@@ -155,7 +159,8 @@ function formatReview(review: ReviewReport): string {
   const outcome = review.error !== undefined ? "failed" : review.verdict !== undefined && needsFix(review.verdict) ? "unresolved" : "passed";
   const reasons = escalationReasons(review);
   const attributes = [
-    ...(review.pr === undefined ? [] : [`pr="${escape(review.pr.url)}"`]),
+    // head を載せる理由: 番頭が gh pr merge --match-head-commit に、レビューした SHA そのものを使えるようにするため
+    ...(review.pr === undefined ? [] : [`pr="${escape(review.pr.url)}"`, `head="${escape(review.pr.headSha)}"`]),
     ...(review.verdict === undefined ? [] : [`temperature="${escape(review.verdict.temperature)}"`]),
     `rounds="${review.rounds}"`,
     `fixes="${review.fixes}"`,
@@ -163,7 +168,8 @@ function formatReview(review: ReviewReport): string {
     `escalate="${reasons.length > 0}"`,
   ].join(" ");
   const lines = [
-    ...(review.error === undefined ? [] : [`レビューを終えられませんでした: ${escape(review.error)}`]),
+    // 失敗の文も gh やレビュー役の出力を含むので、指摘と同じく 1 行にして切り詰め、エスケープする
+    ...(review.error === undefined ? [] : [`レビューを終えられませんでした: ${escape(errorLine(review.error))}`]),
     // 理由もレビュー役が書いた文を含むので、指摘と同じく 1 行にしてエスケープする
     ...reasons.map((reason) => `相談する理由: ${escape(oneLine(reason))}`),
     // 指摘はレビュー役が書いた文で、信頼できない diff を読んでいる。改行を消してエスケープし、別の要素を装えないようにする

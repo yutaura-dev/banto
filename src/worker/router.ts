@@ -5,8 +5,8 @@ import type { WorkerMessage } from "./message";
 import { planRun, type SessionLookup, type WorkerRun, type WorkerSession } from "./plan";
 import type { WorkerEvent } from "./progress";
 import { questionNote, questionOutcomeNote, type QuestionOutcome, type QuestionRequest } from "./question";
-import { fixPrompt, MAX_FIX_ROUNDS, needsFix, type PullRequestRef, type ReviewOutcome, type ReviewReport } from "./review";
-import type { ReviewProgress, RunJournal, RunOrigin, RunRecord } from "./run-journal";
+import { errorLine, fixPrompt, MAX_FIX_ROUNDS, needsFix, sensitiveFindingPaths, type PullRequestRef, type ReviewOutcome, type ReviewReport } from "./review";
+import type { ReviewProgress, RunJournal, RunOrigin, RunRecord, RunTarget } from "./run-journal";
 import type { RepoTarget } from "./target";
 import type { WorkQueue } from "./work-queue";
 import type { RestoreResult, WorkspaceResult } from "./workspace";
@@ -41,6 +41,11 @@ export type WorkerObserver = {
   resumed(threadId: string, origin: RunOrigin): void;
   /** banto が止まって途中で切れた run を、再開できずに終わりにした（ADR-0018） */
   interrupted(threadId: string, origin: RunOrigin): void;
+  /**
+   * レビューの段で止まった run を、再開の上限で再開できずに終えた（ADR-0026）。
+   * 手代の作業は終わっているので、interrupted にせず、手代の報告とレビューが止まったことを渡す
+   */
+  stoppedInReview(threadId: string, origin: RunOrigin, outcome: WorkerOutcome, review: ReviewReport): void;
 };
 
 /** 手代の相談の行き先。受け取らないスレッドの相談には undefined を返す。 */
@@ -50,8 +55,8 @@ export type QuestionDesk = {
 
 /** 番頭が頼んだ手代の PR を探してレビューする役（ADR-0026）。 */
 export type PullRequestReviewer = {
-  /** worktree の今のブランチに紐づく、開いた PR。無ければ undefined。分からないときは投げる */
-  find(cwd: string): Promise<PullRequestRef | undefined>;
+  /** worktree の今のブランチに紐づく、開いた PR。無ければ undefined。分からないときと、依頼の target の PR でないときは投げる */
+  find(cwd: string, target: RunTarget): Promise<PullRequestRef | undefined>;
   review(cwd: string, pr: PullRequestRef, onEvent: (event: WorkerEvent) => void): Promise<ReviewOutcome>;
 };
 
@@ -82,12 +87,17 @@ export type WorkerRouterDeps = {
   reviewer?: PullRequestReviewer;
   /** run の記録に失敗したときの知らせ。手代は止めない */
   onRecordError?: (error: unknown) => void;
+  /** レビューの各回と段の終わりの記録。journald で後から追えるようにする */
+  reviewLog?: (event: ReviewLogEvent, fields: Record<string, unknown>) => void;
 };
+
+export type ReviewLogEvent = "round" | "stage";
 
 /** 起動したときに、前の banto が終わらせられなかった run をどうしたか。 */
 export type RecoveredRun =
   | { threadId: string; kind: "resumed"; done: Promise<void> }
-  | { threadId: string; kind: "interrupted"; reason: "no-session" | "resume-limit" };
+  | { threadId: string; kind: "interrupted"; reason: "no-session" | "resume-limit" }
+  | { threadId: string; kind: "reported" };
 
 /** run が最後まで動いたか、banto の再起動で承認や相談を取り消されて切れたか。 */
 type RunEnd = "finished" | "cut-by-restart";
@@ -98,6 +108,8 @@ type WorkResult = { outcome: WorkerOutcome; cut: boolean };
 // 1 回にする理由: 手代の出力そのものが banto を落とすなら、再開するたびにまた落ち、止まっては再開するのを繰り返すため。
 // 1 回で足りない落ち方は、番頭や主人が中身を見てから頼み直す
 const MAX_AUTO_RESUMES = 1;
+
+const REVIEW_CUT_BY_RESTART = "再起動でレビューの段が止まったため、レビューを終えられませんでした";
 
 const RESTARTING = "banto を再起動しています。少し待ってから、もう一度送ってください。";
 
@@ -169,7 +181,8 @@ export class WorkerRouter {
     if (!this.deps.allowedOrgs.has(target.org.toLowerCase())) return { ok: false, error: refuseOrgMessage(target.org) };
     const sessionId = this.deps.newSessionId();
     // キューに積む前に記録する理由: 同時に動ける数が埋まって順番を待っている間に落ちても、番頭に知らせられるようにするため
-    const record = this.begin(threadId, "delegate");
+    // target を記録する理由: レビューの段で、PR が依頼のリポジトリのものかを、立ち上がり直したあとも確かめるため（ADR-0026）
+    const record = this.begin(threadId, "delegate", 0, undefined, { org: target.org, repo: target.repo });
     const done = this.deps.queue.run(threadId, () =>
       this.tracked(record, (current) => this.start(threadId, sessionId, target, prompt, new LazyReply(this.deps.conversation, threadId), current)),
     );
@@ -183,9 +196,17 @@ export class WorkerRouter {
    */
   async recover(): Promise<RecoveredRun[]> {
     const recovered: RecoveredRun[] = [];
-    for (const { threadId, origin, resumes, review } of this.deps.runs?.list() ?? []) {
+    for (const { threadId, origin, resumes, review, target } of this.deps.runs?.list() ?? []) {
       const session = this.deps.sessions.get(threadId);
       const reply = new LazyReply(this.deps.conversation, threadId);
+      // 手代の作業は終わっているので、止まったとだけ知らせず、手代の報告を番頭に渡す（ADR-0026）
+      if (session !== undefined && resumes >= MAX_AUTO_RESUMES && review !== undefined) {
+        this.record(this.deps.runs?.remove(threadId));
+        this.deps.observer?.stoppedInReview(threadId, origin, { ok: true, result: review.report }, reviewReport(review, REVIEW_CUT_BY_RESTART));
+        await this.note(reply, "banto の再起動で、レビューの段がまた途中で止まりました。もう再開せず、手代の報告を番頭に渡します。");
+        recovered.push({ threadId, kind: "reported" });
+        continue;
+      }
       if (session === undefined || resumes >= MAX_AUTO_RESUMES) {
         const reason = session === undefined ? "no-session" : "resume-limit";
         this.record(this.deps.runs?.remove(threadId));
@@ -194,7 +215,7 @@ export class WorkerRouter {
         recovered.push({ threadId, kind: "interrupted", reason });
         continue;
       }
-      const record = this.begin(threadId, origin, resumes + 1, review);
+      const record = this.begin(threadId, origin, resumes + 1, review, target);
       this.deps.observer?.resumed(threadId, origin);
       await this.note(reply, RESUMED_NOTE);
       const done = this.deps.queue.run(threadId, () =>
@@ -208,8 +229,8 @@ export class WorkerRouter {
     return recovered;
   }
 
-  private begin(threadId: string, origin: RunOrigin, resumes = 0, review?: ReviewProgress): RunRecord {
-    const record: RunRecord = { threadId, origin, resumes, ...(review === undefined ? {} : { review }) };
+  private begin(threadId: string, origin: RunOrigin, resumes = 0, review?: ReviewProgress, target?: RunTarget): RunRecord {
+    const record: RunRecord = { threadId, origin, resumes, ...(target === undefined ? {} : { target }), ...(review === undefined ? {} : { review }) };
     this.record(this.deps.runs?.add(record));
     return record;
   }
@@ -289,50 +310,84 @@ export class WorkerRouter {
   ): Promise<RunEnd> {
     const reviewer = this.deps.reviewer;
     if (reviewer === undefined) return this.finish(threadId, { ok: true, result: start.report });
+    const startedAt = Date.now();
+    const deniedTools = new Set<string>();
+    const end = (progress: ReviewProgress, error?: string): Promise<RunEnd> => {
+      const outcome = error !== undefined ? "failed" : progress.verdict !== undefined && needsFix(progress.verdict) ? "unresolved" : "passed";
+      this.logReview("stage", { threadId, pr: progress.pr?.url, round: progress.reviews, outcome, elapsedMs: Date.now() - startedAt, deniedTools: [...deniedTools] });
+      return this.finishReviewed(threadId, progress, error);
+    };
+    const target = record.target;
+    if (target === undefined) return end(start, "依頼のリポジトリが記録に無いため、PR を確かめられませんでした");
     let progress = start;
     let fixRequest = resumePrompt;
     for (;;) {
+      // 止めている最中に始めない理由: 始めたレビューや直しは再起動で切れ、記録より先へ進んだ分が無駄になるため
+      if (this.stopping) return this.stopForRestart(threadId, record, progress);
       if (progress.fixing) {
         // 直す前に記録する理由: 直している途中で止まっても、立ち上がり直したあとに直しの続きから再開するため
         this.saveProgress(record, progress);
         const { outcome, cut } = await this.work(threadId, { kind: "resume", ...session }, fixRequest, reply, record.origin);
         if (cut) return this.cut(threadId);
-        if (!outcome.ok) return this.finishReviewed(threadId, progress, `手代が指摘を直す途中で失敗しました: ${outcome.error}`);
+        if (!outcome.ok) return end(progress, `手代が指摘を直す途中で失敗しました: ${outcome.error}`);
         progress = { ...progress, fixes: progress.fixes + 1, fixing: false };
+        if (this.stopping) return this.stopForRestart(threadId, record, progress);
       }
       this.saveProgress(record, progress);
       let pr: PullRequestRef | undefined;
       try {
-        pr = await reviewer.find(session.cwd);
+        pr = await reviewer.find(session.cwd, target);
       } catch (error) {
-        return this.finishReviewed(threadId, progress, `PR を探せませんでした: ${errorMessage(error)}`);
+        return end(progress, `PR を確かめられませんでした: ${errorMessage(error)}`);
       }
       if (pr === undefined) {
         if (progress.reviews === 0) return this.finish(threadId, { ok: true, result: progress.report });
-        return this.finishReviewed(threadId, progress, "直させたあと、PR が見つからなくなりました");
+        return end(progress, "直させたあと、PR が見つからなくなりました");
       }
       await this.note(reply, `PR #${pr.number}（${pr.url}）を webapp-review でレビューします（${progress.reviews + 1} 回目）。`);
+      const roundStartedAt = Date.now();
       const result = await reviewer
         .review(session.cwd, pr, (event) => reply.push(event))
         .catch((error: unknown): ReviewOutcome => ({ ok: false, error: errorMessage(error) }));
       await reply.finish();
-      if (!result.ok) return this.finishReviewed(threadId, { ...progress, pr }, `レビューを終えられませんでした: ${result.error}`);
-      progress = { ...progress, pr, reviews: progress.reviews + 1, verdict: result.verdict };
+      for (const tool of result.deniedTools ?? []) deniedTools.add(tool);
+      const roundOutcome = !result.ok ? "failed" : needsFix(result.verdict) ? "needs-fix" : "passed";
+      this.logReview("round", { threadId, pr: pr.url, round: progress.reviews + 1, outcome: roundOutcome, elapsedMs: Date.now() - roundStartedAt, deniedTools: result.deniedTools ?? [] });
+      if (!result.ok) return end({ ...progress, pr }, `レビューを終えられませんでした: ${result.error}`);
+      progress = {
+        ...progress,
+        pr,
+        reviews: progress.reviews + 1,
+        verdict: result.verdict,
+        files: result.files,
+        ...(result.alerts.length === 0 ? {} : { alerts: result.alerts }),
+      };
       if (!needsFix(result.verdict)) {
         await this.note(reply, `レビューの結果は「${result.verdict.temperature}」でした。番頭に渡します。`);
-        return this.finishReviewed(threadId, progress);
+        return end(progress);
       }
       if (progress.fixes >= MAX_FIX_ROUNDS) {
         await this.note(reply, `レビューの結果は「${result.verdict.temperature}」でした。直させる回数の上限（${MAX_FIX_ROUNDS} 回）に達したので、残った指摘を番頭に渡します。`);
-        return this.finishReviewed(threadId, progress);
+        return end(progress);
       }
       await this.note(
         reply,
         `レビューの結果は「${result.verdict.temperature}」でした。指摘を手代に返して直してもらいます（${progress.fixes + 1}/${MAX_FIX_ROUNDS} 回目）。`,
       );
-      progress = { ...progress, fixing: true };
-      fixRequest = fixPrompt(pr, result.verdict);
+      const sensitive = sensitiveFindingPaths(result.verdict.findings.filter((finding) => finding.severity !== "Low"));
+      const sensitiveFixPaths = [...new Set([...(progress.sensitiveFixPaths ?? []), ...sensitive])];
+      progress = { ...progress, fixing: true, ...(sensitiveFixPaths.length === 0 ? {} : { sensitiveFixPaths }) };
+      fixRequest = fixPrompt(pr, result.verdict, result.files);
     }
+  }
+
+  private stopForRestart(threadId: string, record: RunRecord, progress: ReviewProgress): Promise<RunEnd> {
+    this.saveProgress(record, progress);
+    return this.cut(threadId);
+  }
+
+  private logReview(event: ReviewLogEvent, fields: Record<string, unknown>): void {
+    (this.deps.reviewLog ?? ((name, values) => console.log("worker review", { event: name, ...values })))(event, fields);
   }
 
   private saveProgress(record: RunRecord, review: ReviewProgress): void {
@@ -340,15 +395,7 @@ export class WorkerRouter {
   }
 
   private finishReviewed(threadId: string, progress: ReviewProgress, error?: string): Promise<RunEnd> {
-    const { pr, reviews, fixes, verdict } = progress;
-    const review: ReviewReport = {
-      ...(pr === undefined ? {} : { pr }),
-      rounds: reviews,
-      fixes,
-      ...(verdict === undefined ? {} : { verdict }),
-      ...(error === undefined ? {} : { error }),
-    };
-    return this.finish(threadId, { ok: true, result: progress.report }, review);
+    return this.finish(threadId, { ok: true, result: progress.report }, reviewReport(progress, error));
   }
 
   private async finish(threadId: string, outcome: WorkerOutcome, review?: ReviewReport): Promise<RunEnd> {
@@ -436,6 +483,19 @@ class LazyReply {
     this.current = undefined;
     await closing?.finish();
   }
+}
+
+function reviewReport(progress: ReviewProgress, error?: string): ReviewReport {
+  const { pr, reviews, fixes, verdict, alerts, sensitiveFixPaths } = progress;
+  return {
+    ...(pr === undefined ? {} : { pr }),
+    rounds: reviews,
+    fixes,
+    ...(verdict === undefined ? {} : { verdict }),
+    ...(alerts === undefined ? {} : { alerts }),
+    ...(sensitiveFixPaths === undefined ? {} : { sensitiveFixPaths }),
+    ...(error === undefined ? {} : { error: errorLine(error) }),
+  };
 }
 
 function errorMessage(error: unknown): string {

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -51,7 +51,7 @@ import {
 import { loadWorkerConfig } from "./worker/config";
 import { createEnvKeysHandler } from "./worker/env-keys";
 import type { WorkerRun } from "./worker/plan";
-import { findPullRequest } from "./worker/pull-request";
+import { fetchReviewMaterials, findPullRequest, type CommandRunner } from "./worker/pull-request";
 import { createReviewRunner, type ReviewQuery } from "./worker/review-agent";
 import { WorkerRouter, type RecoveredRun } from "./worker/router";
 import { FileRunJournal } from "./worker/run-journal";
@@ -210,12 +210,15 @@ const mainSandbox =
           secretEnvFiles: await findSecretEnvFiles([config.reposRoot, config.worktreesRoot, process.cwd()]),
           ...bashSandbox.main,
         });
+// 64 MB にする理由: 大きな PR の差分でも execFile の既定（1 MB）で切れて、差分を読めないまま失敗にならないようにするため
+const GH_MAX_BUFFER = 64 * 1024 * 1024;
+const runGh: CommandRunner = (command, args, options) => run(command, args, { ...options, encoding: "utf8", maxBuffer: GH_MAX_BUFFER });
 const reviewPullRequest = createReviewRunner({
   env: process.env,
   query: query as unknown as ReviewQuery,
   claudeExecutable: config.claudeExecutable,
   fileAccess: { reposRoot: config.reposRoot, home: homedir() },
-  ...(workerSandbox === undefined ? {} : { sandbox: workerSandbox }),
+  materials: (cwd, pr) => fetchReviewMaterials(cwd, pr, runGh, readTextIfExists),
 });
 const router = new WorkerRouter({
   trustedAuthorIds,
@@ -238,11 +241,8 @@ const router = new WorkerRouter({
   observer: delegatedWorkers.observer,
   questions: delegatedWorkers.questions,
   runs: workerRuns,
-  // 番頭が頼んだ手代の PR は、番頭に渡す前に webapp-review にかけ、直させる（ADR-0026）
-  reviewer: {
-    find: (cwd) => findPullRequest(cwd, (command, args, options) => run(command, args, { ...options, encoding: "utf8" })),
-    review: reviewPullRequest,
-  },
+  // 番頭が頼んだ手代の PR は、番頭に渡す前に webapp-review にかけ、直させる（ADR-0026）。BANTO_WORKER_REVIEW=off なら通らない
+  ...(config.reviewEnabled ? { reviewer: { find: (cwd: string, target: { org: string; repo: string }) => findPullRequest(cwd, target, runGh), review: reviewPullRequest } } : {}),
 });
 
 // 番頭の承認カードをチャンネルに出す理由: 主人は #main をチャンネルのまま読むので、スレッドの中のカードは見落とされるため
@@ -514,12 +514,25 @@ function sweepWorktrees(): void {
 }
 
 function logRecoveredRun(run: RecoveredRun): void {
+  if (run.kind === "reported") {
+    console.warn("worker stopped in review; reported without resuming", { threadId: run.threadId });
+    return;
+  }
   if (run.kind === "interrupted") {
     console.warn("interrupted worker not resumed", { threadId: run.threadId, reason: run.reason });
     return;
   }
   console.log("interrupted worker resumed", { threadId: run.threadId });
   run.done.catch((error: unknown) => console.error("worker failed", { threadId: run.threadId, error }));
+}
+
+async function readTextIfExists(path: string): Promise<string | undefined> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
 }
 
 function sweepImages(): void {

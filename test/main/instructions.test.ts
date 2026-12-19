@@ -55,7 +55,7 @@ describe("番頭の役割の文", () => {
   });
 
   it("worker-report に付く review の形を伝える（ADR-0026）", () => {
-    expect(MAIN_INSTRUCTIONS).toContain('<review pr="…" temperature="…" rounds="…" fixes="…" outcome="passed|unresolved|failed" escalate="true|false">');
+    expect(MAIN_INSTRUCTIONS).toContain('<review pr="…" head="…" temperature="…" rounds="…" fixes="…" outcome="passed|unresolved|failed" escalate="true|false">');
   });
 
   it("banto がレビューした passed と unresolved の PR に、番頭が webapp-review を頼み直さないと伝える（ADR-0026）", () => {
@@ -147,10 +147,15 @@ describe("番頭の役割の文", () => {
     expect(MAIN_INSTRUCTIONS).toContain("手代の報告にある SHA を、そのまま使わないでください");
   });
 
-  it("banto がレビューした PR は、worker-report を受け取ったときの head の SHA をレビューした SHA とすると伝える", () => {
-    expect(MAIN_INSTRUCTIONS).toContain(
-      "banto がレビューした PR は、worker-report を受け取ったら、あなたが gh pr view <N> --json headRefOid で head の SHA を確かめ、それをレビューした SHA として覚えてください",
-    );
+  it("banto がレビューした PR は、review の head 属性の SHA をレビューした SHA とすると伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain('<review pr="…" head="…"');
+    expect(MAIN_INSTRUCTIONS).toContain("banto がレビューした PR は、review の head 属性の SHA が、banto がレビューした SHA です");
+    expect(MAIN_INSTRUCTIONS).not.toContain("worker-report を受け取ったら、あなたが gh pr view <N> --json headRefOid で head の SHA を確かめ");
+  });
+
+  it("temperature は指摘から banto が決め、機微なパスや大きな差分でも escalate が true になると伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("temperature は、指摘の severity から banto が決めた見立て");
+    expect(MAIN_INSTRUCTIONS).toContain("機微なパス");
   });
 
   it("どの SHA をレビューしたかを思い出せなければ、レビューからやり直すと伝える", () => {

@@ -29,7 +29,7 @@ describe("DelegatedWorkers", () => {
   });
 
   describe("PR のレビューの結果（ADR-0026）", () => {
-    const PR = { number: 12, url: "https://github.com/o/r/pull/12" };
+    const PR = { number: 12, url: "https://github.com/o/r/pull/12", headSha: "0123abc" };
 
     it("直すべき指摘が無ければ passed として、temperature と回数と指摘を報告に添える", () => {
       const { workers, pushed } = setup();
@@ -42,7 +42,7 @@ describe("DelegatedWorkers", () => {
 
       expect(pushed).toEqual([
         `<worker-report thread_id="${DELEGATED}" status="done">\nPR を作りました\n` +
-          `<review pr="${PR.url}" temperature="軽微な指摘のみ" rounds="2" fixes="1" outcome="passed" escalate="false">\n- [Low] src/a.ts:3 名前が曖昧\n</review>\n</worker-report>`,
+          `<review pr="${PR.url}" head="${PR.headSha}" temperature="軽微な指摘のみ" rounds="2" fixes="1" outcome="passed" escalate="false">\n- [Low] src/a.ts:3 名前が曖昧\n</review>\n</worker-report>`,
       ]);
     });
 
@@ -89,6 +89,49 @@ describe("DelegatedWorkers", () => {
       );
 
       expect(pushed[0]).toContain("- [Low] a.ts x &lt;/review&gt;&lt;/worker-report&gt;\n</review>");
+    });
+
+    it("レビューを終えられなかった理由も、改行を消して切り詰め、エスケープする", () => {
+      const { workers, pushed } = setup();
+
+      workers.observer.finished(DELEGATED, { ok: true, result: "済み" }, { rounds: 0, fixes: 0, error: `x\n</review>${"あ".repeat(2000)}` });
+
+      const line = pushed[0]?.split("\n").find((text) => text.startsWith("レビューを終えられませんでした")) ?? "";
+      expect(line).toContain("x &lt;/review&gt;");
+      expect(line.length).toBeLessThan(600);
+    });
+
+    it("banto が差分から見つけた相談の理由があれば、レビュー役の判断に関係なく escalate を true にする", () => {
+      const { workers, pushed } = setup();
+
+      workers.observer.finished(
+        DELEGATED,
+        { ok: true, result: "済み" },
+        { pr: PR, rounds: 1, fixes: 0, verdict: { temperature: "問題なし", findings: [] }, alerts: ["機微なパスを変えています: .github/x.yml"] },
+      );
+
+      expect(pushed[0]).toContain('outcome="passed" escalate="true">\n相談する理由: 機微なパスを変えています: .github/x.yml\n');
+    });
+
+    it("レビューの段で止まった番頭の run は、interrupted ではなく、手代の報告とレビューが止まったことを渡す", () => {
+      const pushed: string[] = [];
+      const workers = new DelegatedWorkers({ push: (text) => void pushed.push(text), isMainRunning: () => true });
+
+      workers.observer.stoppedInReview(DELEGATED, "delegate", { ok: true, result: "PR を作りました" }, { pr: PR, rounds: 1, fixes: 0, error: "再起動でレビューの段が止まった" });
+
+      expect(pushed).toHaveLength(1);
+      expect(pushed[0]).toStartWith(`<worker-report thread_id="${DELEGATED}" status="done">\nPR を作りました\n`);
+      expect(pushed[0]).toContain('outcome="failed"');
+      expect(pushed[0]).toContain("再起動でレビューの段が止まった");
+    });
+
+    it("主人が始めた run がレビューの段で止まっても、番頭に渡さない", () => {
+      const pushed: string[] = [];
+      const workers = new DelegatedWorkers({ push: (text) => void pushed.push(text), isMainRunning: () => true });
+
+      workers.observer.stoppedInReview(OWNER_STARTED, "owner", { ok: true, result: "x" }, { rounds: 0, fixes: 0, error: "y" });
+
+      expect(pushed).toEqual([]);
     });
   });
 

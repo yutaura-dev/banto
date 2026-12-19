@@ -1,55 +1,24 @@
 import { describe, expect, it } from "bun:test";
-import { isReadOnlyCommand, reviewerToolDecision } from "../../src/worker/reviewer-guard";
-
-describe("isReadOnlyCommand", () => {
-  it.each([
-    "gh pr diff 12",
-    "gh pr view 12 --json files",
-    "gh pr checks 12",
-    "git diff main...HEAD",
-    "git log --oneline -5",
-    "git show HEAD:src/a.ts",
-    "git status",
-    "git diff main...HEAD --stat && git log -3",
-    "gh pr diff 12 | head -n 200",
-    "gh pr diff 12 2>&1 | tail -50",
-    "git diff --name-only main...HEAD | wc -l",
-    "ls src",
-    "pwd",
-  ])("読むだけのコマンドを通す: %s", (command) => {
-    expect(isReadOnlyCommand(command)).toBe(true);
-  });
-
-  it.each([
-    "git push origin HEAD",
-    "git commit -m x",
-    "git checkout main",
-    "gh pr comment 12 --body x",
-    "gh pr merge 12",
-    "gh api repos/x/y/pulls/12",
-    "rm -rf src",
-    "git diff > out.patch",
-    "git diff --output=out.patch",
-    "git log --output out.txt",
-    "git grep -O vim foo",
-    "git diff $(echo x)",
-    "git diff `echo x`",
-    "GIT_EXTERNAL_DIFF=sh git diff",
-    "git diff; rm x",
-    "head .env.local",
-    "git diff | tee out",
-    "git -c core.pager=sh diff",
-    "git diff & rm x",
-    "",
-  ])("それ以外を断る: %s", (command) => {
-    expect(isReadOnlyCommand(command)).toBe(false);
-  });
-});
+import * as guard from "../../src/worker/reviewer-guard";
+import { isWebappReviewSkill, reviewerToolDecision } from "../../src/worker/reviewer-guard";
 
 describe("reviewerToolDecision", () => {
-  it("読むだけの道具を通す", () => {
-    for (const tool of ["Read", "Grep", "Glob", "Skill", "Agent", "Task", "TodoWrite", "StructuredOutput"]) {
+  it("読む道具・専門レビュワー・構造化の結果を通す", () => {
+    for (const tool of ["Read", "Grep", "Glob", "Agent", "Task", "StructuredOutput"]) {
       expect(reviewerToolDecision(tool, {})).toEqual({ allow: true });
+    }
+  });
+
+  it("Skill は webapp-review だけを通す", () => {
+    expect(reviewerToolDecision("Skill", { skill: "yutaura-toolkit:webapp-review" })).toEqual({ allow: true });
+    expect(reviewerToolDecision("Skill", { skill: "webapp-review" })).toEqual({ allow: true });
+    expect(reviewerToolDecision("Skill", { skill: "commit-commands:commit-push-pr" }).allow).toBe(false);
+    expect(reviewerToolDecision("Skill", {}).allow).toBe(false);
+  });
+
+  it("Bash は、コマンドの中身に関係なく断る", () => {
+    for (const command of ["gh pr diff 12", "git diff", "ls", "pwd", ""]) {
+      expect(reviewerToolDecision("Bash", { command }).allow).toBe(false);
     }
   });
 
@@ -60,14 +29,20 @@ describe("reviewerToolDecision", () => {
   });
 
   it("主人に尋ねる道具と外へ出る道具を断る", () => {
-    for (const tool of ["AskUserQuestion", "WebFetch", "mcp__slack__send_message", "mcp__banto__env_keys"]) {
+    for (const tool of ["AskUserQuestion", "WebFetch", "WebSearch", "mcp__slack__send_message", "mcp__banto__env_keys", "TodoWrite"]) {
       expect(reviewerToolDecision(tool, {}).allow).toBe(false);
     }
   });
 
-  it("Bash はコマンドが読むだけのときだけ通す", () => {
-    expect(reviewerToolDecision("Bash", { command: "gh pr diff 12" })).toEqual({ allow: true });
-    expect(reviewerToolDecision("Bash", { command: "git push" }).allow).toBe(false);
-    expect(reviewerToolDecision("Bash", {}).allow).toBe(false);
+  it("コマンドの文字列で Bash を許す仕組みを持たない", () => {
+    expect(Object.keys(guard)).not.toContain("isReadOnlyCommand");
+  });
+});
+
+describe("isWebappReviewSkill", () => {
+  it("webapp-review の Skill の呼び出しかを見分ける", () => {
+    expect(isWebappReviewSkill("Skill", { skill: "yutaura-toolkit:webapp-review" })).toBe(true);
+    expect(isWebappReviewSkill("Skill", { skill: "other" })).toBe(false);
+    expect(isWebappReviewSkill("Read", { skill: "yutaura-toolkit:webapp-review" })).toBe(false);
   });
 });

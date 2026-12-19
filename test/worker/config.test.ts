@@ -27,6 +27,7 @@ describe("loadWorkerConfig", () => {
       allowedOrgs: new Set(["some-org"]),
       maxConcurrency: 3,
       worktreeIdleMs: 3 * 24 * 60 * 60 * 1000,
+      reviewEnabled: true,
       sessionStorePath: "/home/someone/.local/state/banto/worker-sessions.json",
       worktreesRoot: "/home/someone/.local/state/banto/worktrees",
       main: {
@@ -94,6 +95,15 @@ describe("loadWorkerConfig", () => {
   it("worktree を片付けるまでの日数が正の数でなければエラーにする", () => {
     expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_WORKTREE_IDLE_DAYS: "0" })).toThrow(/BANTO_WORKER_WORKTREE_IDLE_DAYS/);
     expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_WORKTREE_IDLE_DAYS: "abc" })).toThrow(/BANTO_WORKER_WORKTREE_IDLE_DAYS/);
+  });
+
+  it("番頭が頼んだ手代の PR のレビューの段は既定で通り、BANTO_WORKER_REVIEW=off で止められる", () => {
+    expect(loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_REVIEW: "on" }).reviewEnabled).toBe(true);
+    expect(loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_REVIEW: "off" }).reviewEnabled).toBe(false);
+  });
+
+  it("BANTO_WORKER_REVIEW が on と off のどちらでもなければエラーにする", () => {
+    expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_REVIEW: "no" })).toThrow(/BANTO_WORKER_REVIEW/);
   });
 
   it("claude の実行ファイルを指定できる", () => {
