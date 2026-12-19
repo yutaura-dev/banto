@@ -81,7 +81,7 @@ export function asPersonaChatApi(client: unknown): PersonaChatApi | undefined {
   return CUSTOMIZED_METHODS.every((method) => typeof methods[method] === "function") ? (client as PersonaChatApi) : undefined;
 }
 
-function slackErrorCode(error: unknown): unknown {
+export function slackErrorCode(error: unknown): unknown {
   if (typeof error !== "object" || error === null || !("data" in error)) return undefined;
   const data = error.data;
   return typeof data === "object" && data !== null && "error" in data ? data.error : undefined;

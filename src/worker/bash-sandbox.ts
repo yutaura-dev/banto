@@ -88,12 +88,15 @@ export type MainSandboxOptions = {
   home: string;
   /** 主人の作業場所の checkout の .git。レビューで fetch し、一時の worktree を切るため */
   gitDirs: string[];
+  /** 番頭が図やグラフを書き出す置き場（ADR-0023） */
+  imagesDir: string;
   secretEnvFiles: string[];
   extraDomains: string[];
 };
 
 /**
- * 番頭の Bash の sandbox。番頭は書き換えない役なので、書き込みは作業ディレクトリと一時の場所のほかは .git とキャッシュだけ。
+ * 番頭の Bash の sandbox。番頭は書き換えない役なので、書き込みは作業ディレクトリと一時の場所のほかは、画像の置き場と .git とキャッシュだけ。
+ * 画像の置き場は作業ディレクトリの下にあり、Claude Code の既定でも書けるが、番頭の作業ディレクトリが変わっても書けるよう名指しする。
  * 読み込みを絞らない理由: 番頭は手代のブランチや PR、banto のログを読んで確かめるため（ADR-0019）
  */
 export function mainSandboxSettings(options: MainSandboxOptions): BashSandboxSettings {
@@ -101,7 +104,7 @@ export function mainSandboxSettings(options: MainSandboxOptions): BashSandboxSet
   return {
     ...BASE_SETTINGS,
     filesystem: {
-      allowWrite: [...options.gitDirs, ...writableCaches(home)],
+      allowWrite: [resolve(options.imagesDir), ...options.gitDirs, ...writableCaches(home)],
       // banto の env ファイル（~/.config/banto/env）も隠す理由: Slack のトークンが書いてあり、.env*.local の名前ではないため
       denyRead: [join(home, ".config", "banto"), ...options.secretEnvFiles],
     },

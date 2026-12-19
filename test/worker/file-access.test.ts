@@ -37,8 +37,14 @@ describe("workerPermissionSettings", () => {
 });
 
 describe("mainPermissionSettings", () => {
+  const settings = mainPermissionSettings();
+
   it("番頭にも .env*.local を読ませず、書き換えさせない", () => {
-    expect(mainPermissionSettings().permissions.deny).toEqual(["Read(//**/.env*.local)", "Edit(//**/.env*.local)"]);
+    expect(settings.permissions.deny).toEqual(["Read(//**/.env*.local)", "Edit(//**/.env*.local)"]);
+  });
+
+  it("画像の置き場を含め、どこへの書き込みも allow で先に許さない", () => {
+    expect(settings.permissions.allow).toBeUndefined();
   });
 });
 

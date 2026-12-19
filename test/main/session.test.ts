@@ -263,7 +263,7 @@ describe("MainSession", () => {
   });
   describe("Bash の sandbox（ADR-0021）", () => {
     const sandboxFor = (denied: string) =>
-      mainSandboxSettings({ home: "/home/someone", gitDirs: [], secretEnvFiles: [denied], extraDomains: [] });
+      mainSandboxSettings({ home: "/home/someone", gitDirs: [], imagesDir: "/state/main/images", secretEnvFiles: [denied], extraDomains: [] });
 
     /** applyFlagSettings を受け付け、届いた順に記録する偽の query。 */
     function fakeQueryWithFlags() {
