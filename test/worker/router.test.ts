@@ -46,6 +46,7 @@ function setup(
   const runs: { run: WorkerRun; turn: WorkerTurn }[] = [];
   const prepared: { target: RepoTarget; id: string }[] = [];
   const restored: string[] = [];
+  const removed: string[] = [];
   const touched: string[] = [];
   const workspace: { restoreResult: RestoreResult } = { restoreResult: { ok: true, recreated: false } };
   const replies: { threadId: string; events: WorkerEvent[]; finished: boolean }[] = [];
@@ -85,6 +86,10 @@ function setup(
         prepared.push({ target, id });
         if (target.repo === "leaky") return { ok: false, error: "fatal: unable to access 'https://someone:s3cr3t-token@github.com/some-org/leaky.git/'" };
         return target.repo === "missing" ? { ok: false, error: "some-org/missing が見つかりません" } : { ok: true, cwd: WORKTREE };
+      },
+      remove: async (cwd) => {
+        removed.push(cwd);
+        return { kind: "removed", unpushedCommits: 0 };
       },
       restore: async (cwd) => {
         restored.push(cwd);
@@ -139,7 +144,7 @@ function setup(
       },
     },
   });
-  return { router, sessions, delegatedTargets, continueCounts, continueLogs, runs, replies, cards, approvals, timeline, prepared, observed, questionCalls, restored, touched, workspace, steps, journal, reviewLogs };
+  return { router, sessions, delegatedTargets, continueCounts, continueLogs, runs, replies, cards, approvals, timeline, prepared, observed, questionCalls, restored, removed, touched, workspace, steps, journal, reviewLogs };
 }
 
 // 承認待ちが登録されるまでの非同期の段数に、テストを依存させない
@@ -1201,6 +1206,42 @@ describe("WorkerRouter", () => {
 
       expect(context.journal.has("thread-2")).toBe(true);
       expect(context.observed).toEqual([]);
+    });
+
+    it("作業場所を用意しているあいだに止め始めたら、用意できても対応を保存せず担当を動かさず、作った worktree を消して記録を残す", async () => {
+      const context = setup();
+      const prepare = context.router["deps"].workspaces.prepare;
+      context.router["deps"].workspaces.prepare = async (target, id) => {
+        void context.router.shutdown();
+        return prepare(target, id);
+      };
+
+      const { done } = context.router.delegate("thread-2", { org: "some-org", repo: "some-repo" }, "調べて") as { ok: true; done: Promise<void> };
+      await done;
+
+      expect(context.sessions.has("thread-2")).toBe(false);
+      expect(context.runs).toEqual([]);
+      expect(context.removed).toEqual([WORKTREE]);
+      expect(context.journal.has("thread-2")).toBe(true);
+      expect(context.observed).toEqual([]);
+    });
+
+    it("作業場所を用意しているあいだに止め始めた依頼は、立ち上がり直したあとにセッションの無い run としてチーフに知らせる", async () => {
+      const context = setup();
+      const prepare = context.router["deps"].workspaces.prepare;
+      context.router["deps"].workspaces.prepare = async (target, id) => {
+        void context.router.shutdown();
+        return prepare(target, id);
+      };
+      const { done } = context.router.delegate("thread-2", { org: "some-org", repo: "some-repo" }, "調べて") as { ok: true; done: Promise<void> };
+      await done;
+      const after = setup();
+      for (const [threadId, record] of context.journal) after.journal.set(threadId, record);
+
+      const recovered = await after.router.recover();
+
+      expect(recovered).toEqual([{ threadId: "thread-2", kind: "interrupted", reason: "no-session" }]);
+      expect(after.runs).toEqual([]);
     });
 
     it("止めるときに、作業場所を戻す git が止められて失敗したら、失敗として渡さず記録を残す", async () => {

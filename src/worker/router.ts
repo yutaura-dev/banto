@@ -24,7 +24,7 @@ import { recordablePrompt, type ReviewProgress, type RunJournal, type RunOrigin,
 import type { RepoTarget } from "./target";
 import type { WorkerTurn } from "./turn";
 import type { WorkQueue } from "./work-queue";
-import type { RestoreResult, WorkspaceResult } from "./workspace";
+import type { RemoveResult, RestoreResult, WorkspaceResult } from "./workspace";
 
 export type SessionStore = SessionLookup & {
   /** delegated は、番頭が delegate で始めたスレッドの依頼のリポジトリ。番頭が continue で続けられるスレッドの印になる（ADR-0028） */
@@ -44,6 +44,8 @@ export type SessionStore = SessionLookup & {
 
 export type Workspaces = {
   prepare(target: RepoTarget, id: string): Promise<WorkspaceResult>;
+  /** worktree を消す。未コミットの変更があれば残す（ADR-0015） */
+  remove(cwd: string): Promise<RemoveResult>;
   restore(cwd: string): Promise<RestoreResult>;
 };
 
@@ -451,11 +453,27 @@ export class WorkerRouter {
       await reply.finish();
       return "finished";
     }
+    if (this.stopping) return this.discardPrepared(threadId, workspace.cwd);
     const session = { sessionId, cwd: workspace.cwd };
     // 手代を動かす前に対応を保存する理由: 失敗しても、どこで失敗したかを同じスレッドで続けて尋ねられるようにするため
     // 番頭の依頼なら依頼のリポジトリも残す理由: 番頭が continue で続けられるのを、番頭が始めたスレッドに限るため。再起動で消えないようファイルに残す
     await this.deps.sessions.set(threadId, session, record.origin === "delegate" ? record.target : undefined);
     return this.runWorker(threadId, { kind: "start", ...session }, turn, reply, record);
+  }
+
+  /**
+   * 用意しているあいだに止め始めた worktree を消し、対応を保存せずに記録だけ残す（ADR-0032）。
+   * 担当を動かさない理由: 動かしてすぐ中断すると、CLI が会話の記録を書く前に止まり、再開で続けるセッションが無いため。
+   * 消す理由: 対応表に載らない worktree は片付けの対象にならず、残すと置き去りになるため。まだ誰も触っておらず、ブランチは残る
+   */
+  private async discardPrepared(threadId: string, cwd: string): Promise<RunEnd> {
+    const removed = await this.deps.workspaces.remove(cwd).catch((error: unknown): RemoveResult => ({ kind: "failed", error: errorMessage(error) }));
+    if (removed.kind !== "removed") this.logStop({ event: "prepared-worktree-left", threadId, cwd, result: removed.kind });
+    return "cut-by-restart";
+  }
+
+  private logStop(fields: Record<string, unknown>): void {
+    (this.deps.stopLog ?? ((values) => console.warn("worker stopped for shutdown", values)))(fields);
   }
 
   private async resume(threadId: string, session: WorkerSession, turn: WorkerTurn, reply: LazyReply, record: RunRecord): Promise<RunEnd> {
@@ -726,7 +744,7 @@ export class WorkerRouter {
       .catch((error: unknown): WorkerOutcome => ({ ok: false, error: errorMessage(error) }));
     // 成功した run を切れたことにしない理由: 中断の合図より先に作業を終えていたら、その報告を捨てて同じ仕事を再開させないため
     const aborted = !outcome.ok && this.workerStopController.signal.aborted;
-    if (aborted) (this.deps.stopLog ?? ((fields) => console.warn("worker aborted for shutdown", fields)))({ event: "worker-aborted", threadId, stage, sessionId: run.sessionId });
+    if (aborted) this.logStop({ event: "worker-aborted", threadId, stage, sessionId: run.sessionId });
     // 中断の失敗を出さない理由: 立ち上がり直したあとに再開するので、主人とチーフに担当の失敗と受け取らせないため
     if (!outcome.ok && !aborted) reply.push({ kind: "text", text: `担当が失敗しました: ${outcome.error}` });
     await reply.finish();
