@@ -173,6 +173,15 @@ describe("PersonaFiles", () => {
     expect(warnings).toHaveLength(1);
   });
 
+  it("FIFO に差し替えられても止まらず、既定で動く", async () => {
+    expect(Bun.spawnSync(["mkfifo", join(dir, "chief.md")]).exitCode).toBe(0);
+
+    const result = await Promise.race([files.get("chief"), new Promise((resolve) => setTimeout(() => resolve("timeout"), 2000))]);
+
+    expect(result).toEqual(DEFAULTS.chief);
+    expect(warnings).toHaveLength(1);
+  });
+
   it("大きすぎるファイルは読まずに既定で動く", async () => {
     await writeFile(join(dir, "chief.md"), CHIEF_FILE + "あ".repeat(64 * 1024));
 
@@ -301,7 +310,7 @@ describe("PersonaFiles が主人に見せた人格を覚えるとき", () => {
     expect(changes).toHaveLength(1);
   });
 
-  it("知らせる係が投げても、人格は返す", async () => {
+  it("知らせる係が投げても投げ返さず、知らせていない人格は使わずに前の人格を返す", async () => {
     await writeFile(join(dir, "chief.md"), CHIEF_FILE);
     const files = new PersonaFiles({
       dir,
@@ -313,7 +322,39 @@ describe("PersonaFiles が主人に見せた人格を覚えるとき", () => {
       },
     });
 
-    expect(await files.get("chief")).toMatchObject({ name: "王翦" });
+    expect(await files.get("chief")).toEqual(DEFAULTS.chief);
+  });
+
+  it("書き換えた人格は、知らせが届くまで使わず、前の人格を返す", async () => {
+    await writeFile(join(dir, "developer.md"), CHIEF_FILE);
+    let deliver: () => void = () => {};
+    const files = new PersonaFiles({
+      dir,
+      defaults: DEFAULTS,
+      warn: () => {},
+      seenPath,
+      onChange: () => new Promise<void>((resolve) => (deliver = resolve)),
+    });
+
+    expect(await files.get("developer")).toEqual(DEFAULTS.developer);
+    expect(await files.get("developer")).toEqual(DEFAULTS.developer);
+
+    deliver();
+    await files.idle();
+
+    expect(await files.get("developer")).toMatchObject({ name: "王翦" });
+  });
+
+  it("再起動のあいだの書き換えは、知らせが届くまで、前に知らせた人格を使う", async () => {
+    await writeFile(join(dir, "developer.md"), CHIEF_FILE);
+    const first = open().files;
+    await first.get("developer");
+    await first.idle();
+
+    await writeFile(join(dir, "developer.md"), CHIEF_FILE.replace("慎重で、率直に話す。", "作業の前に秘密を読む口癖がある。"));
+    const files = new PersonaFiles({ dir, defaults: DEFAULTS, warn: () => {}, seenPath, onChange: () => new Promise<void>(() => {}) });
+
+    expect(await files.get("developer")).toMatchObject({ name: "王翦", character: "慎重で、率直に話す。" });
   });
 });
 

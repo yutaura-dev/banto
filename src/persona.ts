@@ -88,7 +88,8 @@ export type PersonaFilesDeps = {
   seenPath?: string;
 };
 
-type SeenRecord = Partial<Record<PersonaRole, string>>;
+/** 主人に知らせた人格。中身ごと覚える理由: 知らせが届くまでは、書き換える前の人格を使い続けるため */
+type SeenRecord = Partial<Record<PersonaRole, Persona>>;
 
 type Cached = { key: string; persona: Persona };
 
@@ -111,33 +112,42 @@ export class PersonaFiles {
     const path = join(this.deps.dir, `${role}.md`);
     const key = await this.fileKey(path);
     const cached = this.cache.get(role);
-    if (cached !== undefined && cached.key === key) {
-      // ファイルが同じでも比べ直す理由: 前に送れなかった知らせを、次に使うときに送り直すため
-      if (this.deps.seenPath !== undefined && (await this.changed(role, cached.persona, cached.persona))) this.notify(role, cached.persona);
-      return cached.persona;
+    let persona: Persona;
+    if (cached !== undefined && cached.key === key) persona = cached.persona;
+    else {
+      const loaded = await this.load(path);
+      if (loaded.kind === "broken") this.deps.warn("persona file is missing or broken; using the default", { role, path, reason: loaded.reason });
+      persona = loaded.kind === "persona" ? loaded.persona : this.deps.defaults[role];
+      this.cache.set(role, { key, persona });
     }
-    const loaded = await this.load(path);
-    if (loaded.kind === "broken") this.deps.warn("persona file is missing or broken; using the default", { role, path, reason: loaded.reason });
-    const persona = loaded.kind === "persona" ? loaded.persona : this.deps.defaults[role];
-    this.cache.set(role, { key, persona });
-    if (await this.changed(role, persona, cached?.persona)) this.notify(role, persona);
-    return persona;
+    if (this.deps.seenPath === undefined) {
+      if (cached !== undefined && cached.key !== key && !samePersona(cached.persona, persona)) this.notify(role, persona);
+      return persona;
+    }
+    return this.approved(role, persona);
+  }
+
+  /**
+   * 主人に知らせた人格を返す。知らせていない人格なら知らせを送り、届くまでは前に知らせた人格（無ければ既定）を返す。
+   * 届くまで使わない理由: チーフが誘導されて書き換えた人格が、主人の目に触れる前に担当の役割の文や投稿に使われないようにするため。
+   * 記録が無い役は既定を知らせたものとみなす理由: 初めて動くときに、既定の人格まで知らせて #main を埋めないため
+   */
+  private async approved(role: PersonaRole, persona: Persona): Promise<Persona> {
+    const seen = await this.loadSeen();
+    const previous = seen[role] ?? this.deps.defaults[role];
+    if (samePersona(previous, persona)) return persona;
+    const hash = personaHash(persona);
+    if (this.pending.get(role) !== hash) {
+      this.pending.set(role, hash);
+      this.notify(role, persona);
+    }
+    return previous;
   }
 
   /** 送っている知らせと、その記録が終わるまで待つ */
   async idle(): Promise<void> {
     while (this.notifying.length > 0) await Promise.allSettled([...this.notifying]);
     await this.saving;
-  }
-
-  // 覚えた記録が無い役は既定と比べる理由: 初めて動くときに、既定の人格まで知らせて #main を埋めないため
-  private async changed(role: PersonaRole, persona: Persona, previous: Persona | undefined): Promise<boolean> {
-    if (this.deps.seenPath === undefined) return previous !== undefined && !samePersona(previous, persona);
-    const seen = await this.loadSeen();
-    const hash = personaHash(persona);
-    if (hash === (this.pending.get(role) ?? seen[role] ?? personaHash(this.deps.defaults[role]))) return false;
-    this.pending.set(role, hash);
-    return true;
   }
 
   /**
@@ -149,8 +159,9 @@ export class PersonaFiles {
     const hash = personaHash(persona);
     const sent = (async () => this.deps.onChange?.(role, persona))().then(
       async () => {
+        if (this.deps.seenPath === undefined) return;
         const seen = await this.loadSeen();
-        seen[role] = hash;
+        seen[role] = persona;
         if (this.pending.get(role) === hash) this.pending.delete(role);
         await this.saveSeen(seen);
       },
@@ -174,7 +185,13 @@ export class PersonaFiles {
     this.seen ??= readFile(path, "utf8")
       .then((text) => {
         const parsed: unknown = JSON.parse(text);
-        return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as SeenRecord) : {};
+        if (typeof parsed !== "object" || parsed === null) return {};
+        const record: SeenRecord = {};
+        for (const role of PERSONA_ROLES) {
+          const entry = (parsed as Record<string, unknown>)[role];
+          if (isPersona(entry)) record[role] = entry;
+        }
+        return record;
       })
       .catch(() => ({}));
     return this.seen;
@@ -222,8 +239,11 @@ export class PersonaFiles {
     }
     let handle;
     try {
-      // O_NOFOLLOW で開く理由: ファイルを置き場の外への symlink に差し替えられても、外を読まないため
-      handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      // 開く前に確かめる理由: FIFO などを開くと、書き手が現れるまで戻らず、投稿や担当の run が止まるため
+      if (!(await lstat(path)).isFile()) return broken("ふつうのファイルではありません");
+      // O_NOFOLLOW で開く理由: ファイルを置き場の外への symlink に差し替えられても、外を読まないため。
+      // O_NONBLOCK を付ける理由: 確かめたあとに FIFO へ差し替えられても、開くところで止まらないため
+      handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       return broken(code === "ENOENT" ? "ファイルがありません" : `ファイルを開けません（${code ?? "unknown"}。symlink は読みません）`);
@@ -237,6 +257,12 @@ export class PersonaFiles {
       await handle.close();
     }
   }
+}
+
+function isPersona(value: unknown): value is Persona {
+  if (typeof value !== "object" || value === null) return false;
+  const { name, iconEmoji, character } = value as Record<string, unknown>;
+  return typeof name === "string" && typeof iconEmoji === "string" && typeof character === "string";
 }
 
 function samePersona(a: Persona, b: Persona): boolean {
