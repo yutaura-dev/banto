@@ -21,7 +21,8 @@
   - PR の base のリポジトリが、依頼の target（`<org>/<repo>`）と一致する。target は run の記録（worker-runs.json）に残し、立ち上がり直したあとも確かめられるようにする
   - PR の head が fork にない
   - PR の `headRefOid` が、worktree の HEAD と一致する
-- `gh` と `git` の呼び出しには期限を付ける。banto が呼ぶ git は、期限を渡さなければ、origin と話すもの（fetch・ls-remote・clone・push）は 5 分、ローカルだけで済むものは 30 秒で打ち切る
+- `gh` と `git` の呼び出しには期限を付ける。banto が呼ぶ git は、期限を渡さなければ、origin と話すもの（fetch・ls-remote・clone・push）は 5 分、ローカルだけで済むものは 30 秒で打ち切る。手代の worktree の add と remove は 10 分にする（node_modules の多い worktree の片付けが 30 秒を超え、途中で切れると半端な状態が残るため）
+  - 期限が来たら、git を親とするプロセスグループごと止める。親の git だけを止めると、通信の子のプロセスが残るため。子が自分でも抜けるよう、HTTP の低速の打ち切りと ssh の接続・生存確認の期限も渡す（主人が ssh のコマンドを決めていれば、それを使う）
 - GitHub の障害中は、PR を探せず `pr-lookup-failed` になるので、主人への相談が増える
 - 手代には、PR のブランチをローカルのブランチと同じ名前で push するよう、役割の文で伝える。banto はローカルのブランチの名前で PR を探すため
 - 報告の文の URL は使わない。手代は関係する別の PR（参考にした PR、先にマージした PR）の URL も書くので、どれがこの仕事の PR か決められない
@@ -32,9 +33,11 @@
 - レビュー役の作業ディレクトリは、手代の worktree ではなく、PR の head の SHA を `git worktree add --detach` で切り出した使い捨ての checkout にする。手代の worktree には、コミットしていないファイルや `.worktreeinclude` で写したファイルがあり、PR の外のものをレビュー役に読ませうるため
   - 置き場所は banto の state の下（`<state>/reviews/`）。手代の sandbox から読めない場所にし、レビュー役に渡すものを手代に書き換えさせない
   - 切り出す元は、手代の worktree でも、その元の checkout（主人の作業場所）でもなく、banto 専用の bare clone（`<state>/review-mirrors/<org>/<repo>.git`）にする。手代の sandbox はどちらの `.git` にも書けるので、GitHub の PR と違う中身をレビュー役に読ませうるため。bare clone は手代の sandbox の読み書きの外に置く
-  - レビューのたびに、bare clone に GitHub から PR の head（`refs/pull/<番号>/head`）を取り、取った head が `headRefOid` と一致することを確かめてから切り出す。一致しなければ `checkout-failed` にする。元の checkout から読むのは、bare clone を最初に作るときの origin の URL だけ（`.git` の `config` は手代の sandbox で書けない）
+  - レビューのたびに、bare clone に GitHub から PR の head（`refs/pull/<番号>/head`）を取り、取った head が `headRefOid` と一致することを確かめてから切り出す。一致しなければ `checkout-failed` にする。origin の URL は、確かめた PR の owner と name から組み立て、毎回設定し直す。元の checkout からは何も読まない
+  - bare clone は、一時の場所で作って設定まで済ませてから置く。作成済みかは origin の有無で決め、repository でなくなったものや origin の無いものは作り直す。途中で止まっても、次のレビューで自分で直るようにするため
+  - まだ何も取れていない bare clone の最初の取得だけ、期限を 30 分にする。大きなリポジトリでは数分で終わらず、切れるたびに最初からやり直すため。止められた取得の残骸は、次の取得の前に消す。同じ bare clone に触る取得は並べずに走らせる
   - bare clone は、取り直しを減らすために残す。使い捨ての checkout の置き場所（`<state>/reviews/`）とは分ける。起動のたびに `reviews/` の中身はすべて消すため
-  - レビューが終わったら（失敗でも）消し、git の worktree の登録も片付ける。作る途中で失敗したときも、ロックを外して登録を消してから失敗にする。banto が途中で止まって残ったものは、次の起動で、run の再開より先に 1 件ずつ片付け、1 件の失敗でほかを止めない
+  - レビューが終わったら（失敗でも）消し、git の worktree の登録も片付ける。作る途中で失敗したときも、ロックを外して登録を消してから失敗にする。banto が途中で止まって残ったものは、次の起動で、run の再開より先に一覧だけ取り、起動を終えた（ready を書いた）あとで 1 件ずつ片付け、1 件の失敗でほかを止めない。片付けを起動の中で待たない理由は、git が止まると監督役が ready を待つ期限を超えるおそれがあるため。一覧を先に取る理由は、再開したレビューが作った置き場所を巻き込まないため
 - PR の差分と情報は、banto が TypeScript の側で取る。タイトルと本文と base は `gh pr view` で、差分と変えたファイルの一覧と CLAUDE.md は、banto 専用の bare clone に base を取ってから、merge-base から head までの `git diff`（一覧は `--name-status -z --find-renames`）で取る。名前を変えたファイルは元の名前と新しい名前の両方を、バイナリや mode だけの変更、引用の要る名前も拾う。外部の diff と textconv は動かさない。取ったものは読むだけのファイルとして置き、そのパスを prompt で渡す。専門レビュワーにもパスで渡せる
   - 差分かファイルの一覧を取れなかったときは、レビュー役を起こさずに `failed` にする。差分を読めないまま「問題なし」と返されるのを防ぐため
 - リポジトリの CLAUDE.md は、ファイルとして読まず、head の git の中身として取る。普通のファイル（mode 100644 / 100755）で、上限（64 KiB）以下のときだけ写しを渡す。symlink などはリンク先の文字列も渡さない。レビューの対象のデータとして渡し、レビュー役への指示としては扱わせない
@@ -96,9 +99,9 @@
   - 属性を読む木を空のツリーにする（`GIT_ATTR_SOURCE`）。PR の `.gitattributes` が名指す filter を、checkout や status で動かさないため。`core.attributesFile` を空にするだけでは、木の `.gitattributes` と `.git/info/attributes` が残る
   - 設定にある filter をすべて拾い、コマンドを空にする上書き。filter の名前は自由に名指せるので、LFS のように名前を決め打ちしても足りないため
   - リポジトリの場所を、git に探させずに環境変数で名指す（`GIT_DIR`・`GIT_COMMON_DIR`・`GIT_WORK_TREE`）。手代の worktree の `.git` のファイルや、`.git` の中に置いたファイルで、別の `.git` の設定へ向けさせないため。手代の worktree は、元の checkout とスレッドの ID から場所を決める
-- submodule の扱いも固める。banto の git は submodule の中に入らない（`diff.ignoreSubmodules=dirty`・`submodule.recurse=false`・`fetch.recurseSubmodules=false`・`status.submoduleSummary=false`）。worktree を片付けるかの判定の `status` にも `--ignore-submodules=dirty` を付ける。gitlink の追加や付け替えは見えたままなので、手代のコミットは見落とさない。submodule の中の変更は見ないので、submodule の中だけを変えた worktree は片付ける側に倒れうるが、git が submodule のある worktree の削除を断るので消えない
-- 手代の Bash の sandbox では、元の checkout の `.git` のうち `config`・`hooks`・`info` と、submodule の gitdir（`modules/` の下）の `config`・`info` を書けなくする。番頭の Bash の sandbox でも、書ける checkout の `.git` に同じものを付ける。入口で固めるのと二重にする。commit や fetch で書く objects と refs は書けるまま
-  - submodule の gitdir は、sandbox の設定を作るときにあるものを 1 つずつ名指す。Linux の sandbox は書き込みのルールの glob を読み飛ばすため。設定を作ったあとに増えた submodule は次の run から名指される
+- submodule の扱いも固める。banto の git は submodule の中に入らない。入口で、作業ツリーと比べるサブコマンド（`status`・`diff`・`diff-files`・`diff-index`）に必ず `--ignore-submodules=dirty` を付け、submodule の中に入る指定が渡されたら投げる。設定（`diff.ignoreSubmodules=dirty`）は既定値にすぎず、作業ツリーの `.gitmodules` の指定で上書きされうるが、コマンドラインの指定は上書きされない。`submodule.recurse=false`・`fetch.recurseSubmodules=false`・`status.submoduleSummary=false` も付ける。gitlink の追加や付け替えは見えたままなので、手代のコミットは見落とさない。submodule の中の変更は見ないので、submodule の中だけを変えた worktree は片付ける側に倒れうるが、git が submodule のある worktree の削除を断るので消えない
+- 手代の Bash の sandbox では、元の checkout の `.git` のうち `config`・`hooks`・`info` を書けなくする。番頭の Bash の sandbox でも、書ける checkout の `.git` に同じものを付ける。入口で固めるのと二重にする。commit や fetch で書く objects と refs は書けるまま
+  - submodule の gitdir（`modules/` の下）は名指さない。Linux の sandbox は書き込みのルールの glob を読み飛ばすので 1 つずつ名指すしかなく、設定を作ったあとに手代が足した submodule には効かないうえ、数を増やすと sandbox が立ち上がらなくなるおそれが増えるため。submodule の守りは、banto の git が submodule の中に入らないことにまとめる
 - リポジトリを要らない git（デプロイの先頭を確かめる `ls-remote`）は、どのリポジトリの中でもない決まった場所（`/`）で呼ぶ。banto の作業ディレクトリから上へリポジトリを探させないため
 - 固めた結果、banto が作る worktree では LFS のファイルが実体ではなくポインタのまま置かれ、`.gitattributes` の改行の変換もされない。worktree を片付けるかの判定では、変更があるように見えて片付けずに残る側に倒れうる（消してはいけないものを消す側には倒れない）
 

@@ -42,7 +42,6 @@ import { ApprovalBook, type ApprovalOutcome } from "./worker/approval";
 import {
   commandDirsToReveal,
   findCheckoutGitDirs,
-  findSubmoduleGitDirs,
   findSecretEnvFiles,
   mainSandboxSettings,
   missingSandboxCommands,
@@ -203,7 +202,6 @@ const workerSandbox =
           home: homedir(),
           pathDirs,
           secretEnvFiles: await findSecretEnvFiles(checkout === undefined ? [run.cwd] : [run.cwd, checkout]),
-          submoduleGitDirs: checkout === undefined ? [] : await findSubmoduleGitDirs([join(checkout, ".git")]),
           ...bashSandbox.worker,
         });
       };
@@ -215,7 +213,6 @@ const mainSandbox =
         return mainSandboxSettings({
           home: homedir(),
           gitDirs,
-          submoduleGitDirs: await findSubmoduleGitDirs(gitDirs),
           imagesDir,
           secretEnvFiles: await findSecretEnvFiles([config.reposRoot, config.worktreesRoot, process.cwd()]),
           ...bashSandbox.main,

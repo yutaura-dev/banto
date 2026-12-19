@@ -6,7 +6,6 @@ import {
   DEFAULT_ALLOWED_DOMAINS,
   commandDirsToReveal,
   findCheckoutGitDirs,
-  findSubmoduleGitDirs,
   findSecretEnvFiles,
   mainSandboxSettings,
   missingSandboxCommands,
@@ -42,18 +41,6 @@ describe("workerSandboxSettings", () => {
       "/home/someone/work/org/repo/.git/config",
       "/home/someone/work/org/repo/.git/hooks",
       "/home/someone/work/org/repo/.git/info",
-    ]);
-  });
-
-  it("元の checkout の submodule の gitdir のうち、設定と info も書けなくする", () => {
-    const withModules = workerSandboxSettings({ ...base, submoduleGitDirs: ["/home/someone/work/org/repo/.git/modules/sub"] });
-
-    expect(withModules.filesystem.denyWrite).toEqual([
-      "/home/someone/work/org/repo/.git/config",
-      "/home/someone/work/org/repo/.git/hooks",
-      "/home/someone/work/org/repo/.git/info",
-      "/home/someone/work/org/repo/.git/modules/sub/config",
-      "/home/someone/work/org/repo/.git/modules/sub/info",
     ]);
   });
 
@@ -123,15 +110,11 @@ describe("mainSandboxSettings", () => {
     ]);
   });
 
-  it("checkout の .git のうち、banto の git が読む設定・hook・info と、submodule の gitdir の設定・info は書けなくする", () => {
-    const withModules = mainSandboxSettings({ ...base, submoduleGitDirs: ["/home/someone/work/org/repo/.git/modules/sub"] });
-
-    expect(withModules.filesystem.denyWrite).toEqual([
+  it("checkout の .git のうち、banto の git が読む設定・hook・info は書けなくする", () => {
+    expect(settings.filesystem.denyWrite).toEqual([
       "/home/someone/work/org/repo/.git/config",
       "/home/someone/work/org/repo/.git/hooks",
       "/home/someone/work/org/repo/.git/info",
-      "/home/someone/work/org/repo/.git/modules/sub/config",
-      "/home/someone/work/org/repo/.git/modules/sub/info",
     ]);
   });
 
@@ -232,37 +215,6 @@ describe("commandDirsToReveal", () => {
 
   it("無い場所はそのまま返す", async () => {
     expect(await commandDirsToReveal([join(home, "missing", "bin")], home)).toEqual([join(home, "missing", "bin")]);
-  });
-});
-
-describe("findSubmoduleGitDirs", () => {
-  let root: string;
-
-  beforeEach(async () => {
-    root = await mkdtemp(join(tmpdir(), "banto-sandbox-"));
-  });
-
-  afterEach(async () => {
-    await rm(root, { recursive: true, force: true });
-  });
-
-  it(".git の modules と worktrees の modules の下から、入れ子も含めて submodule の gitdir を並べる", async () => {
-    const gitDir = join(root, ".git");
-    for (const dir of ["modules/a", "modules/group/b", "modules/a/modules/c", "worktrees/t1/modules/d"]) {
-      await mkdir(join(gitDir, dir), { recursive: true });
-      await writeFile(join(gitDir, dir, "HEAD"), "ref: refs/heads/main\n");
-    }
-    await mkdir(join(gitDir, "modules", "group"), { recursive: true });
-
-    expect(await findSubmoduleGitDirs([gitDir])).toEqual(
-      ["modules/a", "modules/a/modules/c", "modules/group/b", "worktrees/t1/modules/d"].map((dir) => join(gitDir, dir)),
-    );
-  });
-
-  it("submodule が無ければ空", async () => {
-    await mkdir(join(root, ".git"));
-
-    expect(await findSubmoduleGitDirs([join(root, ".git"), join(root, "none")])).toEqual([]);
   });
 });
 
