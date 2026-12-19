@@ -156,9 +156,9 @@ describe("チーフの役割の文", () => {
     );
   });
 
-  it("チーフの書き込みの例外は、画像の置き場と、主人に頼まれたときの人格ファイルと、マージだけにする", () => {
+  it("チーフの書き込みの例外は、画像の置き場と、主人に頼まれたときの人格ファイルと、マージと、change_settings の道具だけにする", () => {
     expect(MAIN_INSTRUCTIONS).toContain(
-      "例外は、次の「画像で見せる」に書いた画像の置き場への書き込みと、「人格」に書いた人格ファイルの書き換えと、「PR のマージ」に書いたマージだけです",
+      "例外は、次の「画像で見せる」に書いた画像の置き場への書き込みと、「人格」に書いた人格ファイルの書き換えと、「PR のマージ」に書いたマージと、「banto の設定」に書いた change_settings の道具だけです",
     );
   });
 
@@ -288,5 +288,33 @@ describe("チーフの役割の文", () => {
   it("レビューの一時の worktree は一時の場所に切り、主人の checkout の作業ツリーは書き換えないと書いている", () => {
     expect(MAIN_INSTRUCTIONS).toContain("mktemp -d");
     expect(MAIN_INSTRUCTIONS).toContain("git pull");
+  });
+
+  it("秘匿値でない設定は settings で読み、change_settings で主人のカードを通して変え、書いたら立ち上げ直すと伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("mcp__banto__settings");
+    expect(MAIN_INSTRUCTIONS).toContain("mcp__banto__change_settings");
+    expect(MAIN_INSTRUCTIONS).toContain("<settings-applied");
+    expect(MAIN_INSTRUCTIONS).toContain("設定のファイルを、Edit や Write、Bash で直接書き換えないでください");
+    expect(MAIN_INSTRUCTIONS).toContain("秘匿値");
+  });
+
+  it("設定のファイルで立ち上がれず、banto が退避したり前の中身に戻したりしたときの知らせと、主人への伝え方を書いている", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("<settings-recovered");
+    expect(MAIN_INSTRUCTIONS).toContain("restored-previous");
+    expect(MAIN_INSTRUCTIONS).toContain("set-aside");
+  });
+
+  it("前の中身に戻って読ませる場所・つなげる先が戻ったときは、主人に確かめてもらうよう書いている", () => {
+    expect(MAIN_INSTRUCTIONS).toContain('reverted="…" widened="…"');
+    expect(MAIN_INSTRUCTIONS).toContain("widened に鍵があるとき");
+  });
+
+  it("sandbox が off の構成では設定のファイルを使えないことを書いている", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("BANTO_BASH_SANDBOX が off の構成では、banto は設定のファイルを読まず");
+  });
+
+  it("設定のファイルが道具の外で書き換えられたときの知らせと、主人への伝え方を書いている", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("<settings-edited-outside");
+    expect(MAIN_INSTRUCTIONS).toContain("あなたが書いたものなら");
   });
 });

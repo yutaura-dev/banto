@@ -5,7 +5,7 @@ import type { ApprovalOutcome } from "../../worker/approval";
 export const APPROVE_ACTION_ID = "banto-approve";
 export const DENY_ACTION_ID = "banto-deny";
 
-const INPUT_PREVIEW_LIMIT = 1500;
+export const INPUT_PREVIEW_LIMIT = 1500;
 
 export function describeOutcome(outcome: ApprovalOutcome): string {
   switch (outcome.kind) {

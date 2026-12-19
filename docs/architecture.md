@@ -92,6 +92,7 @@
 - [ADR-0030: banto 自身の PR は、動いているリリースにある banto の決まりの skill でもレビューする](decisions/0030-banto-rules-review-from-running-release.md)
 - [ADR-0031: 担当に渡すターンを、主人・チーフ・banto の知らせで構造から分ける](decisions/0031-separate-turn-sources-for-worker.md)
 - [ADR-0032: banto を止めるとき、担当を 1 分以内に中断して子のプロセスまで止める](decisions/0032-stop-workers-within-a-minute.md)
+- [ADR-0033: 秘匿値でない設定を別のファイルに分け、チーフが主人の承認を得て変えられるようにする](decisions/0033-split-secret-and-non-secret-settings.md)
 - [ADR-0035: 担当は PR を出す前に自己レビューを回さず、チーフも依頼文で頼まない](decisions/0035-no-self-review-before-worker-pr.md)
 
 ## 外部依存
@@ -115,6 +116,7 @@
   - 番頭と手代は `.env*.local` を読めない（Read と Edit の deny ルール）。手代は key の一覧と値が空かどうかだけを `mcp__banto__env_keys` で確かめられる。値は返さず、worktree と元の checkout の中のファイルに限る
   - Bash は、`BANTO_BASH_SANDBOX=on` のときだけ Claude Code の sandbox（bubblewrap）で動く。既定は off で、そのあいだは `cat` や `head` のように Claude Code が読み解ける形だけが deny ルールで止まり、`python3` や `grep -r` で `.env*.local` を読むこと、worktree の外を読み書きすることは、分類器と役割の文に頼る（ADR-0019）
   - sandbox は番頭と手代で別々の設定を Agent SDK の `settings.sandbox` で渡す（`src/worker/bash-sandbox.ts`。ADR-0021）。手代の Bash は worktree（と元の checkout の `.git`、bun のキャッシュ、一時の場所）にだけ書け、ホームの下では作業場所・worktree・skill と plugin・git と gh の設定などだけを読める。番頭の Bash は作業ディレクトリ（画像の置き場を含む）と checkout の `.git` などにだけ書け、読み込みは広いまま。どちらも `.env*.local` の実際のパス（とよく作られる名前）と、番頭は `~/.config/banto` を読めない。ネットワークは許可ドメイン（GitHub と npm のレジストリ。env で足せる）の外を、auto の分類器がコマンドごとに審査する
+  - 設定は、秘匿値などを置く env ファイル（`~/.config/banto/env`。unit が読み、チーフも担当も読めない）と、秘匿値でない許可リストの鍵だけを置く設定のファイル（`<state>/settings/banto.env`。banto が起動のときに読み、両方にある鍵は設定のファイルが勝つ）に分ける。チーフは設定のファイルを読めるが、ファイルの道具では書けない。書くのは `change_settings` の道具だけで、毎回主人のカードで差分を見せて尋ね、許されたら書いて banto を立ち上げ直す（`src/settings.ts`、`src/main/settings-tool.ts`。ADR-0033）
 - **可用性**: 常駐プロセスは落ちても自動で再起動する（`Restart=always`）。止めるときは動いている担当を 30 秒待ち、終わらない担当は query を中断して 15 秒待ち、最後に banto の子孫のプロセスを止める。止め終えるまでは約 50 秒が上限で、unit の `TimeoutStopSec` はそれより長い 90 秒（`src/shutdown.ts`、`src/process-tree.ts`。ADR-0032）。中断した担当は、立ち上がり直したあとに再開する（ADR-0018）。再起動しても、スレッドとセッションの対応は失わない
 - **コスト**: 同時に動く手代の数に上限を設ける（`BANTO_WORKER_MAX_CONCURRENCY`。既定 3）
 

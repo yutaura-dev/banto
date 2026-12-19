@@ -10,7 +10,7 @@ import { Chat, type Message, type Thread } from "chat";
 import { z } from "zod";
 import { ChatConversation, DEFAULT_MESSAGE_LIMIT, type ChatThread } from "./adapters/chat/conversation";
 import { fetchMessagesSince } from "./adapters/chat/history";
-import { APPROVE_ACTION_ID, DENY_ACTION_ID } from "./adapters/chat/render";
+import { APPROVE_ACTION_ID, DENY_ACTION_ID, INPUT_PREVIEW_LIMIT } from "./adapters/chat/render";
 import { postInPieces, splitForMessage } from "./adapters/chat/split-text";
 import { isThreadInChannel, toMainMessage, toWorkerMessage, type IncomingChatMessage } from "./adapters/chat/translate";
 import { MAX_BLOCKS_PER_MESSAGE, postBlocks, slackBlocksSchema } from "./adapters/slack/blocks-message";
@@ -36,6 +36,8 @@ import { MainSession, type MainQuery } from "./main/session";
 import { MainStatus } from "./main/status";
 import { FileMainState } from "./main/state-store";
 import { createPostImageHandler } from "./main/post-image";
+import { createChangeSettingsHandler, createShowSettingsHandler, takeSettingsApplied } from "./main/settings-tool";
+import { acknowledgeSettingsEdit, applySettings, checkReadPathOnDisk, clearSettingsRecovery, findEditOutsideTool, settingsEditedOutsideNotice, settingsEditedOutsideOwnerMessage, settingsIgnoredOwnerMessage, loadSettingsAtStartup, overriddenKeys, settingsFilePath, settingsPolicyFor, settingsRecoveryNotice, settingsRecoveryOwnerMessage, workerReadPathsToUse } from "./settings";
 import { createMainToolHandlers } from "./main/tools";
 import { DelegatedWorkers } from "./main/worker-reports";
 import { createAgentRunner, type ApprovalRequest, type WorkerTools } from "./worker/agent";
@@ -49,7 +51,7 @@ import {
   sandboxUnavailableMessage,
   workerSandboxSettings,
 } from "./worker/bash-sandbox";
-import { loadWorkerConfig } from "./worker/config";
+import { loadWorkerConfig, stateDir } from "./worker/config";
 import { createEnvKeysHandler } from "./worker/env-keys";
 import type { WorkerRun } from "./worker/plan";
 import { createGit, remoteMainHead } from "./git";
@@ -100,7 +102,47 @@ const MAIN_IMAGE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const run = promisify(execFile);
 const BLOCKS_TOOL_NOTE = `blocks（任意）は Slack の Block Kit のブロックの配列（${MAX_BLOCKS_PER_MESSAGE} 個まで）で、渡すと text は通知と代わりの文になる。Slack に断られたら text だけで送り直す`;
 
-const config = loadWorkerConfig(process.env);
+// 起動のときの env（unit が env ファイルから入れた値と、リリースの .env の既定）。設定のファイルを重ねる前の値として持つ（ADR-0033）
+const baselineEnv: Record<string, string | undefined> = { ...process.env };
+// env だけで先に読む理由: env の不備はこれまでどおりここで起動を止め、設定のファイルのせいにして退避しないため
+const baselineConfig = loadWorkerConfig(baselineEnv);
+const settingsPath = settingsFilePath(stateDir(baselineEnv));
+const settingsPolicy = settingsPolicyFor({
+  home: homedir(),
+  configHome: baselineEnv.XDG_CONFIG_HOME || join(homedir(), ".config"),
+  stateDir: stateDir(baselineEnv),
+  installDir: join(baselineEnv.XDG_STATE_HOME || join(homedir(), ".local", "state"), "banto"),
+  reposRoot: baselineConfig.reposRoot,
+});
+// 壊れた設定のファイルで起動を止めない理由と、戻し方は loadSettingsAtStartup に書いた。戻したことはチーフに知らせる
+// BANTO_BASH_SANDBOX は設定のファイルでは変えられないので、env だけで決まる
+const settingsFileEnabled = baselineConfig.bashSandbox !== undefined;
+const {
+  settings: fileSettings,
+  recovery: settingsRecovery,
+  ignored: settingsFileIgnored,
+} = await loadSettingsAtStartup({
+  path: settingsPath,
+  policy: settingsPolicy,
+  validateBaseline: () => void loadWorkerConfig(baselineEnv),
+  validate: (settingsEnv) => void loadWorkerConfig({ ...baselineEnv, ...settingsEnv }),
+  enabled: settingsFileEnabled,
+});
+if (settingsFileIgnored) console.error("settings file ignored because BANTO_BASH_SANDBOX is off", { path: settingsPath });
+if (settingsRecovery !== undefined) console.error("settings file rejected at startup", { kind: settingsRecovery.kind, rejected: settingsRecovery.rejectedPath, reason: settingsRecovery.reason, revertedKeys: settingsRecovery.revertedKeys ?? [] });
+// 退避や戻しのあとは、承認の記録と中身がずれるのは banto 自身のせいで、退避の知らせが伝えるので、今の中身を承認の記録にする
+const settingsEditedOutside = !settingsFileEnabled
+  ? undefined
+  : settingsRecovery === undefined
+    ? await findEditOutsideTool(settingsPath).catch((error: unknown) => void console.error("checking settings edits outside change_settings failed", { error }))
+    : await acknowledgeSettingsEdit(settingsPath).then(
+      () => undefined,
+      (error: unknown) => void console.error("settings approved record not written after recovery", { error }),
+    );
+if (settingsEditedOutside !== undefined) console.error("settings file edited outside change_settings", { keys: settingsEditedOutside, path: settingsPath });
+const overridden = overriddenKeys(baselineEnv, fileSettings);
+if (overridden.length > 0) console.log("settings file overrides env", { keys: overridden, path: settingsPath });
+const config = loadWorkerConfig(applySettings(baselineEnv, fileSettings));
 // 起動の前に確かめる理由: 無いまま動き出すと、番頭も手代も Claude Code が sandbox を作れずに断り、原因が分かりにくいため
 if (config.bashSandbox !== undefined) {
   const missing = missingSandboxCommands((name) => Bun.which(name));
@@ -299,11 +341,29 @@ function workerTools(run: WorkerRun): WorkerTools {
 const bashSandbox = config.bashSandbox;
 // banto の PATH にあるコマンド（bun など）を、ホームを隠した手代の sandbox でも動かせるようにする
 const pathDirs = bashSandbox === undefined ? [] : await commandDirsToReveal((process.env.PATH ?? "").split(":").filter((dir) => dir.startsWith("/")), homedir());
+// 同じ場所を担当が動くたびに #main へ出さないよう、知らせた場所を覚える
+const notifiedSkippedReadPaths = new Set<string>();
 const workerSandbox =
   bashSandbox === undefined
     ? undefined
     : async (run: WorkerRun) => {
         const checkout = workspaces.checkoutOf(run.cwd);
+        // 設定のファイルの場所を毎回ディスクの上で確かめ直す理由: 承認のあとに symlink へ差し替えられても、その先を読ませないため
+        const extraReadPaths = await workerReadPathsToUse(bashSandbox.worker.extraReadPaths, {
+          fromSettingsFile: fileSettings.has("BANTO_WORKER_BASH_SANDBOX_READ_PATHS"),
+          check: checkReadPathOnDisk,
+          onSkip: (path, problem) => {
+            console.warn("worker read path skipped", { path, problem });
+            if (notifiedSkippedReadPaths.has(path)) return;
+            notifiedSkippedReadPaths.add(path);
+            // #main にも出す理由: 主人が承認した読ませる場所が、主人の知らないうちに読めなくならないようにするため
+            void personas
+              .speakAs(mainPersona, () =>
+                postMarkdown(bot.channel(mainChannelId), `⚠️ 担当に読ませる場所 \`${path}\` を外して担当を動かしました: ${problem}。設定を直すときは、チーフに change_settings で頼んでください`),
+              )
+              .catch((error: unknown) => console.error("worker read path notice failed", { error }));
+          },
+        });
         return workerSandboxSettings({
           cwd: run.cwd,
           ...(checkout === undefined ? {} : { checkout }),
@@ -312,6 +372,7 @@ const workerSandbox =
           pathDirs,
           secretEnvFiles: await findSecretEnvFiles(checkout === undefined ? [run.cwd] : [run.cwd, checkout]),
           ...bashSandbox.worker,
+          extraReadPaths,
         });
       };
 const mainSandbox =
@@ -488,6 +549,28 @@ const nixosSwitch =
           ),
         switcher: nixosSwitchWatcher,
       });
+const BANTO_UNIT = "banto.service";
+const showSettings = createShowSettingsHandler({ path: settingsPath, baseline: baselineEnv, policy: settingsPolicy, bashSandboxEnabled: settingsFileEnabled });
+const changeSettings = createChangeSettingsHandler({
+  path: settingsPath,
+  appliedPath: join(dirname(config.sessionStorePath), "settings-applied.json"),
+  baseline: baselineEnv,
+  policy: settingsPolicy,
+  validateConfig: (env) => void loadWorkerConfig(env),
+  checkReadPath: checkReadPathOnDisk,
+  log: (message, fields) => console.log(message, fields),
+  deployRunning: async () => {
+    const { stdout } = await run("systemctl", ["--user", "list-units", "--no-legend", "--plain", "--state=active,activating,deactivating", "banto-deploy@*.service"]);
+    return stdout.trim() !== "";
+  },
+  askOwner: (input) =>
+    askOwner(mainChannelConversation, mainChannelId, { id: crypto.randomUUID(), toolName: "mcp__banto__change_settings", input }, new AbortController().signal),
+  // --no-block で頼むだけにする理由: 立ち上げ直しは banto 自身を止めるので、終わりを待つと自分の停止を待つことになるため。
+  // 止めるのは SIGTERM で、デプロイのときと同じ停止（担当を待って、承認待ちを取り消す）と、立ち上がったあとの再開に乗る
+  restart: async () => void (await run("systemctl", ["--user", "restart", "--no-block", BANTO_UNIT])),
+  maxCardChars: INPUT_PREVIEW_LIMIT,
+  bashSandboxEnabled: settingsFileEnabled,
+});
 const delegate = createDelegateHandler({
   postRequest: personas.speaking(mainPersona, async (text: string) => {
     // 長い依頼は頭だけをトップレベルに出し、続きをそのスレッドに書く。依頼 1 つにつきスレッドを 1 つにするため
@@ -547,6 +630,18 @@ const bantoTools = createSdkMcpServer({
       { thread_id: z.string(), question_id: z.string(), answers: z.array(z.string()) },
       delegatedWorkers.answer,
     ),
+    tool(
+      "settings",
+      "banto の秘匿値でない設定のうち、change_settings で変えられる鍵ごとに、いま効いている値と出どころを返す。何も書き換えない",
+      {},
+      showSettings,
+    ),
+    tool(
+      "change_settings",
+      "banto の秘匿値でない設定（設定のファイル）を変える。changes は { key, op, value } の配列で、op は set（値をまるごと）/ add・remove（並びの鍵にカンマ区切りの要素を足す・除く）/ unset（設定のファイルから消す）。主人の承認が要る。書いたら banto を立ち上げ直し、立ち上がると <settings-applied> が届く",
+      { changes: z.array(z.object({ key: z.string(), op: z.enum(["set", "add", "remove", "unset"]), value: z.string().optional() })) },
+      changeSettings,
+    ),
     ...(deploy === undefined
       ? []
       : [tool("deploy", "origin/main の先頭のコミットを banto にデプロイする。sha は 40 桁で、git ls-remote で確かめた main の先頭を渡す。主人の承認が要る", { sha: z.string() }, deploy)]),
@@ -588,7 +683,8 @@ const mainSession = new MainSession({
   // 手代は auto で動き、分類器が通した操作は主人のカードを通らないので、答えの値と手代の役割の文で「主人の承認ではない」と示している
   // （MAIN_ANSWER_MARK、WORKER_INSTRUCTIONS）
   // post_image を入れる理由: 上げられるのは番頭の画像の置き場の中の画像だけで、それ以外は道具の中で断るため（ADR-0023）
-  allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__post_image", "mcp__banto__deploy", "mcp__banto__nixos_switch", "mcp__banto__delegate", "mcp__banto__continue", "mcp__banto__answer"],
+  // settings を入れる理由: 許可リストの鍵の値を読むだけで、何も書き換えないため。change_settings を入れる理由は deploy と同じ（道具の中で主人に尋ねる。ADR-0033）
+  allowedTools: ["mcp__banto__reply", "mcp__banto__post", "mcp__banto__post_image", "mcp__banto__settings", "mcp__banto__change_settings", "mcp__banto__deploy", "mcp__banto__nixos_switch", "mcp__banto__delegate", "mcp__banto__continue", "mcp__banto__answer"],
   // 起動のときに一度だけ読む理由: チーフは 1 つの長いセッションで、役割の文はセッションを始めるときにしか渡せないため
   appendSystemPrompt: withPersona(MAIN_INSTRUCTIONS, chiefPersona, { editableDir: config.personasDir }),
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),
@@ -767,6 +863,32 @@ await router
   .then((recovered) => recovered.forEach(logRecoveredRun))
   .catch((error: unknown) => console.error("recovering interrupted workers failed", { error }));
 if (sessionStoreCorruption !== undefined) mainSession.push(sessionStoreCorruptionNotice(sessionStoreCorruption), mainChannelId);
+if (settingsRecovery !== undefined) {
+  mainSession.push(settingsRecoveryNotice(settingsRecovery), mainChannelId);
+  // チーフを通さず #main にも出し、届いてから記録を消す理由: push はメモリに積むだけで、チーフが読む前に banto が落ちると知らせが消えるため。
+  // 届かなければ記録を残し、次に立ち上がったときにもう一度知らせる
+  void personas
+    .speakAs(mainPersona, () => postMarkdown(bot.channel(mainChannelId), settingsRecoveryOwnerMessage(settingsRecovery)))
+    .then(() => clearSettingsRecovery(settingsPath))
+    .catch((error: unknown) => console.error("settings recovery notice failed; will retry on next start", { error }));
+}
+if (settingsFileIgnored) {
+  void personas
+    .speakAs(mainPersona, () => postMarkdown(bot.channel(mainChannelId), settingsIgnoredOwnerMessage(settingsPath)))
+    .catch((error: unknown) => console.error("settings ignored notice failed", { error }));
+}
+if (settingsEditedOutside !== undefined) {
+  mainSession.push(settingsEditedOutsideNotice(settingsEditedOutside), mainChannelId);
+  // 退避の知らせと同じく、#main に届いてから承認の記録を今の中身にする。届かなければ次の起動でもう一度知らせる
+  void personas
+    .speakAs(mainPersona, () => postMarkdown(bot.channel(mainChannelId), settingsEditedOutsideOwnerMessage(settingsEditedOutside)))
+    .then(() => acknowledgeSettingsEdit(settingsPath))
+    .catch((error: unknown) => console.error("settings edited-outside notice failed; will retry on next start", { error }));
+}
+// 立ち上げ直しの前に change_settings が残した記録。道具の結果がチーフに届く前に止まっても、反映したことを知らせるため
+await takeSettingsApplied(join(dirname(config.sessionStorePath), "settings-applied.json"))
+  .then((notice) => notice !== undefined && mainSession.push(notice, mainChannelId))
+  .catch((error: unknown) => console.error("settings applied notice failed", { error }));
 caughtUp = catchUpMain().catch((error: unknown) => console.error("main catch-up failed", { error }));
 void keepMainRunning();
 // 起動時に一度読むだけにしない理由: 監督役が結果を書くのは本体が ready を書いて 30 秒様子を見たあとで、起動した時点ではまだ無いため。
