@@ -116,6 +116,8 @@ export type WorkerRouterDeps = {
   /** 担当の定義の repos（主人が許した値）に入るか。org の許可リストに加えて確かめる（ADR-0037 段 2）。無ければ org だけで決める */
   allowsRepo?: (target: { org: string; repo: string }) => boolean;
   sessionTarget?: (session: WorkerSession) => { org: string; repo: string } | undefined;
+  /** repos が、担当の定義の記録の壊れで最低限の値に落ちているか。落ちているあいだは、再開できない run を消さずに保留する */
+  reposUncertain?: () => boolean;
   sessions: SessionStore;
   newSessionId: () => string;
   workspaces: Workspaces;
@@ -158,7 +160,8 @@ export type ReviewLogEvent = "round" | "stage";
 export type RecoveredRun =
   | { threadId: string; kind: "resumed"; done: Promise<void> }
   | { threadId: string; kind: "interrupted"; reason: "no-session" | "resume-limit" | "repo-refused" | "repo-unknown" }
-  | { threadId: string; kind: "reported" };
+  | { threadId: string; kind: "reported" }
+  | { threadId: string; kind: "held" };
 
 /** run が最後まで動いたか、banto の再起動で承認や相談を取り消されて切れたか。 */
 type RunEnd = "finished" | "cut-by-restart";
@@ -174,6 +177,9 @@ const REVIEW_CUT_BY_RESTART = "再起動で、レビューの途中で止まっ�
 const FIX_CUT_BY_RESTART = "再起動で、担当が指摘を直している途中で止まったため、直しの途中で止まったまま終えました";
 
 const RESTARTING = "banto を再起動しています。少し待ってから、もう一度送ってください。";
+
+const HELD_NOTE =
+  "担当の定義の記録が壊れているか読めないので、この担当を任せてよいリポジトリかを確かめられません。再開を見合わせ、記録を直して banto を立ち上げ直したら再開します。";
 
 const UNKNOWN_REPO = "担当の作業場所がどのリポジトリのものか分からないので、担当の定義の repos（主人が許した値）に入るかを確かめられません。";
 
@@ -322,8 +328,10 @@ export class WorkerRouter {
     if (target === undefined) return { ok: false, reason: "no-mark", error: NO_MARK };
     // 確かめ直す理由: 番頭が始めたあとに、主人が許可リストから org を外したかもしれないため。delegate と同じく他人が push できる org で動かさない
     if (!this.deps.allowedOrgs.has(target.org.toLowerCase())) return { ok: false, reason: "org-refused", error: refuseOrgMessage(target.org) };
-    // 確かめ直す理由: 始めたあとに、狭めた定義が効いたかもしれないため
-    if (this.deps.allowsRepo?.(target) === false) return { ok: false, reason: "repo-refused", error: refuseRepoMessage(target) };
+    // 確かめ直す理由: 始めたあとに、狭めた定義が効いたかもしれないため。印ではなく作業場所で確かめる理由: 実際に動くのは作業場所のリポジトリなため
+    const session = this.deps.sessions.get(threadId);
+    const refusal = session === undefined ? undefined : this.repoRefusal(session);
+    if (refusal !== undefined) return { ok: false, reason: "repo-refused", error: refusal.text };
     // 記録も見る理由: 再起動のあと、再開の処理より前に呼ばれても、再開する run と同じセッションを 2 つ動かさないため
     if (this.deps.queue.isBusy(threadId) || this.deps.runs?.list().some((run) => run.threadId === threadId)) {
       return { ok: false, reason: "still-running", error: STILL_RUNNING };
@@ -388,6 +396,12 @@ export class WorkerRouter {
       }
       // 再開でも確かめる理由: 止まっているあいだに、狭めた定義が効いたかもしれないため（主人の返信・delegate・continue と同じ確かめ）
       const refusal = this.repoRefusal(session);
+      if (refusal !== undefined && this.deps.reposUncertain?.() === true) {
+        // 記録を残す理由: 記録が一時的に壊れただけで、走っていた仕事を失わないため。記録を直して立ち上げ直せば再開する
+        await this.note(reply, HELD_NOTE);
+        recovered.push({ threadId, kind: "held" });
+        continue;
+      }
       if (refusal !== undefined) {
         this.record(this.deps.runs?.remove(threadId));
         this.deps.observer?.interrupted(threadId, origin);
@@ -395,7 +409,7 @@ export class WorkerRouter {
         recovered.push({ threadId, kind: "interrupted", reason: refusal.reason });
         continue;
       }
-      const pending = review === undefined && this.mayRedeliver(threadId, origin) ? prompt : undefined;
+      const pending = review === undefined && this.mayRedeliver(threadId, origin, session) ? prompt : undefined;
       const record = this.begin(threadId, origin, resumes + 1, review, target, pending);
       const resumeTurn: WorkerTurn = pending === undefined ? AFTER_RESTART_TURN : { from: "chief", request: "continue", text: pending, notice: CONTINUE_REDELIVERY_NOTE };
       this.deps.observer?.resumed(threadId, origin);
@@ -426,9 +440,9 @@ export class WorkerRouter {
    * 記録の起点だけで決めない理由: 記録のファイルの中身だけで、主人が始めたスレッドや、主人が許可リストから外した org の手代に番頭の文を渡させないため。
    * 主人が返信したかは見ない理由: 返信のあとも番頭は continue で続けられ、主人の文とは別の出どころとして担当に渡るため（ADR-0036）
    */
-  private mayRedeliver(threadId: string, origin: RunOrigin): boolean {
+  private mayRedeliver(threadId: string, origin: RunOrigin, session: WorkerSession): boolean {
     const target = this.deps.sessions.delegatedTarget(threadId);
-    return origin === "delegate" && target !== undefined && this.deps.allowedOrgs.has(target.org.toLowerCase()) && this.deps.allowsRepo?.(target) !== false;
+    return origin === "delegate" && target !== undefined && this.deps.allowedOrgs.has(target.org.toLowerCase()) && this.repoRefusal(session) === undefined;
   }
 
   /** セッションの作業場所のリポジトリが、効いている repos の外か、作業場所から分からなければ、その理由を返す */
@@ -584,6 +598,9 @@ export class WorkerRouter {
       if (this.stopping) return this.stopForRestart(threadId, record, progress);
       if (this.now() >= deadline) return end(progress, timedOut());
       if (progress.fixing) {
+        // 直させる前にも確かめる理由: レビューのあいだに、狭めた定義が効いたかもしれないため
+        const refusal = this.repoRefusal(session);
+        if (refusal !== undefined) return end(progress, { reason: "repo-refused", error: refusal.text });
         // 直す前に記録する理由: 直している途中で止まっても、立ち上がり直したあとに直しの続きから再開するため
         this.saveProgress(record, progress);
         const { outcome, cut } = await this.work(threadId, { kind: "resume", ...session }, fixRequest, reply, record.origin, "review-fix");

@@ -46,7 +46,9 @@ function approvalTitle(request: ApprovalRequest): string {
 
 function inputPreview(request: ApprovalRequest): string {
   // 連続するバッククォートを崩す理由: 入力がコードブロックを閉じると、その後ろの文がカードの地の文に見え、判断を偽装できるため
-  const full = JSON.stringify(request.input, null, 2).replaceAll("`", "`\u{200b}");
+  // & < > をエスケープする理由: 入力に <!channel> や <url|文字> があると、コードブロックの中でもメンションやリンクとして効き、カードの見た目を偽装できるため。
+  // & を先に置き換える理由: 後から置き換えると、< を置き換えた &lt; の & まで二重にエスケープしてしまうため
+  const full = JSON.stringify(request.input, null, 2).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll("`", "`\u{200b}");
   const shown = "```\n" + full.slice(0, INPUT_PREVIEW_LIMIT) + "\n```";
   const omitted = full.length - INPUT_PREVIEW_LIMIT;
   // 省いたことを明記する理由: 見えていない部分まで確かめたつもりで許可させないため

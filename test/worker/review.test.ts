@@ -229,6 +229,7 @@ describe("isSensitivePath", () => {
     "src/agent-definition-policy.ts",
     "src/agent-definition-gate.ts",
     "src/adapters/slack/channels.ts",
+    "src/definition-restart.ts",
     // 人格の文の検査とエスケープ、人格のレビュー役（ADR-0029）
     "src/persona.ts",
     "src/persona-review.ts",

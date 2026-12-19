@@ -82,6 +82,26 @@ systemctl --user restart banto.service
 journalctl --user -u banto -n 20     # 起動をやめていないか、上書きした鍵のログ
 ```
 
+## agent の定義の記録（ADR-0037 段 2）
+
+主人がカードで許した agent の定義の権限の欄は、state の直下の 2 つのファイルに残る（`BANTO_STATE_DIR` を変えたらその下）。どちらもチーフと担当は書けない。
+
+| ファイル | 中身 |
+|----------|------|
+| `agent-definitions-applied.json` | 最後に効いた定義（欄ごとの値と出どころ）、拒んだ中身と知らせた中身の hash |
+| `agent-definitions-written.json` | 一度でも記録を書いた印。記録より先に書く |
+
+- 印があるのに記録が無いとき、記録の形が誤っているときは、壊れた扱いにする。記録の無い欄は最低限の値（チーフは話す・答えるだけ、担当は道具もリポジトリも無し）と定義の狭いほうで動き、再開を待つ担当の run は保留する。壊れた記録は `agent-definitions-applied.json.corrupt-<時刻>` に写し（新しいものから 3 つ残す）、カードで許されたら記録し直す。直すまで、立ち上がるたびに #main に知らせる。記録し直したあとも、まだ許していない欄は最低限の値のまま動く（段 1 の値には戻らない）
+- 読めないとき（権限など、ファイルが無い以外の失敗）は、記録を上書きせず、最低限の値で動き、カードも出さない
+- **state を手で初期化して、最初からやり直すときは、2 つとも消す**。記録だけを消すと、印が残って壊れた扱いになり、最低限の値で動く
+
+```sh
+rm ~/.local/state/banto/agent-definitions-applied.json ~/.local/state/banto/agent-definitions-written.json
+systemctl --user restart banto.service
+```
+
+立ち上がると、本当の初回として、段 1 の値と定義の狭いほうで動き、すべての欄を尋ねるカードが #main に出る。
+
 ## 監督役の入れ替え
 
 監督役（`deploy/banto-deploy` と `deploy/systemd/` の unit）は、デプロイのときに番頭の `deploy` の道具が入れ替える（[ADR-0017](../docs/decisions/0017-replace-supervisor-on-owner-approval.md)）。

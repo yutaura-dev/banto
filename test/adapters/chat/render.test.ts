@@ -19,6 +19,15 @@ describe("approvalCard", () => {
     expect(texts.match(/```/g)).toHaveLength(2);
   });
 
+  it("入力のメンションやリンクの記法は、Slack で効かないようにエスケープして見せる", () => {
+    const request = { id: "a-1", toolName: "T", input: { name: "<!channel> & <@U1>" } };
+
+    const text = JSON.stringify(cardToBlockKit(approvalCard(request, "U-owner")));
+
+    expect(text).toContain("&lt;!channel&gt; &amp; &lt;@U1&gt;");
+    expect(text).not.toContain("<!channel>");
+  });
+
   it("入力を全部出せるときは、省いた旨を出さない", () => {
     const request = { id: "a-1", toolName: "Write", input: { file_path: "a.txt" } };
 

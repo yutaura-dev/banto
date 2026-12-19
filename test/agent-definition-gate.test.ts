@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentDefinition, AgentId } from "../src/agent-definition";
-import { AppliedDefinitionStore, DEFINITION_BASELINE, DefinitionGate, definitionSource, type DefinitionGateDeps, type EffectiveFields } from "../src/agent-definition-gate";
+import { AppliedDefinitionStore, DEFINITION_BASELINE, DEFINITION_MINIMUM, DefinitionGate, definitionSource, type DefinitionGateDeps, type EffectiveFields } from "../src/agent-definition-gate";
 import { AGENT_DEFINITIONS } from "./support/agent-definitions";
 import type { ChannelLookup } from "../src/agent-definition-policy";
 import type { ApprovalOutcome } from "../src/worker/approval";
@@ -43,6 +43,11 @@ const BASELINE: Record<AgentId, EffectiveFields> = {
   developer: { tools: { banto: ["env_keys"], disallow: [] }, repos: ["*"] },
 };
 
+const MINIMUM: Record<AgentId, EffectiveFields> = {
+  chief: { tools: { banto: ["reply"], disallow: [] }, repos: [] },
+  developer: { tools: { banto: [], disallow: [] }, repos: [] },
+};
+
 const CHANNELS: Record<string, ReturnType<ChannelLookup>> = {
   talk: { kind: "found", id: "C000TALK" },
   work: { kind: "found", id: "C000WORK" },
@@ -53,10 +58,12 @@ type Asked = { id: AgentId; input: Record<string, unknown> };
 
 let dir: string;
 let storePath: string;
+let markerPath: string;
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "definition-gate-"));
   storePath = join(dir, "agent-definitions-applied.json");
+  markerPath = join(dir, "agent-definitions-written.json");
 });
 
 afterEach(async () => {
@@ -80,11 +87,12 @@ function setup(
     definitions,
     reload: async (id) => options.reload?.[id] ?? definitions[id],
     baseline: BASELINE,
+    minimum: MINIMUM,
     toolLimits: { chief: ["reply", "post", "delegate"], developer: ["env_keys"] },
     allowedOrgs: new Set(["example-org"]),
     managementChannelIds: new Set(),
     resolveChannels: async () => (name) => CHANNELS[name] ?? { kind: "missing" },
-    store: new AppliedDefinitionStore(storePath, (message) => warnings.push(message)),
+    store: new AppliedDefinitionStore(storePath, markerPath, (message) => warnings.push(message), { retryDelayMs: 0 }),
     source: options.source ?? "release 1111111",
     labels: { chief: "チーフ", developer: "担当" },
     ask: async (id, input) => {
@@ -142,8 +150,10 @@ describe("覚えた定義が無いとき", () => {
     await (await DefinitionGate.open(deps)).review();
 
     expect(asked).toHaveLength(2);
-    expect(warnings.some((message) => message.includes("unreadable"))).toBe(true);
-    expect(await readFile(`${storePath}.corrupt`, "utf8")).toBe("{ broken");
+    expect(warnings.some((message) => message.includes("broken"))).toBe(true);
+    const copies = (await readdir(dir)).filter((name) => name.startsWith("agent-definitions-applied.json.corrupt-"));
+    expect(copies).toHaveLength(1);
+    expect(await readFile(join(dir, copies[0] ?? ""), "utf8")).toBe("{ broken");
   });
 
   it("定義が既定より狭ければ、カードが通る前から定義の狭い値が効く", async () => {
@@ -168,7 +178,7 @@ describe("覚えた定義が無いとき", () => {
     expect(gate.allowsRepo("developer", "another-org", "base")).toBe(false);
   });
 
-  it("記録が壊れても、定義の狭い値より広くはならない", async () => {
+  it("記録が壊れたら、最低限の値と定義の狭いほうで動き、定義の値より広くはならない", async () => {
     await writeFile(storePath, "{ broken");
     const narrow = { ...DEVELOPER, repos: ["example-org/base"] };
     const { deps } = setup({ definitions: { developer: narrow }, outcome: { kind: "expired" } });
@@ -176,7 +186,7 @@ describe("覚えた定義が無いとき", () => {
     const gate = await DefinitionGate.open(deps);
     await gate.review();
 
-    expect(gate.effective("developer").repos).toEqual(["example-org/base"]);
+    expect(gate.effective("developer").repos).toEqual([]);
   });
 });
 
@@ -300,7 +310,7 @@ describe("覚えた定義から変わったとき", () => {
 
     await (await DefinitionGate.open(deps)).review();
 
-    expect(notices[0]?.text).toContain("missing_scope");
+    expect(notices[0]?.text).toContain("missingscope");
     expect(Object.keys(asked[0]?.input.changes as object)).toEqual(["delegates_to"]);
   });
 });
@@ -310,6 +320,25 @@ describe("DEFINITION_BASELINE", () => {
     for (const id of ["chief", "developer"] as const) {
       expect(DEFINITION_BASELINE[id]).toEqual({ tools: AGENT_DEFINITIONS[id].tools, repos: AGENT_DEFINITIONS[id].repos });
     }
+  });
+
+  it("段 1 の値に固定し、道具の上限を広げても初回の既定は広がらない", () => {
+    expect(DEFINITION_BASELINE).toEqual({
+      chief: {
+        tools: { banto: ["reply", "post", "post_image", "delegate", "continue", "answer", "settings", "change_settings", "deploy", "nixos_switch"], disallow: [] },
+        repos: [],
+      },
+      developer: { tools: { banto: ["env_keys"], disallow: [] }, repos: ["*"] },
+    });
+  });
+});
+
+describe("DEFINITION_MINIMUM", () => {
+  it("記録が壊れた・読めないあいだの値は、チーフは話す・答えるだけ、担当は道具もリポジトリも無し", () => {
+    expect(DEFINITION_MINIMUM).toEqual({
+      chief: { tools: { banto: ["reply", "post", "answer"], disallow: [] }, repos: [] },
+      developer: { tools: { banto: [], disallow: [] }, repos: [] },
+    });
   });
 });
 
@@ -343,5 +372,198 @@ describe("今の二人の定義を初めて確かめるカード", () => {
 
     expect(asked).toHaveLength(2);
     for (const card of asked) expect(JSON.stringify(card.input, null, 2).length).toBeLessThanOrEqual(INPUT_PREVIEW_LIMIT);
+  });
+});
+
+describe("記録の読み書きが失敗したとき", () => {
+  const NARROW = { ...DEVELOPER, repos: ["example-org/base"] };
+  const WIDENED = { ...DEVELOPER, repos: ["*"] };
+
+  /** 狭い値を覚えさせ、定義で広げるカードを拒んだ状態にする */
+  async function deniedAfterNarrow(): Promise<void> {
+    const first = setup({ definitions: { developer: NARROW } });
+    await (await DefinitionGate.open(first.deps)).review();
+    const denied = setup({ definitions: { developer: WIDENED }, outcome: { kind: "deny", by: "OWNER" } });
+    const gate = await DefinitionGate.open(denied.deps);
+    await gate.review();
+    expect(gate.effective("developer").repos).toEqual(["example-org/base"]);
+  }
+
+  it("拒んだあとに記録が消えても、記録より広くならず、#main に知らせる", async () => {
+    await deniedAfterNarrow();
+    await rm(storePath);
+    const { deps, notices } = setup({ definitions: { developer: WIDENED }, outcome: { kind: "expired" } });
+
+    const gate = await DefinitionGate.open(deps);
+    await gate.review();
+
+    expect(gate.effective("developer").repos).toEqual([]);
+    expect(gate.reposUncertain("developer")).toBe(true);
+    expect(notices.some((notice) => notice.text.includes("記録"))).toBe(true);
+  });
+
+  it("拒んだあとに記録が壊れても、記録より広くならない", async () => {
+    await deniedAfterNarrow();
+    await writeFile(storePath, "{ broken");
+    const { deps } = setup({ definitions: { developer: WIDENED }, outcome: { kind: "expired" } });
+
+    const gate = await DefinitionGate.open(deps);
+    await gate.review();
+
+    expect(gate.effective("developer").repos).toEqual([]);
+  });
+
+  it("同じ版の記録で欄の形が誤っていれば、壊れた扱いにする", async () => {
+    await deniedAfterNarrow();
+    const stored = JSON.parse(await readFile(storePath, "utf8"));
+    stored.agents.developer.fields.repos = 42;
+    await writeFile(storePath, JSON.stringify(stored));
+    const { deps } = setup({ definitions: { developer: WIDENED }, outcome: { kind: "expired" } });
+
+    const gate = await DefinitionGate.open(deps);
+
+    expect(gate.effective("developer").repos).toEqual([]);
+  });
+
+  it("拒んだあとに記録が読めなければ、記録より広くならず、カードも出さず、記録を上書きしない", async () => {
+    await deniedAfterNarrow();
+    await rm(storePath);
+    await mkdir(storePath);
+    const { deps, asked, notices } = setup({ definitions: { developer: WIDENED } });
+
+    const gate = await DefinitionGate.open(deps);
+    await gate.review();
+
+    expect(gate.effective("developer").repos).toEqual([]);
+    expect(asked).toEqual([]);
+    expect(notices.some((notice) => notice.text.includes("読めない"))).toBe(true);
+    expect(await readdir(storePath)).toEqual([]);
+  });
+
+  it("壊れたあとに片方の agent だけ許して記録し直しても、まだ許していない agent は初回の値に戻らない", async () => {
+    await writeFile(markerPath, JSON.stringify({ written: true }));
+    const partly = setup({ outcome: (id) => (id === "chief" ? { kind: "allow", by: "OWNER" } : { kind: "expired" }) });
+    await (await DefinitionGate.open(partly.deps)).review();
+
+    const { deps } = setup({ outcome: { kind: "expired" } });
+    const gate = await DefinitionGate.open(deps);
+
+    expect(gate.effective("developer").repos).toEqual([]);
+    expect(gate.reposUncertain("developer")).toBe(true);
+  });
+
+  it("壊れた記録の写しは、新しいものから数個だけ残す", async () => {
+    for (let round = 0; round < 5; round++) {
+      await writeFile(storePath, `{ broken ${round}`);
+      let tick = round * 10;
+      const { deps } = setup({ outcome: { kind: "expired" } });
+      deps.store = new AppliedDefinitionStore(storePath, markerPath, () => {}, { retryDelayMs: 0, now: () => new Date(Date.UTC(2026, 0, 1, 0, 0, tick++)) });
+      await DefinitionGate.open(deps);
+    }
+
+    const copies = (await readdir(dir)).filter((name) => name.includes(".corrupt-")).sort();
+    expect(copies).toHaveLength(3);
+    expect(await readFile(join(dir, copies[2] ?? ""), "utf8")).toBe("{ broken 4");
+  });
+
+  it("初めて書くときは、記録より先に書いた印を残す", async () => {
+    await approveAll();
+
+    expect(JSON.parse(await readFile(markerPath, "utf8"))).toMatchObject({ written: true });
+  });
+
+  it("二つの agent を同時に許しても、両方が記録に残る", async () => {
+    const { deps } = setup();
+    deps.reload = async (id) => {
+      await Bun.sleep(id === "chief" ? 5 : 0);
+      return deps.definitions[id];
+    };
+
+    await (await DefinitionGate.open(deps)).review();
+
+    const stored = JSON.parse(await readFile(storePath, "utf8"));
+    expect(Object.keys(stored.agents).sort()).toEqual(["chief", "developer"]);
+  });
+
+  it("許された変更を記録できなければ、効かせず、#main に知らせ、onApplied を呼ばない", async () => {
+    await mkdir(`${storePath}.tmp`);
+    const { deps, notices, applied } = setup({ definitions: { developer: NARROW } });
+
+    const gate = await DefinitionGate.open(deps);
+    await gate.review();
+
+    expect(applied).toEqual([]);
+    expect(notices.some((notice) => notice.text.includes("記録できず"))).toBe(true);
+    expect(gate.effective("developer").repos).toEqual(["example-org/base"]);
+  });
+
+  it("新しい版の記録は読み取り専用で読み、読めない欄だけを初回の値と定義の狭いほうで動かす", async () => {
+    const newer = {
+      version: 99,
+      agents: { developer: { fields: { repos: ["example-org/base"], "tools.banto": { future: true } }, sources: {} } },
+      denied: {},
+      noticed: {},
+    };
+    await writeFile(markerPath, JSON.stringify({ written: true }));
+    await writeFile(storePath, JSON.stringify(newer));
+    const { deps, asked } = setup({ definitions: { developer: WIDENED } });
+
+    const gate = await DefinitionGate.open(deps);
+    await gate.review();
+
+    expect(gate.effective("developer")).toEqual({ tools: { banto: ["env_keys"], disallow: [] }, repos: ["example-org/base"] });
+    expect(asked).toEqual([]);
+    expect(JSON.parse(await readFile(storePath, "utf8"))).toEqual(newer);
+  });
+
+  it("チャンネルの引き当てが締め切りまでに終わらなければ、失敗として扱い、ほかの欄は進める", async () => {
+    await approveAll();
+    const { deps, notices, asked } = setup({ definitions: { developer: { ...DEVELOPER, delegatesTo: ["chief"] } }, outcome: { kind: "expired" } });
+    deps.resolveTimeoutMs = 5;
+    deps.resolveChannels = () => new Promise(() => {});
+
+    await (await DefinitionGate.open(deps)).review();
+
+    expect(notices.some((notice) => notice.text.includes("終わりませんでした"))).toBe(true);
+    expect(Object.keys(asked.find((card) => card.id === "developer")?.input.changes as object)).toEqual(["delegates_to"]);
+  });
+
+  it("許したあとにチャンネルを引き当てられなければ、出し直さず、引き当てられなかったと知らせて効かせない", async () => {
+    const { deps, asked, notices, applied } = setup({ definitions: { developer: { ...DEVELOPER, delegatesTo: ["chief"] } } });
+    let calls = 0;
+    deps.resolveChannels = async () => {
+      calls++;
+      if (calls > 1) throw new Error("timeout");
+      return (name) => CHANNELS[name] ?? { kind: "missing" };
+    };
+
+    await (await DefinitionGate.open(deps)).review();
+
+    expect(asked.filter((card) => card.id === "developer")).toHaveLength(1);
+    expect(notices.some((notice) => notice.text.includes("引き当てられず"))).toBe(true);
+    expect(applied).not.toContain("developer");
+  });
+});
+
+describe("知らせの文の無害化", () => {
+  it("名前に Slack の書式やメンションがあっても、知らせの本文では記号を外す", async () => {
+    const tricky = { ...DEVELOPER, persona: { ...PERSONA, name: "[x](https://example.com) <!channel>" }, tools: { banto: ["env_keys", "deploy"], disallow: [] } };
+    const { deps, notices } = setup({ definitions: { developer: tricky } });
+
+    await (await DefinitionGate.open(deps)).review();
+
+    expect(notices[0]?.text).not.toContain("<!channel>");
+    expect(notices[0]?.text).not.toContain("](");
+  });
+});
+
+describe("allowsRepo", () => {
+  it("org が許可リストから外れていれば、repos に入っていても断る", async () => {
+    const { deps } = setup();
+    deps.allowedOrgs = new Set(["other-org"]);
+
+    const gate = await DefinitionGate.open(deps);
+
+    expect(gate.allowsRepo("developer", "example-org", "base")).toBe(false);
   });
 });

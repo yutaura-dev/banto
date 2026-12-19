@@ -34,7 +34,9 @@ import { mainInstructions } from "./main/instructions";
 import { workerInstructions } from "./worker/instructions";
 import { loadAgentDefinitions } from "./agent-definition";
 import { BANTO_TOOL_LIMITS, bantoAllowedTools, chiefBantoTools, developerBantoTools, keepTools } from "./banto-tools";
-import { AppliedDefinitionStore, DEFINITION_BASELINE, DefinitionGate, definitionSource } from "./agent-definition-gate";
+import { AppliedDefinitionStore, DEFINITION_BASELINE, DEFINITION_MINIMUM, DefinitionGate, definitionSource } from "./agent-definition-gate";
+import { restartForChiefTools } from "./definition-restart";
+import { WebClient } from "@slack/web-api";
 import { slackChannelLookup, type ChannelsClient } from "./adapters/slack/channels";
 import type { MainMessage } from "./main/message";
 import { MainSession, type MainQuery } from "./main/session";
@@ -223,21 +225,30 @@ const agentDefinitions = await loadAgentDefinitions();
 // 権限の欄は、基盤が守る線で検査し、最後に効いた定義と比べて効かせる（ADR-0037 の段 2）。
 // 狭める変更はここで効かせ、広げる変更は Slack につながってから主人のカードに出し、許されるまで前の値のまま動く。
 // 名前とアイコンは、このカードではなく人格ファイルと同じ persona-seen.json のカードで尋ねる（PersonaFiles の identity）
+// 1 回の呼び出しの締め切り。リトライ 2 回と合わせても、ゲートの全体の締め切り（60 秒）に収まる長さにする
+const CHANNEL_LOOKUP_TIMEOUT_MS = 15_000;
 const definitionGate = await DefinitionGate.open({
   definitions: agentDefinitions,
   reload: async (id) => (await loadAgentDefinitions())[id],
   baseline: DEFINITION_BASELINE,
+  minimum: DEFINITION_MINIMUM,
   toolLimits: BANTO_TOOL_LIMITS,
   allowedOrgs: config.allowedOrgs,
   // 管理用の app だけのチャンネルは、app を分ける段 6 までは無い。今は承認のカードもチーフの #main に出るので、ここで #main を断ると今の二人の定義が組めない
   managementChannelIds: new Set(),
   resolveChannels: async () => {
     await slackConnected;
-    // 型の代入でなく包む理由: WebClient の引数の型は banto が使う形より広く、そのままでは代入できないため
-    const client = slack.client as unknown as { conversations: { list(args: Record<string, unknown>): ReturnType<ChannelsClient["conversations"]["list"]> } };
-    return slackChannelLookup({ conversations: { list: (args) => client.conversations.list({ ...args, token: config.slack.botToken }) } });
+    // 引き当て専用の client を作る理由: 共有の client は失敗を長くリトライし続け（既定で約 30 分）、許した変更の記録が Slack の遅さで止まるため。
+    // 共有の client の設定は、投稿などほかの呼び出しに効くので変えない
+    const client = new WebClient(config.slack.botToken, { timeout: CHANNEL_LOOKUP_TIMEOUT_MS, retryConfig: { retries: 2 }, rejectRateLimitedCalls: true });
+    // 型の代入でなく包む理由: WebClient の返り値の型は banto が使う形より広く、そのままでは代入できないため
+    return slackChannelLookup({ conversations: { list: (args) => client.conversations.list(args) as ReturnType<ChannelsClient["conversations"]["list"]> } });
   },
-  store: new AppliedDefinitionStore(join(dirname(config.sessionStorePath), "agent-definitions-applied.json"), (message, fields) => console.warn(message, fields)),
+  store: new AppliedDefinitionStore(
+    join(dirname(config.sessionStorePath), "agent-definitions-applied.json"),
+    join(dirname(config.sessionStorePath), "agent-definitions-written.json"),
+    (message, fields) => console.warn(message, fields),
+  ),
   // リリースから動くときはディレクトリの名前で決まり、git は呼ばない。git を呼ぶのは手元の checkout から動かすときだけ
   source: await definitionSource(join(import.meta.dir, ".."), () => createGit()(["rev-parse", "HEAD"], { cwd: join(import.meta.dir, "..") })),
   labels: { chief: "チーフ", developer: "担当" },
@@ -252,9 +263,19 @@ const definitionGate = await DefinitionGate.open({
   },
   onApplied: (id) => {
     console.log("agent definition applied after the owner's approval", { id, effective: definitionGate.effective(id) });
-    // チーフの道具は、セッションを始めるときにしか渡せないので、変わったら banto を立ち上げ直して効かせる。担当は run ごとに読むので、次の run から効く
+    // チーフの道具は、セッションを始めるときにしか渡せないので、変わったら banto を立ち上げ直して効かせる。担当は run ごとに読むので、次の run から効く。
+    // 待たない理由: onApplied は許しを効かせる鎖の中で呼ばれ、立ち上げ直しはその鎖が空になるのを待つため
     if (id === "chief" && JSON.stringify(definitionGate.effective("chief").tools) !== JSON.stringify(chiefToolsAtStart)) {
-      void run("systemctl", ["--user", "restart", "--no-block", BANTO_UNIT]).catch((error: unknown) => console.error("restarting banto to apply the chief's tools failed", { error }));
+      void restartForChiefTools({
+        idle: () => definitionGate.idle(),
+        deployRunning,
+        restart: async () => void (await run("systemctl", ["--user", "restart", "--no-block", BANTO_UNIT])),
+        notify: (text) =>
+          personas
+            .speakAs(mainPersona, () => postMarkdown(bot.channel(mainChannelId), text))
+            .then(() => {})
+            .catch((error: unknown) => console.error("notifying about restarting for the chief's tools failed", { error })),
+      }).then((result) => console.log("restarting banto to apply the chief's tools", { result }));
     }
   },
   warn: (message, fields) => console.warn(message, fields),
@@ -487,6 +508,7 @@ const router = new WorkerRouter({
   trustedAuthorIds,
   allowedOrgs: config.allowedOrgs,
   allowsRepo: (target) => definitionGate.allowsRepo("developer", target.org, target.repo),
+  reposUncertain: () => definitionGate.reposUncertain("developer"),
   // 作業場所は <worktreesRoot>/<org>/<repo>/<セッション ID>（src/worker/workspace.ts）。形が違えば引けないとして、repos を確かめられないので再開しない
   sessionTarget: (session) => {
     const [org, repo, id, ...rest] = relative(config.worktreesRoot, session.cwd).split(sep);
@@ -623,6 +645,10 @@ const nixosSwitch =
         switcher: nixosSwitchWatcher,
       });
 const BANTO_UNIT = "banto.service";
+async function deployRunning(): Promise<boolean> {
+  const { stdout } = await run("systemctl", ["--user", "list-units", "--no-legend", "--plain", "--state=active,activating,deactivating", "banto-deploy@*.service"]);
+  return stdout.trim() !== "";
+}
 const showSettings = createShowSettingsHandler({ path: settingsPath, baseline: baselineEnv, policy: settingsPolicy, bashSandboxEnabled: settingsFileEnabled });
 const changeSettings = createChangeSettingsHandler({
   path: settingsPath,
@@ -632,10 +658,7 @@ const changeSettings = createChangeSettingsHandler({
   validateConfig: (env) => void loadWorkerConfig(env),
   checkReadPath: checkReadPathOnDisk,
   log: (message, fields) => console.log(message, fields),
-  deployRunning: async () => {
-    const { stdout } = await run("systemctl", ["--user", "list-units", "--no-legend", "--plain", "--state=active,activating,deactivating", "banto-deploy@*.service"]);
-    return stdout.trim() !== "";
-  },
+  deployRunning,
   askOwner: (input) =>
     askOwner(mainChannelConversation, mainChannelId, { id: crypto.randomUUID(), toolName: "mcp__banto__change_settings", input }, new AbortController().signal),
   // --no-block で頼むだけにする理由: 立ち上げ直しは banto 自身を止めるので、終わりを待つと自分の停止を待つことになるため。
@@ -801,6 +824,10 @@ function sweepWorktrees(): void {
 function logRecoveredRun(run: RecoveredRun): void {
   if (run.kind === "reported") {
     console.warn("worker stopped in review; reported without resuming", { threadId: run.threadId });
+    return;
+  }
+  if (run.kind === "held") {
+    console.warn("interrupted worker held; the agent definitions record is broken or unreadable", { threadId: run.threadId });
     return;
   }
   if (run.kind === "interrupted") {
