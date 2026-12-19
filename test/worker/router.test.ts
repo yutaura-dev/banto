@@ -1260,6 +1260,41 @@ describe("WorkerRouter", () => {
       expect(context.observed).toEqual([]);
     });
 
+    it("作業場所を戻しているあいだに止め始めたら、戻せても担当を動かさず、記録を残す", async () => {
+      const context = setup();
+      context.sessions.set("thread-1", { sessionId: "session-1", cwd: "/worktrees/x" });
+      context.delegatedTargets.set("thread-1", { org: "some-org", repo: "some-repo" });
+      context.router["deps"].workspaces.restore = async () => {
+        void context.router.shutdown();
+        return { ok: true, recreated: false };
+      };
+
+      const result = context.router.continueDelegated("thread-1", "続けて");
+      if (result.ok) await result.done;
+
+      expect(context.runs).toEqual([]);
+      expect(context.journal.has("thread-1")).toBe(true);
+      expect(context.observed).toEqual([]);
+    });
+
+    it("レビューの段の続きで作業場所を戻しているあいだに止め始めたら、戻せても直しの担当を動かさず、進み具合を記録に残す", async () => {
+      const context = setup();
+      context.sessions.set("thread-1", { sessionId: "session-1", cwd: "/worktrees/x" });
+      const review = { report: "PR を作りました", reviews: 1, fixes: 0, fixing: true, startedAt: 0 };
+      context.journal.set("thread-1", { threadId: "thread-1", origin: "delegate", resumes: 0, target: { org: "some-org", repo: "some-repo" }, review });
+      context.router["deps"].workspaces.restore = async () => {
+        void context.router.shutdown();
+        return { ok: true, recreated: false };
+      };
+
+      const [recovered] = await context.router.recover();
+      if (recovered?.kind === "resumed") await recovered.done;
+
+      expect(context.runs).toEqual([]);
+      expect(context.journal.get("thread-1")?.review).toMatchObject({ fixing: true, fixes: 0 });
+      expect(context.observed.filter((event) => event.event === "finished")).toEqual([]);
+    });
+
     it("中断した担当を、スレッドと段とともにログに出す", async () => {
       const stopLogs: Record<string, unknown>[] = [];
       const context = setup(stopsOnSignal);

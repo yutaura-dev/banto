@@ -489,6 +489,8 @@ export class WorkerRouter {
     }
     // 作り直したことを伝える理由: 片付けで失われた git の外のもの（依存のインストールなど）を、主人と手代が前提にしないようにするため
     if (restored.recreated) await this.note(reply, recreatedNote(session.sessionId));
+    // 戻せたあとも確かめる理由: 中断の合図は待ちのあとにしか来ないので、ここで動かした担当は止めるまで中断されず、停止を延ばすため（ADR-0032）
+    if (this.stopping) return this.cut(threadId);
     return this.runWorker(threadId, { kind: "resume", ...session }, turn, reply, record);
   }
 
@@ -500,6 +502,7 @@ export class WorkerRouter {
       return this.endStage(threadId, progress, new Set(), { reason: "restore-failed", error: `作業場所を戻せず、レビューを続けられませんでした: ${errorLine(restored.error)}` });
     }
     if (restored.recreated) await this.note(reply, recreatedNote(session.sessionId));
+    if (this.stopping) return this.stopForRestart(threadId, record, progress);
     // 指摘を付け直す理由: 直しの依頼を渡す前に止まっていても、手代が何を直すのかを知らないまま直しを終えないようにするため
     const { fixing, pr, verdict, files } = progress;
     const resumeTurn: WorkerTurn =
