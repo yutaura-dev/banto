@@ -11,6 +11,8 @@
 
 手順書として [slack-app.md](slack-app.md)（Slack app の用意）と [../deploy/README.md](../deploy/README.md)（常駐と自己デプロイ）がある。
 
+実験の記録として [main-answer-mark-experiment.md](main-answer-mark-experiment.md)（番頭の答えの印が auto モードの分類器に効くか）がある。
+
 ## Stability の見方
 
 | Stability | 意味 | 変更時の重み |

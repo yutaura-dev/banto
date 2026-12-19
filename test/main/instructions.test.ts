@@ -38,6 +38,10 @@ describe("番頭の役割の文", () => {
     expect(MAIN_INSTRUCTIONS).toContain("interrupted は");
   });
 
+  it("手代の相談に主人の返事を伝えて答えても、それは主人の承認にならず、承認は手代のスレッドのカードで主人が出すと伝える", () => {
+    expect(MAIN_INSTRUCTIONS).toContain("主人の返事を伝えて答えても、それは手代の操作の承認にはなりません");
+  });
+
   it("止まった手代を自動で再開した知らせ（worker-resumed）を受けたら、待ち続けてよいことを書いている", () => {
     expect(MAIN_INSTRUCTIONS).toContain('<worker-resumed thread_id="…" />');
     expect(MAIN_INSTRUCTIONS).toContain("worker-resumed は");
