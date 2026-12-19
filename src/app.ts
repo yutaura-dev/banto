@@ -16,7 +16,8 @@ import { asPersonaChatApi, chatSdkWebClient, SlackPersonas, type Persona } from 
 import { planStatusSurface } from "./adapters/slack/status-message";
 import { nativeStreamReply } from "./adapters/slack/stream";
 import { createDelegateHandler } from "./main/delegate";
-import { createDeployHandler } from "./main/deploy";
+import { createDeployHandler, deployCardInput } from "./main/deploy";
+import { SupervisorInstaller } from "./main/supervisor";
 import { DeployResultWatcher } from "./main/deploy-report";
 import { MainInbox } from "./main/inbox";
 import { MAIN_INSTRUCTIONS } from "./main/instructions";
@@ -150,11 +151,18 @@ const deploy =
         mainHead: async () => (await run("git", ["ls-remote", deployRepo, "refs/heads/main"])).stdout.split("\t")[0] ?? "",
         // --no-block で頼むだけにする理由: 監督役は banto 自身を再起動するので、終わりを待つと自分の停止を待つことになるため
         startDeploy: async (sha) => void (await run("systemctl", ["--user", "start", "--no-block", `banto-deploy@${sha}.service`])),
-        askOwner: (sha) =>
+        supervisor: new SupervisorInstaller({
+          repo: deployRepo,
+          sourceGitDir: config.supervisor.sourceGitDir,
+          supervisorDir: config.supervisor.dir,
+          unitsDir: config.supervisor.unitsDir,
+          reloadUnits: async () => void (await run("systemctl", ["--user", "daemon-reload"])),
+        }),
+        askOwner: (sha, supervisorChanges) =>
           askOwner(
             mainChannelConversation,
             mainChannelId,
-            { id: crypto.randomUUID(), toolName: "mcp__banto__deploy", input: { sha } },
+            { id: crypto.randomUUID(), toolName: "mcp__banto__deploy", input: deployCardInput(sha, supervisorChanges) },
             new AbortController().signal,
           ),
       });

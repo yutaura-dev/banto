@@ -1,6 +1,6 @@
 > **Stability**: 🌊 living
 > **最終更新**: 2026-12-19
-> **直近の変更 ADR**: [ADR-0016](decisions/0016-survive-slack-errors-and-report-interrupted-workers.md)
+> **直近の変更 ADR**: [ADR-0017](decisions/0017-replace-supervisor-on-owner-approval.md)
 
 # Architecture — banto
 
@@ -71,6 +71,7 @@
 - [ADR-0014: 番頭と手代の投稿を、名前とアイコンで見分けられるようにする](decisions/0014-separate-names-for-main-and-worker.md)
 - [ADR-0015: 動きの無いスレッドの worktree を片付け、返信が来たら作り直す](decisions/0015-sweep-idle-worker-worktrees.md)
 - [ADR-0016: Slack の投稿の失敗で banto を落とさず、途中で止まった手代を番頭に知らせる](decisions/0016-survive-slack-errors-and-report-interrupted-workers.md)
+- [ADR-0017: 監督役の入れ替えも、deploy の道具が主人のカードの承認を受けて行う](decisions/0017-replace-supervisor-on-owner-approval.md)
 
 ## 外部依存
 
@@ -101,7 +102,7 @@ TBD（次回更新時に決定。常駐先の既存の監視基盤で、プロ�
 
 ## デプロイ
 
-変更はブランチから PR にし、マージは主人が決める。ただし banto 自身の PR は、番頭がレビューし、テストと typecheck が通るのを確かめたら番頭がマージしてよい。デプロイは番頭の `deploy` の道具を主人がカードで承認したときだけ行う（次の節）。監督役（`deploy/banto-deploy`）を変えたときは、マージのあと主人が `deploy/install.sh` を実行する。
+変更はブランチから PR にし、マージは主人が決める。ただし banto 自身の PR は、番頭がレビューし、テストと typecheck が通るのを確かめたら番頭がマージしてよい。デプロイは番頭の `deploy` の道具を主人がカードで承認したときだけ行う（次の節）。監督役（`deploy/banto-deploy` と `deploy/systemd/` の unit）が変わるコミットでは、`deploy` の道具が同じカードで監督役の入れ替えも尋ね、主人が許したときだけ入れ替えてからデプロイする（[ADR-0017](decisions/0017-replace-supervisor-on-owner-approval.md)）。
 
 今は systemd のユーザー unit で動かしている。M4 で flake の `nixosModules.default` を作者の NixOS 設定から取り込む形に移す（[ADR-0009](decisions/0009-self-deploy-with-rollback.md)）。
 

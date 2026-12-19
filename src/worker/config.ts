@@ -22,6 +22,8 @@ export type WorkerConfig = {
   readyPath: string;
   /** 監督役がデプロイの結果を残すファイル。deploy/banto-deploy の result_file と同じ場所（ADR-0012） */
   deployResultPath: string;
+  /** 監督役の置き場所（ADR-0017）。入れる先は deploy/install.sh と同じ */
+  supervisor: { dir: string; unitsDir: string; sourceGitDir: string };
   deployRepo?: string;
   claudeExecutable?: string;
 };
@@ -72,6 +74,13 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
     main: { cwd: join(stateDir(env), "main"), statePath: join(stateDir(env), "main-state.json") },
     readyPath: join(stateDir(env), "ready.json"),
     deployResultPath: join(stateDir(env), "deploy-result.json"),
+    supervisor: {
+      // BANTO_STATE_DIR に従わない理由: unit が監督役を %h/.local/state/banto/supervisor から起こし、install.sh も XDG_STATE_HOME だけを見るため
+      dir: join(env.XDG_STATE_HOME || join(env.HOME ?? "", ".local", "state"), "banto", "supervisor"),
+      unitsDir: join(env.XDG_CONFIG_HOME || join(env.HOME ?? "", ".config"), "systemd", "user"),
+      // 監督役の bare repo を使い回す理由: 同じ origin を二重に clone しないため
+      sourceGitDir: join(stateDir(env), "source.git"),
+    },
     ...(env.BANTO_DEPLOY_REPO ? { deployRepo: env.BANTO_DEPLOY_REPO } : {}),
     ...(env.BANTO_CLAUDE_EXECUTABLE ? { claudeExecutable: env.BANTO_CLAUDE_EXECUTABLE } : {}),
   };
