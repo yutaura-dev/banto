@@ -35,7 +35,7 @@ function setup(
   approvalTimeoutMs = 1_000,
   questionDesk: (call: QuestionDeskCall) => Promise<QuestionOutcome> | undefined = () => undefined,
   reviewer?: PullRequestReviewer,
-  extra: { now?: () => number; reviewStageTimeoutMs?: number; maxConcurrency?: number; allowsRepo?: (target: { org: string; repo: string }) => boolean } = {},
+  extra: { now?: () => number; reviewStageTimeoutMs?: number; maxConcurrency?: number; allowsRepo?: (target: { org: string; repo: string }) => boolean; sessionTarget?: (session: WorkerSession) => { org: string; repo: string } | undefined } = {},
 ) {
   const questionCalls: QuestionDeskCall[] = [];
   const sessions = new Map<string, WorkerSession>();
@@ -61,6 +61,7 @@ function setup(
     trustedAuthorIds: new Set([OWNER]),
     allowedOrgs: new Set(["some-org"]),
     ...(extra.allowsRepo === undefined ? {} : { allowsRepo: extra.allowsRepo }),
+    ...(extra.sessionTarget === undefined ? {} : { sessionTarget: extra.sessionTarget }),
     sessions: {
       get: (id) => sessions.get(id),
       set: async (id, s, delegated) => {
@@ -284,6 +285,19 @@ describe("WorkerRouter", () => {
     expect(runs).toEqual([]);
     expect(replies[0]?.events[0]).toMatchObject({ kind: "text" });
     expect(JSON.stringify(replies[0]?.events)).toContain("[<org>/<repo>]");
+  });
+
+  it("主人の返信で再開するときも、作業場所のリポジトリが担当の定義の repos から外れていれば、担当を動かさずに断る", async () => {
+    const { router, runs, replies, sessions } = setup(undefined, undefined, undefined, undefined, {
+      allowsRepo: () => false,
+      sessionTarget: () => ({ org: "some-org", repo: "some-repo" }),
+    });
+    sessions.set("thread-1", { sessionId: "session-1", cwd: WORKTREE });
+
+    await router.handle(message({ startsThread: false, text: "続けて" }));
+
+    expect(runs).toEqual([]);
+    expect(replies[0]?.events).toEqual([{ kind: "text", text: expect.stringContaining("some-org/some-repo") }]);
   });
 
   it("担当の定義の repos に無いリポジトリを指定されたら、worktree を用意せず、断る理由をスレッドに返す", async () => {

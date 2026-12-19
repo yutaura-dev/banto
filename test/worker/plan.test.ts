@@ -39,6 +39,26 @@ describe("planRun", () => {
     expect(plan).toEqual({ kind: "refuse-repo", org: "some-org", repo: "some-repo" });
   });
 
+  it("スレッドへの返信でも、作業場所のリポジトリが担当の定義の repos から外れていれば断る", () => {
+    const plan = planRun(message({ startsThread: false, text: "続けて" }), {
+      ...deps({ "thread-1": SESSION }),
+      allowsRepo: () => false,
+      sessionTarget: () => ({ org: "some-org", repo: "some-repo" }),
+    });
+
+    expect(plan).toEqual({ kind: "refuse-repo", org: "some-org", repo: "some-repo" });
+  });
+
+  it("スレッドへの返信で、作業場所のリポジトリが repos に入っていれば再開する", () => {
+    const plan = planRun(message({ startsThread: false, text: "続けて" }), {
+      ...deps({ "thread-1": SESSION }),
+      allowsRepo: () => true,
+      sessionTarget: () => ({ org: "some-org", repo: "some-repo" }),
+    });
+
+    expect(plan.kind).toBe("resume");
+  });
+
   it("org は大文字小文字を区別せずに許可リストと照らす", () => {
     expect(planRun(message({ text: "[Some-Org/some-repo] 調べて" }), deps()).kind).toBe("start");
   });

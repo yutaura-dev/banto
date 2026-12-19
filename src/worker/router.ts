@@ -115,6 +115,7 @@ export type WorkerRouterDeps = {
   allowedOrgs: ReadonlySet<string>;
   /** 担当の定義の repos（主人が許した値）に入るか。org の許可リストに加えて確かめる（ADR-0037 段 2）。無ければ org だけで決める */
   allowsRepo?: (target: { org: string; repo: string }) => boolean;
+  sessionTarget?: (session: WorkerSession) => { org: string; repo: string } | undefined;
   sessions: SessionStore;
   newSessionId: () => string;
   workspaces: Workspaces;

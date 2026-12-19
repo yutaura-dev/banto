@@ -23,9 +23,11 @@ export type PlanDeps = {
   allowedOrgs: ReadonlySet<string>;
   /** 担当の定義の repos（主人が許した値）に入るか。無ければ org の許可リストだけで決める（ADR-0037 段 2） */
   allowsRepo?: (target: { org: string; repo: string }) => boolean;
+  /** 再開するセッションの作業場所が、どのリポジトリのものか。repos を狭めたあとに、前に始めたスレッドを外れたリポジトリで動かさないため */
+  sessionTarget?: (session: WorkerSession) => { org: string; repo: string } | undefined;
 };
 
-export function planRun(message: WorkerMessage, { sessions, newSessionId, allowedOrgs, allowsRepo }: PlanDeps): RunPlan {
+export function planRun(message: WorkerMessage, { sessions, newSessionId, allowedOrgs, allowsRepo, sessionTarget }: PlanDeps): RunPlan {
   if (message.startsThread) {
     const parsed = parseTarget(message.text);
     if (parsed.kind !== "target") return { kind: "ask-target", reason: parsed.kind };
@@ -38,5 +40,8 @@ export function planRun(message: WorkerMessage, { sessions, newSessionId, allowe
   const session = sessions.get(message.threadId);
   // 対応の無いスレッドで新しいセッションを始めない理由: banto を通さず始まったスレッドの途中から
   // 文脈の無いセッションが動き出すと、主人の意図と違う仕事を進めてしまうため。
-  return session === undefined ? { kind: "ignore", reason: "unknown-thread" } : { kind: "resume", session, prompt: message.text };
+  if (session === undefined) return { kind: "ignore", reason: "unknown-thread" };
+  const target = allowsRepo === undefined ? undefined : sessionTarget?.(session);
+  if (target !== undefined && allowsRepo?.(target) === false) return { kind: "refuse-repo", org: target.org, repo: target.repo };
+  return { kind: "resume", session, prompt: message.text };
 }

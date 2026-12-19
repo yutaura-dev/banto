@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { createSdkMcpServer, query, tool } from "@anthropic-ai/claude-agent-sdk";
 import { createSlackAdapter } from "@chat-adapter/slack";
@@ -487,6 +487,11 @@ const router = new WorkerRouter({
   trustedAuthorIds,
   allowedOrgs: config.allowedOrgs,
   allowsRepo: (target) => definitionGate.allowsRepo("developer", target.org, target.repo),
+  // 作業場所は <worktreesRoot>/<org>/<repo>/<セッション ID>（src/worker/workspace.ts）。形が違えば引けないとして、今までどおり再開する
+  sessionTarget: (session) => {
+    const [org, repo, id, ...rest] = relative(config.worktreesRoot, session.cwd).split(sep);
+    return org === undefined || repo === undefined || id === undefined || rest.length > 0 || org === ".." ? undefined : { org, repo };
+  },
   sessions,
   newSessionId: () => crypto.randomUUID(),
   workspaces,
