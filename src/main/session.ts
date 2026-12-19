@@ -1,6 +1,7 @@
 import type { ApprovalRequest } from "../worker/agent";
 import { denialMessage, type ApprovalOutcome } from "../worker/approval";
 import { workerEnv } from "../worker/env";
+import { mainPermissionSettings, type PermissionSettings } from "../worker/file-access";
 
 type PermissionDecision = { behavior: "allow" } | { behavior: "deny"; message: string };
 
@@ -16,6 +17,7 @@ export type MainQueryOptions = {
   env: Record<string, string>;
   permissionMode: "auto";
   settingSources: ("user" | "project")[];
+  settings: PermissionSettings;
   sessionId?: string;
   resume?: string;
   pathToClaudeCodeExecutable?: string;
@@ -127,6 +129,8 @@ export class MainSession {
       // 省かない理由: user の設定の defaultMode が変わると、番頭の承認の仕方まで黙って変わるため
       permissionMode: "auto",
       settingSources: ["user", "project"],
+      // 番頭も .env*.local を読まない理由: 番頭は手代の報告など外から届く文も読むので、値を読めると誘導されて漏らす経路になるため（ADR-0019）
+      settings: mainPermissionSettings(),
       ...(resuming === undefined ? { sessionId: this.deps.newSessionId() } : { resume: resuming }),
       ...(this.deps.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: this.deps.claudeExecutable }),
       mcpServers: this.deps.mcpServers,

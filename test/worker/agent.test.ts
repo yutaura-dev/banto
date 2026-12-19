@@ -1,8 +1,15 @@
 import { describe, expect, it } from "bun:test";
-import { createAgentRunner, type AgentQueryOptions, type RunHooks } from "../../src/worker/agent";
+import { createAgentRunner, type AgentQueryOptions, type AgentRunnerOptions, type RunHooks } from "../../src/worker/agent";
 import type { ApprovalOutcome } from "../../src/worker/approval";
+import { workerPermissionSettings } from "../../src/worker/file-access";
+import type { WorkerRun } from "../../src/worker/plan";
 import type { WorkerEvent } from "../../src/worker/progress";
 import type { QuestionOutcome, QuestionRequest } from "../../src/worker/question";
+
+const ACCESS: Pick<AgentRunnerOptions, "fileAccess" | "tools"> = {
+  fileAccess: { reposRoot: "/home/someone/work", home: "/home/someone" },
+  tools: () => ({ mcpServers: {}, allowedTools: [] }),
+};
 
 const INIT = { type: "system", subtype: "init", apiKeySource: "none", session_id: "s-1" };
 const SUCCESS = { type: "result", subtype: "success", is_error: false, result: "できました" };
@@ -57,7 +64,7 @@ async function askUserQuestion(hooks: RunHooks, input: Record<string, unknown> =
     decisions.push(await options.canUseTool("AskUserQuestion", input, { signal: new AbortController().signal }));
     yield SUCCESS;
   });
-  await createAgentRunner({ env: {}, query })({ kind: "start", sessionId: "s-1", cwd: "/work" }, "決めて", hooks);
+  await createAgentRunner({ ...ACCESS, env: {}, query })({ kind: "start", sessionId: "s-1", cwd: "/work" }, "決めて", hooks);
   return decisions[0];
 }
 
@@ -70,7 +77,7 @@ describe("createAgentRunner", () => {
 
   it("新しいセッションは、指定した ID で始める", async () => {
     const { query, calls } = fakeQuery(finishes);
-    const run = createAgentRunner({ env: {}, query });
+    const run = createAgentRunner({ ...ACCESS, env: {}, query });
 
     await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
 
@@ -81,7 +88,7 @@ describe("createAgentRunner", () => {
 
   it("続きは、指定した ID のセッションを再開する", async () => {
     const { query, calls } = fakeQuery(finishes);
-    const run = createAgentRunner({ env: {}, query });
+    const run = createAgentRunner({ ...ACCESS, env: {}, query });
 
     await run({ kind: "resume", sessionId: "s-1", cwd: "/work" }, "続けて", recordingHooks().hooks);
 
@@ -91,7 +98,7 @@ describe("createAgentRunner", () => {
 
   it("auto の分類器が決めきれない操作だけ承認を求め、主人の user の設定とプロジェクトの設定を読む", async () => {
     const { query, calls } = fakeQuery(finishes);
-    const run = createAgentRunner({ env: {}, query });
+    const run = createAgentRunner({ ...ACCESS, env: {}, query });
 
     await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
 
@@ -100,9 +107,38 @@ describe("createAgentRunner", () => {
     expect(calls[0]?.options.cwd).toBe("/work");
   });
 
+  it("ファイルの道具の範囲を、worktree への書き込みと主人の作業場所の読み込みに絞り、.env*.local を拒む設定を渡す", async () => {
+    const { query, calls } = fakeQuery(finishes);
+    const run = createAgentRunner({ ...ACCESS, env: {}, query });
+
+    await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
+
+    expect(calls[0]?.options.settings).toEqual(workerPermissionSettings({ reposRoot: "/home/someone/work", home: "/home/someone" }));
+  });
+
+  it("その run のための banto の道具を、主人に尋ねずに使えるようにして渡す", async () => {
+    const { query, calls } = fakeQuery(finishes);
+    const seen: WorkerRun[] = [];
+    const run = createAgentRunner({
+      ...ACCESS,
+      env: {},
+      query,
+      tools: (workerRun) => {
+        seen.push(workerRun);
+        return { mcpServers: { banto: { type: "http", url: "http://banto.invalid" } }, allowedTools: ["mcp__banto__env_keys"] };
+      },
+    });
+
+    await run({ kind: "resume", sessionId: "s-1", cwd: "/wt/a" }, "続けて", recordingHooks().hooks);
+
+    expect(seen).toEqual([{ kind: "resume", sessionId: "s-1", cwd: "/wt/a" }]);
+    expect(calls[0]?.options.mcpServers).toEqual({ banto: { type: "http", url: "http://banto.invalid" } });
+    expect(calls[0]?.options.allowedTools).toEqual(["mcp__banto__env_keys"]);
+  });
+
   it("番頭の答えは権限の要る操作の許可ではないことを、Claude Code の既定の役割に足して手代に伝える", async () => {
     const { query, calls } = fakeQuery(finishes);
-    const run = createAgentRunner({ env: {}, query });
+    const run = createAgentRunner({ ...ACCESS, env: {}, query });
 
     await run({ kind: "resume", sessionId: "s-1", cwd: "/work" }, "続けて", recordingHooks().hooks);
 
@@ -114,7 +150,7 @@ describe("createAgentRunner", () => {
 
   it("実行ごとに渡された作業ディレクトリで動く", async () => {
     const { query, calls } = fakeQuery(finishes);
-    const run = createAgentRunner({ env: {}, query });
+    const run = createAgentRunner({ ...ACCESS, env: {}, query });
 
     await run({ kind: "resume", sessionId: "s-1", cwd: "/worktrees/some-org/some-repo/s-1" }, "続けて", recordingHooks().hooks);
 
@@ -123,7 +159,7 @@ describe("createAgentRunner", () => {
 
   it("claude の実行ファイルを指定したときは、それで動かす", async () => {
     const { query, calls } = fakeQuery(finishes);
-    const run = createAgentRunner({ env: {}, query, claudeExecutable: "/nix/store/x-claude-code/bin/claude" });
+    const run = createAgentRunner({ ...ACCESS, env: {}, query, claudeExecutable: "/nix/store/x-claude-code/bin/claude" });
 
     await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
 
@@ -133,7 +169,7 @@ describe("createAgentRunner", () => {
   it("banto の設定、Slack のトークン、API の認証情報は手代の環境に渡さない", async () => {
     const { query, calls } = fakeQuery(finishes);
     const env = { HOME: "/home/someone", BANTO_X: "x", SLACK_BOT_TOKEN: "x", ANTHROPIC_API_KEY: "x", ANTHROPIC_AUTH_TOKEN: "x", ANTHROPIC_MODEL: "m" };
-    const run = createAgentRunner({ env, query });
+    const run = createAgentRunner({ ...ACCESS, env, query });
 
     await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks);
 
@@ -148,7 +184,7 @@ describe("createAgentRunner", () => {
       yield SUCCESS;
     });
     const { hooks, approvals } = recordingHooks({ kind: "allow", by: "owner-1" });
-    const run = createAgentRunner({ env: {}, query });
+    const run = createAgentRunner({ ...ACCESS, env: {}, query });
 
     await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "書いて", hooks);
 
@@ -164,7 +200,7 @@ describe("createAgentRunner", () => {
         decisions.push(await options.canUseTool("Bash", { command: "rm -rf x" }, { signal: new AbortController().signal }));
         yield SUCCESS;
       });
-      const run = createAgentRunner({ env: {}, query });
+      const run = createAgentRunner({ ...ACCESS, env: {}, query });
 
       await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "消して", recordingHooks(outcome).hooks);
 
@@ -230,7 +266,7 @@ describe("createAgentRunner", () => {
       yield SUCCESS;
     });
     const { hooks, events } = recordingHooks();
-    const run = createAgentRunner({ env: {}, query });
+    const run = createAgentRunner({ ...ACCESS, env: {}, query });
 
     await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "読んで", hooks);
 
@@ -239,7 +275,7 @@ describe("createAgentRunner", () => {
 
   it("最後まで動いたら、手代の最後の報告の文を添えて成功を返す", async () => {
     const { query } = fakeQuery(finishes);
-    const run = createAgentRunner({ env: {}, query });
+    const run = createAgentRunner({ ...ACCESS, env: {}, query });
 
     expect(await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks)).toEqual({ ok: true, result: "できました" });
   });
@@ -249,7 +285,7 @@ describe("createAgentRunner", () => {
       yield INIT;
       yield { type: "result", subtype: "error_during_execution", is_error: true, result: "API error" };
     });
-    const run = createAgentRunner({ env: {}, query });
+    const run = createAgentRunner({ ...ACCESS, env: {}, query });
 
     expect(await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks)).toEqual({ ok: false, error: "API error" });
   });
@@ -263,7 +299,7 @@ describe("createAgentRunner", () => {
       yield SUCCESS;
     });
     const { hooks, events } = recordingHooks();
-    const run = createAgentRunner({ env: {}, query });
+    const run = createAgentRunner({ ...ACCESS, env: {}, query });
 
     const outcome = await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", hooks);
 
@@ -276,7 +312,7 @@ describe("createAgentRunner", () => {
     const { query } = fakeQuery(async function* () {
       throw new Error("spawn failed");
     });
-    const run = createAgentRunner({ env: {}, query });
+    const run = createAgentRunner({ ...ACCESS, env: {}, query });
 
     expect(await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, "調べて", recordingHooks().hooks)).toEqual({ ok: false, error: "spawn failed" });
   });

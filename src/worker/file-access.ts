@@ -1,0 +1,53 @@
+import { join, resolve } from "node:path";
+
+/** 値を見せない .env のファイル（.env.local、.env.development.local など）の名前。 */
+export const SECRET_ENV_FILE_PATTERN = /^\.env(\.[^/]+)?\.local$/;
+
+// `//` で始める理由: Claude Code の権限ルールでは `/` 始まりが設定ファイルからの相対になり、
+// `//` 始まりだけがファイルシステムの根からの絶対パスになるため。`//**/` でどの深さの .env*.local にも当てる。
+// Edit も拒む理由: Edit の道具は書き換えた箇所の前後を返すので、書き換えさせると値が見えるため
+const SECRET_ENV_FILE_DENY_RULES = ["Read(//**/.env*.local)", "Edit(//**/.env*.local)"];
+
+/** Agent SDK の settings（--settings の層）に渡す、権限の設定のうち banto が使うもの。 */
+export type PermissionSettings = {
+  permissions: {
+    deny: string[];
+    allow?: string[];
+    blockReadsOutsideWorkingDirectories?: boolean;
+    blockWritesOutsideWorkingDirectories?: boolean;
+    blockReadsExemptPaths?: string[];
+  };
+};
+
+export type WorkerFileAccessOptions = { reposRoot: string; home: string };
+
+/**
+ * 手代のファイルの道具の届く範囲（ADR-0019）。
+ * 書き込みは作業ディレクトリ（スレッドの worktree）の中だけ、読み込みはそれに加えて主人の作業場所の中だけにする。
+ * Bash のコマンドは cat や head のように Claude Code が読み解ける形しか縛れない。残りの抜け道は ADR-0019 に書いた。
+ */
+export function workerPermissionSettings({ reposRoot, home }: WorkerFileAccessOptions): PermissionSettings {
+  // skill と plugin の置き場所を読めるようにする理由: skill の本文が添えたファイルを Read で開くよう指示するため。
+  // ~/.claude ごと許さない理由: ログインの資格情報（.credentials.json）が同じ場所にあるため
+  const readable = [resolve(reposRoot), join(resolve(home), ".claude", "skills"), join(resolve(home), ".claude", "plugins")];
+  return {
+    permissions: {
+      deny: SECRET_ENV_FILE_DENY_RULES,
+      // allow も付ける理由: blockReadsExemptPaths は読める場所を広げるだけで、その場所を名指すシェルのコマンドは
+      // allow ルールが無いと尋ねる側に回り、主人のカードが増えるため
+      allow: readable.map((path) => `Read(/${path}/**)`),
+      blockReadsOutsideWorkingDirectories: true,
+      blockWritesOutsideWorkingDirectories: true,
+      blockReadsExemptPaths: readable,
+    },
+  };
+}
+
+/**
+ * 番頭のファイルの道具の範囲。.env*.local を読ませないことだけを足す。
+ * 読む範囲を絞らない理由: 番頭は手代のブランチや PR を読んで確かめ、レビューするため。
+ * 書き込みを絞らない理由: 番頭は役割の文で何も書き換えない役と決めてあるため（ADR-0019）
+ */
+export function mainPermissionSettings(): PermissionSettings {
+  return { permissions: { deny: SECRET_ENV_FILE_DENY_RULES } };
+}

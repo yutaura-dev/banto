@@ -1,5 +1,7 @@
+import type { McpServerConfig } from "@anthropic-ai/claude-agent-sdk";
 import { denialMessage, type ApprovalOutcome } from "./approval";
 import { workerEnv } from "./env";
+import { workerPermissionSettings, type PermissionSettings, type WorkerFileAccessOptions } from "./file-access";
 import type { WorkerRun } from "./plan";
 import { WORKER_INSTRUCTIONS } from "./instructions";
 import { ProgressTracker, type WorkerEvent } from "./progress";
@@ -24,6 +26,9 @@ export type AgentQueryOptions = {
   env: Record<string, string>;
   permissionMode: "auto";
   settingSources: ("user" | "project")[];
+  settings: PermissionSettings;
+  mcpServers: Record<string, McpServerConfig>;
+  allowedTools: string[];
   sessionId?: string;
   resume?: string;
   pathToClaudeCodeExecutable?: string;
@@ -34,9 +39,16 @@ export type AgentQueryOptions = {
 
 export type AgentQuery = (params: { prompt: string; options: AgentQueryOptions }) => AsyncIterable<unknown>;
 
+/** 手代の 1 つの run に渡す banto の道具と、そのうち主人に尋ねずに使わせるもの。 */
+export type WorkerTools = { mcpServers: Record<string, McpServerConfig>; allowedTools: string[] };
+
 export type AgentRunnerOptions = {
   env: Record<string, string | undefined>;
   query: AgentQuery;
+  /** ファイルの道具の届く範囲（ADR-0019） */
+  fileAccess: WorkerFileAccessOptions;
+  /** run ごとに作る理由: env_keys のように、その run の worktree に範囲を絞る道具があるため */
+  tools: (run: WorkerRun) => WorkerTools;
   claudeExecutable?: string;
 };
 
@@ -45,6 +57,7 @@ const SUBSCRIPTION_KEY_SOURCE = "none";
 
 export function createAgentRunner(options: AgentRunnerOptions) {
   const env = workerEnv(options.env);
+  const settings = workerPermissionSettings(options.fileAccess);
 
   return async (run: WorkerRun, prompt: string, hooks: RunHooks): Promise<WorkerOutcome> => {
     const abortController = new AbortController();
@@ -58,6 +71,8 @@ export function createAgentRunner(options: AgentRunnerOptions) {
         permissionMode: "auto",
         // local を読まない理由: worktree には主人の手元の .claude/settings.local.json が無く、読んでも効かないため。
         settingSources: ["user", "project"],
+        settings,
+        ...options.tools(run),
         ...(run.kind === "start" ? { sessionId: run.sessionId } : { resume: run.sessionId }),
         ...(options.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: options.claudeExecutable }),
         // 記録を使い回さない理由: 記録すると、この注意を足す前に始まったスレッドを続けたとき、注意が届かないため

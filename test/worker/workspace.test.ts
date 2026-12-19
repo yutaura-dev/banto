@@ -203,3 +203,13 @@ describe("WorkspacePreparer.restore", () => {
     if (!result.ok) expect(result.error).toContain("banto/thread-1");
   });
 });
+
+describe("WorkspacePreparer.checkoutOf", () => {
+  it("worktree の場所から、元の checkout を引く", () => {
+    expect(preparer.checkoutOf(join(root, "worktrees", "some-org", "some-repo", "thread-1"))).toBe(checkout);
+  });
+
+  it("worktree の置き場所の形でない場所には、checkout を返さない", () => {
+    expect(preparer.checkoutOf(join(root, "elsewhere"))).toBeUndefined();
+  });
+});
