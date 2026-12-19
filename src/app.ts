@@ -14,6 +14,7 @@ import { APPROVE_ACTION_ID, DENY_ACTION_ID } from "./adapters/chat/render";
 import { postInPieces, splitForMessage } from "./adapters/chat/split-text";
 import { isThreadInChannel, toMainMessage, toWorkerMessage, type IncomingChatMessage } from "./adapters/chat/translate";
 import { MAX_BLOCKS_PER_MESSAGE, postBlocks, slackBlocksSchema } from "./adapters/slack/blocks-message";
+import { slackMessageUrl } from "./adapters/slack/permalink";
 import { asPersonaChatApi, chatSdkWebClient, SlackPersonas, type Persona } from "./adapters/slack/persona";
 import { slackOutgoingMessage } from "./adapters/slack/message-link";
 import { planStatusSurface } from "./adapters/slack/status-message";
@@ -130,6 +131,7 @@ function threadAs(persona: Persona, threadId: string): ChatThread {
 // 起動して auth.test で分かるまでは undefined。分からないあいだの返信は、ネイティブの流し方を使わずに投稿で流す
 let slackTeamId: string | undefined;
 const conversation = new ChatConversation((threadId) => threadAs(workerPersona, threadId), config.ownerId, {
+  messageUrl: slackMessageUrl(slack),
   streamReply: personas.speaking(
     workerPersona,
     nativeStreamReply(slack, () => ({ userId: config.ownerId, teamId: slackTeamId }), (threadId, chunks) => bot.thread(threadId).post(chunks)),

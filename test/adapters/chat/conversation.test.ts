@@ -11,7 +11,7 @@ function fakeThreads() {
         record.streamed = [];
         for await (const chunk of content as AsyncIterable<unknown>) record.streamed.push(chunk);
       }
-      return { edit: async (next) => void record.edits.push(next) };
+      return { id: `${posted.length}.000`, edit: async (next) => void record.edits.push(next) };
     },
   });
   return { thread, posted };
@@ -68,6 +68,33 @@ describe("ChatConversation", () => {
     expect(posted[0]?.edits).toHaveLength(1);
     expect(JSON.stringify(posted[0]?.edits[0])).toContain("許可しました");
     expect(JSON.stringify(posted[0]?.edits[0])).not.toContain("a-1");
+  });
+
+  it("承認のカードを出したら、そのカードのメッセージへのリンクを返す", async () => {
+    const { thread } = fakeThreads();
+    const asked: { threadId: string; messageId: string }[] = [];
+    const conversation = new ChatConversation(thread, "U-owner", {
+      pacing: NO_WAIT,
+      messageUrl: async (threadId, messageId) => {
+        asked.push({ threadId, messageId });
+        return `https://example.invalid/${messageId}`;
+      },
+    });
+
+    const card = await conversation.postApprovalRequest("slack:C:1", { id: "a-1", toolName: "Write", input: {} });
+    const url = await card.url();
+
+    expect(asked).toEqual([{ threadId: "slack:C:1", messageId: "1.000" }]);
+    expect(url).toBe("https://example.invalid/1.000");
+  });
+
+  it("リンクの作り方を渡さなければ、承認のカードのリンクは無い", async () => {
+    const { thread } = fakeThreads();
+    const conversation = new ChatConversation(thread, "U-owner", { pacing: NO_WAIT });
+
+    const card = await conversation.postApprovalRequest("slack:C:1", { id: "a-1", toolName: "Write", input: {} });
+
+    expect(await card.url()).toBeUndefined();
   });
 });
 
@@ -161,6 +188,7 @@ describe("ChatConversation の長い返信と失敗", () => {
     const errors: unknown[] = [];
     const thread = (): ChatThread => ({
       post: async () => ({
+        id: "1.000",
         edit: async () => {
           throw new Error("msg_too_long");
         },

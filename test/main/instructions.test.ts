@@ -52,6 +52,15 @@ describe("番頭の役割の文", () => {
     expect(MAIN_INSTRUCTIONS).toContain("worker-resumed は");
   });
 
+  it("承認待ちの知らせに url があれば、メンションを付けずに [カードを開く](url) の形で #main に送ると伝える", () => {
+    const line = MAIN_INSTRUCTIONS.split("\n").find((l) => l.startsWith("- worker-approval-pending は"));
+
+    expect(MAIN_INSTRUCTIONS).toContain('<worker-approval-pending thread_id="…" tool="…" url="…" />');
+    expect(line).toContain("[カードを開く](url)");
+    expect(line).toContain("#main");
+    expect(line).toContain("メンションは付けないでください");
+  });
+
   it("nixos_switch の道具は、主人に頼まれたときか許されたときだけ使うと伝える", () => {
     expect(MAIN_INSTRUCTIONS).toContain("mcp__banto__nixos_switch: ");
     expect(MAIN_INSTRUCTIONS).toMatch(/mcp__banto__nixos_switch: [^\n]*主人に頼まれたとき、または主人が許したときだけ使う/);
