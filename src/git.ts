@@ -7,8 +7,11 @@ import { join } from "node:path";
  */
 export type GitRepo = { gitDir: string; commonDir?: string; workTree?: string };
 
-/** signal が来たら、期限切れと同じくプロセスグループごと止めて投げる */
-export type GitOptions = { cwd: string; repo?: GitRepo; timeout?: number; encoding?: "utf8"; signal?: AbortSignal };
+/**
+ * signal が来たら、期限切れと同じくプロセスグループごと止めて投げる。
+ * httpLowSpeedTimeSeconds は HTTP で何も流れないまま待つ秒数（GIT_HTTP_LOW_SPEED_TIME）。渡さなければ既定の 60 秒
+ */
+export type GitOptions = { cwd: string; repo?: GitRepo; timeout?: number; encoding?: "utf8"; signal?: AbortSignal; httpLowSpeedTimeSeconds?: number };
 
 /** 固めた git を 1 回呼び、stdout を返す。失敗したら stderr を添えて投げる */
 export type Git = (args: string[], options: GitOptions) => Promise<string>;
@@ -61,6 +64,8 @@ export const SSH_WITH_TIMEOUTS = "ssh -o ConnectTimeout=30 -o ServerAliveInterva
 export type HardenedGitEnvOptions = {
   /** 設定に core.sshCommand があるか。あれば GIT_SSH_COMMAND で上書きしない（主人の決めた ssh を使わせるため） */
   sshCommandConfigured?: boolean;
+  /** HTTP で何も流れないまま待つ秒数。渡さなければ HTTP_LOW_SPEED_ENV の秒数 */
+  httpLowSpeedTimeSeconds?: number;
 };
 
 export function hardenedGitEnv(env: Record<string, string | undefined>, repo?: GitRepo, overrides: readonly [string, string][] = [], options: HardenedGitEnvOptions = {}): Record<string, string> {
@@ -69,6 +74,7 @@ export function hardenedGitEnv(env: Record<string, string | undefined>, repo?: G
   return {
     ...base,
     ...HTTP_LOW_SPEED_ENV,
+    ...(options.httpLowSpeedTimeSeconds === undefined ? {} : { GIT_HTTP_LOW_SPEED_TIME: String(options.httpLowSpeedTimeSeconds) }),
     ...(ownSsh ? {} : { GIT_SSH_COMMAND: SSH_WITH_TIMEOUTS }),
     // C にする理由: "is not a working tree" などの英語のメッセージで分岐するので、主人のロケールで訳されると判定が外れるため
     LC_ALL: "C",
@@ -279,7 +285,7 @@ export function createGit(options: CreateGitOptions = {}): Git {
   const env = options.env ?? process.env;
   const maxBuffer = options.maxBuffer ?? 64 * 1024 * 1024;
   const killGraceMs = options.killGraceMs ?? KILL_GRACE_MS;
-  return async (args, { cwd, repo, timeout, signal }) => {
+  return async (args, { cwd, repo, timeout, signal, httpLowSpeedTimeSeconds }) => {
     const bounded = withSubmoduleBoundary(args);
     const label = args[subcommandIndex(args)] ?? "";
     const total = timeout ?? defaultGitTimeout(args);
@@ -298,7 +304,7 @@ export function createGit(options: CreateGitOptions = {}): Git {
     if (listed.code !== 0 && listed.code !== 1) throw gitError(`${label} の前段の config`, cwd, listed.code, listed.stderr);
     const sshCommandConfigured = listed.stdout.split("\0").includes("core.sshcommand");
     const remaining = Math.max(total - (Date.now() - started), 1);
-    const childEnv = hardenedGitEnv(env, repo, filterOverrides(listed.stdout), { sshCommandConfigured });
+    const childEnv = hardenedGitEnv(env, repo, filterOverrides(listed.stdout), { sshCommandConfigured, ...(httpLowSpeedTimeSeconds === undefined ? {} : { httpLowSpeedTimeSeconds }) });
     const result = await execGroup(hardenedGitArgs(bounded), cwd, childEnv, { timeout: remaining, shownTimeout: total, killGraceMs }, maxBuffer, `git ${label}`, signal);
     if (result.code !== 0) throw gitError(label, cwd, result.code, result.stderr);
     return result.stdout;

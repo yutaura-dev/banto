@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { deflateSync } from "node:zlib";
-import { createGit, type Git, type GitOptions } from "../../src/git";
+import { createGit, type Git, type GitOptions, GitTimeoutError } from "../../src/git";
 import { GH_TIMEOUT_MS } from "../../src/worker/pull-request";
-import { FETCH_LEFTOVER_MIN_AGE_MS, githubOriginUrl, MIRROR_FIRST_FETCH_RETRY_AFTER_MS, MIRROR_FIRST_FETCH_TIMEOUT_MS, onReviewMirror, syncReviewMirror } from "../../src/worker/review-mirror";
+import { FETCH_LEFTOVER_MIN_AGE_MS, githubOriginUrl, MIRROR_FIRST_FETCH_LOW_SPEED_TIME_S, MIRROR_FIRST_FETCH_RETRY_AFTER_MS, MIRROR_FIRST_FETCH_SLOW_FAILURE_MS, MIRROR_FIRST_FETCH_TIMEOUT_MS, onReviewMirror, syncReviewMirror } from "../../src/worker/review-mirror";
 
 const exec = promisify(execFile);
 const git = createGit();
@@ -274,12 +274,36 @@ describe("syncReviewMirror", () => {
     expect(MIRROR_FIRST_FETCH_TIMEOUT_MS).toBeLessThanOrEqual(30 * 60 * 1000);
   });
 
-  it("最初の取得が失敗した repo は、しばらく取り直さずに理由を添えてすぐ投げる", async () => {
-    let now = 1_000_000;
+  it("最初の取得だけ、流れない時間の上限を延ばす（GitHub が pack を用意するあいだに切れないように）", async () => {
+    const lowSpeed: (number | undefined)[] = [];
+    const recording: Git = (args, options: GitOptions) => {
+      if (args[0] === "fetch") lowSpeed.push(options.httpLowSpeedTimeSeconds);
+      return git(args, options);
+    };
+
+    await sync(pr(), { git: recording });
+    await sync(pr(), { git: recording });
+
+    expect(lowSpeed).toEqual([MIRROR_FIRST_FETCH_LOW_SPEED_TIME_S, undefined]);
+    expect(MIRROR_FIRST_FETCH_LOW_SPEED_TIME_S).toBe(300);
+  });
+
+  it("最初の取得がすぐに落ちたときは覚えず、次のレビューで取り直す", async () => {
     const realOrigin = origin;
     origin = join(base, "missing.git");
-    await expect(sync(pr(), { now: () => now })).rejects.toThrow();
+    await expect(sync()).rejects.toThrow();
     origin = realOrigin;
+
+    expect(await plainGit(await sync(), "rev-parse", "refs/banto/pull/7/head")).toBe(head);
+  });
+
+  it("最初の取得が期限切れで落ちた repo は、30 分は取り直さずに理由を添えてすぐ投げ、断ったことをログに出す", async () => {
+    let now = 1_000_000;
+    const timingOut: Git = async (args, options) => {
+      if (args[0] === "fetch") throw new GitTimeoutError("git fetch が期限切れになりました");
+      return git(args, options);
+    };
+    await expect(sync(pr(), { git: timingOut, now: () => now })).rejects.toThrow(GitTimeoutError);
     const fetches: string[][] = [];
     const recording: Git = (args, options) => {
       if (args[0] === "fetch") fetches.push(args);
@@ -287,12 +311,28 @@ describe("syncReviewMirror", () => {
     };
 
     now += MIRROR_FIRST_FETCH_RETRY_AFTER_MS - 1;
-    await expect(sync(pr(), { git: recording, now: () => now })).rejects.toThrow(/最初の取得.*失敗.*missing\.git/);
+    const warned = await capture("warn", async () => {
+      await expect(sync(pr(), { git: recording, now: () => now })).rejects.toThrow(/最初の取得.*失敗.*期限切れ/);
+    });
     expect(fetches).toEqual([]);
+    expect(warned).toContainEqual(["review mirror: first fetch suppressed", { mirror: join(root, "o", "r.git"), remainingMs: 1 }]);
 
     now += 1;
     expect(await plainGit(await sync(pr(), { git: recording, now: () => now }), "rev-parse", "refs/banto/pull/7/head")).toBe(head);
     expect(MIRROR_FIRST_FETCH_RETRY_AFTER_MS).toBe(30 * 60 * 1000);
+  });
+
+  it("最初の取得が長くかかってから落ちた repo も、しばらく取り直さない", async () => {
+    let now = 1_000_000;
+    const slowFailing: Git = async (args, options) => {
+      if (args[0] !== "fetch") return git(args, options);
+      now += MIRROR_FIRST_FETCH_SLOW_FAILURE_MS + 1;
+      throw new Error("remote end hung up");
+    };
+    await expect(sync(pr(), { git: slowFailing, now: () => now })).rejects.toThrow("hung up");
+
+    await expect(sync(pr(), { now: () => now })).rejects.toThrow(/最初の取得.*失敗.*hung up/);
+    expect(MIRROR_FIRST_FETCH_SLOW_FAILURE_MS).toBe(5 * 60 * 1000);
   });
 
   it("最初の取得の始まりと終わりを、かかった時間とともにログに出す", async () => {

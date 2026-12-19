@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, readdir, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { bareRepo, GitExitError, LOCAL_GIT_TIMEOUT_MS, type Git } from "../git";
+import { bareRepo, GitExitError, GitTimeoutError, LOCAL_GIT_TIMEOUT_MS, type Git } from "../git";
 import { assertPullRequestNumber, GH_TIMEOUT_MS } from "./pull-request";
 import type { PullRequestRef } from "./review";
 
@@ -14,16 +14,31 @@ const PR_URL = /^https:\/\/github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/pu
  */
 export const MIRROR_FIRST_FETCH_TIMEOUT_MS = 30 * 60 * 1000;
 
+/**
+ * 最初の取得で、HTTP で何も流れないまま待つ秒数。2 回目からは既定の 60 秒のまま。
+ * 延ばす理由: 大きなリポジトリでは GitHub が pack を用意するあいだ何も流れず、60 秒で git が自分で抜けるため。
+ * --progress で server に進み具合を流させる手を取らない理由: 進み具合は stderr に積もり、
+ * 失敗したときに GitExitError の文（番頭に届く失敗の理由）へ数十分ぶんの進み具合がそのまま入るため
+ */
+export const MIRROR_FIRST_FETCH_LOW_SPEED_TIME_S = 300;
+
 export function githubOriginUrl(owner: string, name: string): string {
   return `https://github.com/${owner}/${name}.git`;
 }
 
 /**
- * 最初の取得が失敗した repo を、取り直さずにすぐ失敗させる長さ。
+ * 最初の取得が期限切れか長くかかって失敗した repo を、取り直さずにすぐ失敗させる長さ。
  * すぐ取り直さない理由: 届かない・大きすぎる repo では、レビューを頼まれるたびに最初の取得の長い期限まで待たされ、
  * そのあいだ同じ mirror の鎖に並んだ別のレビューも止まるため
  */
 export const MIRROR_FIRST_FETCH_RETRY_AFTER_MS = 30 * 60 * 1000;
+
+/**
+ * 最初の取得の失敗を覚える、かかった時間の下限。期限切れで落ちたものは、かかった時間を問わず覚える。
+ * すぐ落ちた失敗を覚えない理由: DNS の一時的な失敗や GitHub の 5xx は数秒で落ち、すぐ取り直せば通りうるのに、
+ * 覚えると banto を立ち上げ直すまで最大 30 分その repo のレビューが止まるため
+ */
+export const MIRROR_FIRST_FETCH_SLOW_FAILURE_MS = 5 * 60 * 1000;
 
 /** originUrl と now はテストで GitHub と時計の代わりを名指すための口。signal は banto を止めるときの合図 */
 export type ReviewMirrorOptions = { originUrl?: (owner: string, name: string) => string; signal?: AbortSignal; now?: () => number };
@@ -32,7 +47,7 @@ export type ReviewMirrorOptions = { originUrl?: (owner: string, name: string) =>
 // 並べない理由: 次の sync が消す fetch の残骸を、走っている別の fetch のものと見分けられないため
 const chains = new Map<string, Promise<unknown>>();
 
-// 最初の取得が失敗した mirror と、その時刻と理由。banto を立ち上げ直せば忘れてよい（立ち上げ直しは取り直してよい合図とみなす）
+// 最初の取得が期限切れか長くかかって失敗した mirror と、その時刻と理由。banto を立ち上げ直せば忘れてよい（立ち上げ直しは取り直してよい合図とみなす）
 const failedFirstFetches = new Map<string, { at: number; reason: string }>();
 
 /**
@@ -102,22 +117,24 @@ async function sync(root: string, mirror: string, url: string, pr: PullRequestRe
   const timeout = first ? MIRROR_FIRST_FETCH_TIMEOUT_MS : GH_TIMEOUT_MS;
   if (first) console.log("review mirror: first fetch", { mirror, timeoutMs: timeout });
   const ref = `refs/banto/pull/${pr.number}/head`;
-  const fetchStartedAt = Date.now();
+  const fetchStartedAt = now();
   try {
     // refs/pull/<n>/head を取る理由: PR の head のブランチの名前を、手代や gh の出力から引かずに済むため
     // gc と maintenance を走らせない理由: 切り離して動く gc は鎖の外で pack を書き、次の sync の残骸の片付けと重なるため
-    await git(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-gc", "--no-auto-maintenance", "origin", `+refs/pull/${pr.number}/head:${ref}`], { ...local, timeout });
+    await git(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-gc", "--no-auto-maintenance", "origin", `+refs/pull/${pr.number}/head:${ref}`], { ...local, timeout, ...(first ? { httpLowSpeedTimeSeconds: MIRROR_FIRST_FETCH_LOW_SPEED_TIME_S } : {}) });
   } catch (error) {
     // 止める合図で切れたものは覚えない理由: repo の側の問題ではなく、立ち上げ直したあとすぐ取り直してよいため
     if (first && !signal?.aborted) {
+      const elapsedMs = now() - fetchStartedAt;
       const reason = error instanceof Error ? error.message : String(error);
-      failedFirstFetches.set(mirror, { at: now(), reason });
-      console.warn("review mirror: first fetch failed", { mirror, elapsedMs: Date.now() - fetchStartedAt, reason });
+      const remembered = error instanceof GitTimeoutError || elapsedMs > MIRROR_FIRST_FETCH_SLOW_FAILURE_MS;
+      if (remembered) failedFirstFetches.set(mirror, { at: now(), reason });
+      console.warn("review mirror: first fetch failed", { mirror, elapsedMs, remembered, reason });
     }
     throw error;
   }
   failedFirstFetches.delete(mirror);
-  if (first) console.log("review mirror: first fetch done", { mirror, elapsedMs: Date.now() - fetchStartedAt });
+  if (first) console.log("review mirror: first fetch done", { mirror, elapsedMs: now() - fetchStartedAt });
   const fetched = (await git(["rev-parse", "--verify", `${ref}^{commit}`], local)).trim();
   if (fetched !== pr.headSha) throw new Error(`GitHub から取った PR の head（${fetched}）が、確かめた head（${pr.headSha}）と違います`);
   await logMirrorSize(mirror, git, local);
@@ -132,9 +149,11 @@ function throwIfFirstFetchFailedRecently(mirror: string, now: number): void {
     failedFirstFetches.delete(mirror);
     return;
   }
+  const remainingMs = MIRROR_FIRST_FETCH_RETRY_AFTER_MS - elapsed;
+  console.warn("review mirror: first fetch suppressed", { mirror, remainingMs });
   const minutes = (ms: number) => Math.ceil(ms / 60_000);
   throw new Error(
-    `この repo の最初の取得が ${minutes(elapsed)} 分前に失敗したので、あと ${minutes(MIRROR_FIRST_FETCH_RETRY_AFTER_MS - elapsed)} 分は取り直しません。失敗の理由: ${failed.reason}`,
+    `この repo の最初の取得が ${minutes(elapsed)} 分前に失敗したので、あと ${minutes(remainingMs)} 分は取り直しません。失敗の理由: ${failed.reason}`,
   );
 }
 

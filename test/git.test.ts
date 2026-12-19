@@ -347,11 +347,11 @@ describe("createGit が git に渡す環境", () => {
     await mkdir(fakeBin);
   });
 
-  async function envSeenByGit(env: Record<string, string | undefined>, configured = ""): Promise<Record<string, string>> {
+  async function envSeenByGit(env: Record<string, string | undefined>, configured = "", options: Partial<GitOptions> = {}): Promise<Record<string, string>> {
     // 前段（設定の名前を拾う）には configured を返し、本体では受け取った環境を出す git
     await writeFile(join(fakeBin, "git"), `#!/bin/sh\ncase "$*" in *--get-regexp*) printf '${configured}'; exit 0;; esac\nenv -0\n`);
     await chmod(join(fakeBin, "git"), 0o755);
-    const output = await createGit({ env: { ...env, PATH: `${fakeBin}:${process.env.PATH ?? ""}` } })(["fetch", "origin"], { cwd: base });
+    const output = await createGit({ env: { ...env, PATH: `${fakeBin}:${process.env.PATH ?? ""}` } })(["fetch", "origin"], { ...options, cwd: base });
     return Object.fromEntries(output.split("\0").filter((line) => line.includes("=")).map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
   }
 
@@ -369,6 +369,13 @@ describe("createGit が git に渡す環境", () => {
     expect(seen.GIT_SSH_COMMAND).toContain("ConnectTimeout=");
     expect(seen.GIT_SSH_COMMAND).toContain("ServerAliveInterval=");
     expect(seen.GIT_SSH_COMMAND).toContain("ServerAliveCountMax=");
+  });
+
+  it("流れない時間の上限を呼び出しごとに延ばせる", async () => {
+    const seen = await envSeenByGit({}, "", { httpLowSpeedTimeSeconds: 300 });
+
+    expect(seen.GIT_HTTP_LOW_SPEED_LIMIT).toBe("1");
+    expect(seen.GIT_HTTP_LOW_SPEED_TIME).toBe("300");
   });
 
   it("主人が ssh のコマンドを決めていれば、上書きしない", async () => {
