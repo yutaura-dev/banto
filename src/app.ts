@@ -59,8 +59,6 @@ import { WorkspacePreparer } from "./worker/workspace";
 import { WorktreeSweeper, type SweepResult } from "./worker/worktree-sweeper";
 import { installProcessGuards } from "./process-guard";
 
-// 承認待ちの手代は同時実行の枠を使い続けるので、主人が離れている間に枠が埋まりきらない長さにする
-const APPROVAL_TIMEOUT_MS = 60 * 60 * 1000;
 const MAIN_RESTART_DELAY_MS = 5_000;
 const DEPLOY_RESULT_POLL_MS = 5_000;
 const NIXOS_SWITCH_POLL_MS = 5_000;
@@ -147,7 +145,7 @@ const conversation = new ChatConversation((threadId) => threadAs(workerPersona, 
 
 async function askOwner(where: ChatConversation, threadId: string, request: ApprovalRequest, signal: AbortSignal): Promise<ApprovalOutcome> {
   const card = await where.postApprovalRequest(threadId, request);
-  const outcome = await approvals.wait(request.id, { timeoutMs: APPROVAL_TIMEOUT_MS, signal });
+  const outcome = await approvals.wait(request.id, { timeoutMs: config.approvalTimeoutMs, signal });
   await card.settle(outcome);
   return outcome;
 }
@@ -225,7 +223,7 @@ const router = new WorkerRouter({
   conversation,
   queue: workQueue,
   approvals,
-  approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
+  approvalTimeoutMs: config.approvalTimeoutMs,
   observer: delegatedWorkers.observer,
   questions: delegatedWorkers.questions,
   runs: workerRuns,

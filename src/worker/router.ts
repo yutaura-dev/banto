@@ -145,7 +145,7 @@ export class WorkerRouter {
   /** 新しい仕事を断り始め、動いている手代がすべて終わったら解決する。 */
   shutdown(): Promise<void> {
     this.stopping = true;
-    return this.deps.queue.idle();
+    return this.deps.queue.drain();
   }
 
   /** 番頭の依頼で、記録の投稿をしたスレッドに手代を始める。会話の場の投稿を経由しない（ADR-0007）。 */
@@ -261,9 +261,15 @@ export class WorkerRouter {
           await reply.finish();
           // スレッドにも残す理由: 主人がスレッドを見て、番頭が何を答えたかを確かめ、割り込めるようにするため（ADR-0007）
           await this.note(reply, questionNote(request));
-          const settled = await outcome;
+          // 決着をスレッドに残してから枠を取り直す理由: 枠の空きを待つあいだも、主人がスレッドで決着を確かめられるようにするため
+          const settled = await this.deps.queue.releaseWhile(
+            threadId,
+            outcome.then(async (settled) => {
+              await this.note(reply, questionOutcomeNote(settled));
+              return settled;
+            }),
+          );
           if (settled.kind === "cancelled") cutByRestart = true;
-          await this.note(reply, questionOutcomeNote(settled));
           return settled;
         },
       })
@@ -288,10 +294,15 @@ export class WorkerRouter {
     const waiting = this.deps.approvals.wait(request.id, { timeoutMs: this.deps.approvalTimeoutMs, signal });
     // カードを出してから知らせる理由: 番頭が主人に、スレッドではなく押すべきカードそのもののリンクを渡せるようにするため
     this.deps.observer?.awaitingApproval(threadId, request, await card.url());
-    const outcome = await waiting;
     // 判断をカードに残す理由: 押せるボタンが残ると二重の操作を招き、誰がどう判断したかの記録も残らないため。
-    await card.settle(outcome);
-    return outcome;
+    // 枠を取り直す前に残すのは、枠の空きを待つあいだにボタンが押せるまま残らないようにするため
+    return this.deps.queue.releaseWhile(
+      threadId,
+      waiting.then(async (outcome) => {
+        await card.settle(outcome);
+        return outcome;
+      }),
+    );
   }
 }
 

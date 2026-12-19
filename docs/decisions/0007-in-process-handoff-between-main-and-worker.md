@@ -1,6 +1,6 @@
 # ADR-0007: 番頭と手代の受け渡しはプロセスの中で行い、会話の場には記録として残す
 
-- **Status**: Accepted（相談の扱いの細部を、末尾の「補足」に追記）
+- **Status**: Accepted（相談の扱いの細部を、末尾の「補足」に追記。相談の期限は [ADR-0027](0027-longer-approval-timeout-and-release-slot-while-waiting.md) で 24 時間に変え、env で変えられるようにした）
 - **Date**: 2026-12-19
 - **Deciders**: 作者
 
@@ -63,7 +63,7 @@ Decision の「手代 → 番頭（相談）」を実装したときに決めた
 
 ### 答えが得られないとき
 
-- 期限は承認と同じ 60 分。期限が切れた（`expired`）ときと、手代が中断された（`aborted`）ときは、番頭のセッションに `<worker-question-closed thread_id="…" question_id="…" reason="expired|aborted" />` を押し込む。番頭が主人に問い合わせている途中なら、答えてももう届かないことを番頭が知り、主人を待たせ続けないようにするため
+- 期限は承認と同じ 60 分（ADR-0027 で、承認とそろえたまま 24 時間・`BANTO_APPROVAL_TIMEOUT_MINUTES` に変更）。期限が切れた（`expired`）ときと、手代が中断された（`aborted`）ときは、番頭のセッションに `<worker-question-closed thread_id="…" question_id="…" reason="expired|aborted" />` を押し込む。番頭が主人に問い合わせている途中なら、答えてももう届かないことを番頭が知り、主人を待たせ続けないようにするため
 - banto を止めるときは、待っている相談をすべて取り消し（`cancelled`）、止まるまでに届いた相談も取り消す。番頭のセッションも同時に止まるので、番頭には知らせない
 - どの場合も手代には `AskUserQuestion` を拒んだ形で理由を返す。期限切れなら、質問せずに進められる範囲で進め、残りを最後の報告に書くよう伝える
 

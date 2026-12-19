@@ -26,6 +26,7 @@ describe("loadWorkerConfig", () => {
       reposRoot: "/home/someone/work/github.com",
       allowedOrgs: new Set(["some-org"]),
       maxConcurrency: 3,
+      approvalTimeoutMs: 24 * 60 * 60 * 1000,
       worktreeIdleMs: 3 * 24 * 60 * 60 * 1000,
       sessionStorePath: "/home/someone/.local/state/banto/worker-sessions.json",
       worktreesRoot: "/home/someone/.local/state/banto/worktrees",
@@ -84,6 +85,21 @@ describe("loadWorkerConfig", () => {
   it("同時に動く手代の数が正の整数でなければエラーにする", () => {
     expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_MAX_CONCURRENCY: "0" })).toThrow(/BANTO_WORKER_MAX_CONCURRENCY/);
     expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_WORKER_MAX_CONCURRENCY: "abc" })).toThrow(/BANTO_WORKER_MAX_CONCURRENCY/);
+  });
+
+  it("承認と相談の期限を分で変えられる", () => {
+    expect(loadWorkerConfig({ ...REQUIRED, BANTO_APPROVAL_TIMEOUT_MINUTES: "90" }).approvalTimeoutMs).toBe(90 * 60 * 1000);
+  });
+
+  it("承認と相談の期限が正の整数でなければエラーにする", () => {
+    for (const value of ["0", "-1", "1.5", "abc"]) {
+      expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_APPROVAL_TIMEOUT_MINUTES: value })).toThrow(/BANTO_APPROVAL_TIMEOUT_MINUTES/);
+    }
+  });
+
+  it("承認と相談の期限は、タイマーで待てる長さ（約 24.8 日）までにする", () => {
+    expect(loadWorkerConfig({ ...REQUIRED, BANTO_APPROVAL_TIMEOUT_MINUTES: "35791" }).approvalTimeoutMs).toBe(35791 * 60 * 1000);
+    expect(() => loadWorkerConfig({ ...REQUIRED, BANTO_APPROVAL_TIMEOUT_MINUTES: "35792" })).toThrow(/BANTO_APPROVAL_TIMEOUT_MINUTES/);
   });
 
   it("worktree を片付けるまでの、動きの無い日数を変えられる", () => {

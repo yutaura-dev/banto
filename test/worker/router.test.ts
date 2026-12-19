@@ -27,6 +27,7 @@ function setup(
   behavior: Behavior = async () => ({ ok: true, result: "" }),
   approvalTimeoutMs = 1_000,
   questionDesk: (call: QuestionDeskCall) => Promise<QuestionOutcome> | undefined = () => undefined,
+  queue = new WorkQueue(3),
 ) {
   const questionCalls: QuestionDeskCall[] = [];
   const sessions = new Map<string, WorkerSession>();
@@ -84,7 +85,7 @@ function setup(
         return { url: async () => `https://example.invalid/card-${cards.length}`, settle: async (outcome) => void (card.settled = outcome) };
       },
     },
-    queue: new WorkQueue(3),
+    queue,
     approvals,
     approvalTimeoutMs,
     observer: {
@@ -613,6 +614,162 @@ describe("WorkerRouter", () => {
 
       expect(stopped).toBe(true);
     });
+  });
+});
+
+describe("WorkerRouter の承認・相談待ちと同時に動ける数", () => {
+  const sleep = () => new Promise((resolve) => setTimeout(resolve, 1));
+
+  function firstRunOnly(fn: (hooks: RunHooks) => Promise<unknown>): Behavior {
+    let calls = 0;
+    return async (hooks) => {
+      calls++;
+      if (calls === 1) await fn(hooks);
+      return { ok: true, result: "" };
+    };
+  }
+
+  it("主人の承認を待つあいだは枠を返し、ほかのスレッドの手代が動ける", async () => {
+    const queue = new WorkQueue(1);
+    const { router, runs, approvals } = setup(firstRunOnly((hooks) => ask(hooks)), 1_000, undefined, queue);
+
+    const waiting = router.handle(message({ threadId: "thread-1" }));
+    await sleep();
+    await router.handle(message({ threadId: "thread-2" }));
+
+    expect(runs).toHaveLength(2);
+    expect(queue.slotsInUse).toBe(0);
+    await decideWhenAsked(approvals, "a-1", OWNER, "allow");
+    await waiting;
+    expect(queue.slotsInUse).toBe(0);
+  });
+
+  it("番頭への相談を待つあいだも枠を返す", async () => {
+    const queue = new WorkQueue(1);
+    let answer: (outcome: QuestionOutcome) => void = () => {};
+    const request: QuestionRequest = { id: "q-1", questions: [{ question: "どちら？", header: "Which", options: [], multiSelect: false }] };
+    const { router, runs } = setup(
+      firstRunOnly((hooks) => hooks.askQuestion(request, new AbortController().signal)),
+      1_000,
+      () => new Promise((resolve) => (answer = resolve)),
+      queue,
+    );
+
+    const accepted = router.delegate("thread-9", { org: "some-org", repo: "some-repo" }, "調べて");
+    await sleep();
+    await router.handle(message({ threadId: "thread-2" }));
+
+    expect(runs).toHaveLength(2);
+    expect(queue.slotsInUse).toBe(0);
+    answer({ kind: "answered", answers: { "どちら？": "A" } });
+    if (accepted.ok) await accepted.done;
+    expect(queue.slotsInUse).toBe(0);
+  });
+
+  it("主人が判断したら、枠の空きを待つ前に承認のカードへ結果を残す", async () => {
+    const queue = new WorkQueue(1);
+    let finishSecond: () => void = () => {};
+    let calls = 0;
+    const { router, cards, approvals } = setup(
+      async (hooks) => {
+        calls++;
+        if (calls === 1) await ask(hooks);
+        else await new Promise<void>((resolve) => (finishSecond = resolve));
+        return { ok: true, result: "" };
+      },
+      1_000,
+      undefined,
+      queue,
+    );
+
+    const first = router.handle(message({ threadId: "thread-1" }));
+    await sleep();
+    const second = router.handle(message({ threadId: "thread-2" }));
+    await sleep();
+    await decideWhenAsked(approvals, "a-1", OWNER, "allow");
+    await sleep();
+
+    expect(cards[0]?.settled).toEqual({ kind: "allow", by: OWNER });
+    expect(queue.slotsInUse).toBe(1);
+    finishSecond();
+    await Promise.all([first, second]);
+    expect(queue.slotsInUse).toBe(0);
+  });
+
+  it("答えが出て枠の空きを待っているあいだに止め始めたら、空きを待たずに続けて終わる", async () => {
+    const queue = new WorkQueue(1);
+    let finishSecond: () => void = () => {};
+    let firstDone = false;
+    let calls = 0;
+    const { router, approvals } = setup(
+      async (hooks) => {
+        calls++;
+        if (calls === 1) {
+          await ask(hooks);
+          firstDone = true;
+        } else await new Promise<void>((resolve) => (finishSecond = resolve));
+        return { ok: true, result: "" };
+      },
+      1_000,
+      undefined,
+      queue,
+    );
+
+    const first = router.handle(message({ threadId: "thread-1" }));
+    await sleep();
+    const second = router.handle(message({ threadId: "thread-2" }));
+    await sleep();
+    await decideWhenAsked(approvals, "a-1", OWNER, "allow");
+    await sleep();
+    expect(firstDone).toBe(false);
+
+    const stopping = router.shutdown();
+    await first;
+    expect(firstDone).toBe(true);
+    finishSecond();
+    await Promise.all([second, stopping]);
+    expect(queue.slotsInUse).toBe(0);
+  });
+
+  it("承認を待っているあいだに止め始めて取り消されても、枠の数は合う", async () => {
+    const queue = new WorkQueue(1);
+    const { router, approvals } = setup(firstRunOnly((hooks) => ask(hooks)), 1_000, undefined, queue);
+
+    const first = router.handle(message({ threadId: "thread-1" }));
+    await sleep();
+    const stopping = router.shutdown();
+    approvals.cancelAll();
+    await Promise.all([first, stopping]);
+
+    expect(queue.slotsInUse).toBe(0);
+  });
+
+  it("承認の期限が切れても、枠の数は合う", async () => {
+    const queue = new WorkQueue(1);
+    const { router } = setup(firstRunOnly((hooks) => ask(hooks)), 5, undefined, queue);
+
+    await router.handle(message({ threadId: "thread-1" }));
+
+    expect(queue.slotsInUse).toBe(0);
+  });
+
+  it("承認を待っているあいだに手代が中断されても、枠の数は合う", async () => {
+    const queue = new WorkQueue(1);
+    const controller = new AbortController();
+    const { router } = setup(
+      firstRunOnly(async (hooks) => {
+        const pending = hooks.askApproval({ id: "a-1", toolName: "Write", input: {} }, controller.signal);
+        controller.abort();
+        await pending;
+      }),
+      1_000,
+      undefined,
+      queue,
+    );
+
+    await router.handle(message({ threadId: "thread-1" }));
+
+    expect(queue.slotsInUse).toBe(0);
   });
 });
 

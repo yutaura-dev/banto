@@ -13,6 +13,8 @@ export type WorkerConfig = {
   reposRoot: string;
   allowedOrgs: ReadonlySet<string>;
   maxConcurrency: number;
+  /** 主人の承認（番頭と手代のカード）と、手代から番頭への相談を待つ長さ（ADR-0027） */
+  approvalTimeoutMs: number;
   /** 手代が最後に動いてから、worktree を片付けるまでの長さ（ADR-0015） */
   worktreeIdleMs: number;
   sessionStorePath: string;
@@ -55,6 +57,11 @@ const REQUIRED_KEYS = [
 ] as const;
 
 const DEFAULT_MAX_CONCURRENCY = 3;
+// 24 時間: 主人が寝ている間や出かけている間に出たカードにも、次の日のうちに答えられる長さ（ADR-0027）
+const DEFAULT_APPROVAL_TIMEOUT_MINUTES = 24 * 60;
+const MINUTE_MS = 60 * 1000;
+// setTimeout が待てる上限（2^31 - 1 ミリ秒、約 24.8 日）。超えるとすぐに発火し、待たずに期限切れになるため断る
+const MAX_TIMER_MS = 2 ** 31 - 1;
 // 3 日: PR のレビューが返るまでの数日は残したいが、片付けても作り直して続けられるので長くは要らない
 const DEFAULT_WORKTREE_IDLE_DAYS = 3;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -79,6 +86,7 @@ export function loadWorkerConfig(env: Env): WorkerConfig {
     reposRoot: required("BANTO_WORKER_REPOS_ROOT"),
     allowedOrgs: parseAllowedOrgs(required("BANTO_WORKER_ALLOWED_ORGS")),
     maxConcurrency: parseMaxConcurrency(env.BANTO_WORKER_MAX_CONCURRENCY),
+    approvalTimeoutMs: parseApprovalTimeoutMinutes(env.BANTO_APPROVAL_TIMEOUT_MINUTES) * MINUTE_MS,
     worktreeIdleMs: parseWorktreeIdleDays(env.BANTO_WORKER_WORKTREE_IDLE_DAYS) * DAY_MS,
     sessionStorePath: join(stateDir(env), "worker-sessions.json"),
     worktreesRoot: join(stateDir(env), "worktrees"),
@@ -143,6 +151,15 @@ function parseMaxConcurrency(value: string | undefined): number {
   if (!value) return DEFAULT_MAX_CONCURRENCY;
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed < 1) throw new Error(`BANTO_WORKER_MAX_CONCURRENCY must be a positive integer: ${value}`);
+  return parsed;
+}
+
+function parseApprovalTimeoutMinutes(value: string | undefined): number {
+  if (!value) return DEFAULT_APPROVAL_TIMEOUT_MINUTES;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1) throw new Error(`BANTO_APPROVAL_TIMEOUT_MINUTES must be a positive integer: ${value}`);
+  const max = Math.floor(MAX_TIMER_MS / MINUTE_MS);
+  if (parsed > max) throw new Error(`BANTO_APPROVAL_TIMEOUT_MINUTES must be at most ${max}: ${value}`);
   return parsed;
 }
 

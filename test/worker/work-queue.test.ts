@@ -116,4 +116,232 @@ describe("WorkQueue", () => {
     expect(queue.isBusy("thread-1")).toBe(false);
     expect(queue.isBusy("thread-2")).toBe(false);
   });
+
+  describe("待つあいだ枠を返す（releaseWhile）", () => {
+    it("承認を待つあいだは枠を返し、別のスレッドの仕事が先に動ける", async () => {
+      const queue = new WorkQueue(1);
+      const answer = deferred();
+      const started: string[] = [];
+
+      const a = queue.run("thread-1", async () => {
+        started.push("a");
+        await queue.releaseWhile("thread-1", answer.promise);
+        started.push("a-continued");
+      });
+      const b = queue.run("thread-2", async () => { started.push("b"); });
+      await b;
+
+      expect(started).toEqual(["a", "b"]);
+      expect(queue.slotsInUse).toBe(0);
+      answer.resolve();
+      await a;
+      expect(started).toEqual(["a", "b", "a-continued"]);
+      expect(queue.slotsInUse).toBe(0);
+    });
+
+    it("答えが出ても枠が空いていなければ、空くまで続きを待つ", async () => {
+      const queue = new WorkQueue(1);
+      const answer = deferred();
+      const blockB = deferred();
+      const started: string[] = [];
+
+      const a = queue.run("thread-1", async () => {
+        await queue.releaseWhile("thread-1", answer.promise);
+        started.push("a-continued");
+      });
+      await tick();
+      const b = queue.run("thread-2", async () => { started.push("b"); await blockB.promise; });
+      await tick();
+      answer.resolve();
+      await tick();
+
+      expect(started).toEqual(["b"]);
+      expect(queue.slotsInUse).toBe(1);
+      blockB.resolve();
+      await Promise.all([a, b]);
+      expect(started).toEqual(["b", "a-continued"]);
+      expect(queue.slotsInUse).toBe(0);
+    });
+
+    it("答えを待っていた仕事は、新しく枠を待つ仕事より先に枠を取り直す", async () => {
+      const queue = new WorkQueue(1);
+      const answer = deferred();
+      const blockB = deferred();
+      const started: string[] = [];
+
+      const a = queue.run("thread-1", async () => {
+        await queue.releaseWhile("thread-1", answer.promise);
+        started.push("a-continued");
+      });
+      await tick();
+      const b = queue.run("thread-2", async () => { started.push("b"); await blockB.promise; });
+      const c = queue.run("thread-3", async () => { started.push("c"); });
+      await tick();
+      answer.resolve();
+      await tick();
+      blockB.resolve();
+      await Promise.all([a, b, c]);
+
+      expect(started).toEqual(["b", "a-continued", "c"]);
+    });
+
+    it("待っているあいだも、同じスレッドの次の仕事は始めない", async () => {
+      const queue = new WorkQueue(3);
+      const answer = deferred();
+      const started: string[] = [];
+
+      const a = queue.run("thread-1", async () => {
+        await queue.releaseWhile("thread-1", answer.promise);
+        started.push("a-continued");
+      });
+      const b = queue.run("thread-1", async () => { started.push("b"); });
+      await tick();
+
+      expect(started).toEqual([]);
+      expect(queue.isBusy("thread-1")).toBe(true);
+      answer.resolve();
+      await Promise.all([a, b]);
+      expect(started).toEqual(["a-continued", "b"]);
+    });
+
+    it("待ちが失敗で終わっても、枠を取り直してから失敗を返す", async () => {
+      const queue = new WorkQueue(1);
+      const inUse: number[] = [];
+
+      const a = queue.run("thread-1", async () => {
+        await queue.releaseWhile("thread-1", Promise.reject(new Error("aborted"))).catch(() => {});
+        inUse.push(queue.slotsInUse);
+      });
+      await a;
+
+      expect(inUse).toEqual([1]);
+      expect(queue.slotsInUse).toBe(0);
+    });
+
+    it("同じ仕事の中で 2 つの待ちが重なっても、枠は一度だけ返して一度だけ取り直す", async () => {
+      const queue = new WorkQueue(1);
+      const first = deferred();
+      const second = deferred();
+      const inUse: number[] = [];
+
+      const a = queue.run("thread-1", async () => {
+        const one = queue.releaseWhile("thread-1", first.promise);
+        const two = queue.releaseWhile("thread-1", second.promise);
+        await tick();
+        inUse.push(queue.slotsInUse);
+        first.resolve();
+        await one;
+        second.resolve();
+        await two;
+        inUse.push(queue.slotsInUse);
+      });
+      await a;
+
+      expect(inUse).toEqual([0, 1]);
+      expect(queue.slotsInUse).toBe(0);
+    });
+
+    it("待ちが終わる前に仕事が終わっても、枠を二重に返さず、あとで取り直したままにもしない", async () => {
+      const queue = new WorkQueue(1);
+      const answer = deferred();
+      let waiting: Promise<void> | undefined;
+
+      await queue.run("thread-1", async () => {
+        waiting = queue.releaseWhile("thread-1", answer.promise);
+      });
+      expect(queue.slotsInUse).toBe(0);
+      answer.resolve();
+      await waiting;
+      await tick();
+
+      expect(queue.slotsInUse).toBe(0);
+      const started: string[] = [];
+      await Promise.all(["2", "3"].map((id) => queue.run(`thread-${id}`, async () => void started.push(id))));
+      expect(started).toEqual(["2", "3"]);
+    });
+
+    it("仕事の外から呼ばれたら、枠には触れずに待ちだけを返す", async () => {
+      const queue = new WorkQueue(1);
+
+      expect(await queue.releaseWhile("thread-1", Promise.resolve("ok"))).toBe("ok");
+      expect(queue.slotsInUse).toBe(0);
+    });
+
+    it("止め始めたあとは、答えの出た仕事は枠の空きを待たずに続けて終われる", async () => {
+      const queue = new WorkQueue(1);
+      const answer = deferred();
+      const blockB = deferred();
+      const started: string[] = [];
+
+      const a = queue.run("thread-1", async () => {
+        await queue.releaseWhile("thread-1", answer.promise);
+        started.push("a-continued");
+      });
+      await tick();
+      const b = queue.run("thread-2", async () => { await blockB.promise; });
+      await tick();
+      const drained = queue.drain();
+      answer.resolve();
+      await a;
+
+      expect(started).toEqual(["a-continued"]);
+      blockB.resolve();
+      await drained;
+      expect(queue.slotsInUse).toBe(0);
+    });
+
+    it("枠の空きを待っているあいだに止め始めたら、待たずに続ける", async () => {
+      const queue = new WorkQueue(1);
+      const answer = deferred();
+      const blockB = deferred();
+      const started: string[] = [];
+
+      const a = queue.run("thread-1", async () => {
+        await queue.releaseWhile("thread-1", answer.promise);
+        started.push("a-continued");
+      });
+      await tick();
+      const b = queue.run("thread-2", async () => { await blockB.promise; });
+      await tick();
+      answer.resolve();
+      await tick();
+      expect(started).toEqual([]);
+
+      const drained = queue.drain();
+      await a;
+      expect(started).toEqual(["a-continued"]);
+      blockB.resolve();
+      await Promise.all([b, drained]);
+      expect(queue.slotsInUse).toBe(0);
+    });
+
+    it("止めるときに上限を超えて続けた分があっても、新しい仕事は上限を守って始める", async () => {
+      const queue = new WorkQueue(1);
+      const answer = deferred();
+      const blockA = deferred();
+      const blockB = deferred();
+      const started: string[] = [];
+
+      const a = queue.run("thread-1", async () => {
+        await queue.releaseWhile("thread-1", answer.promise);
+        await blockA.promise;
+      });
+      await tick();
+      const b = queue.run("thread-2", async () => { await blockB.promise; });
+      const c = queue.run("thread-3", async () => { started.push("c"); });
+      await tick();
+      void queue.drain();
+      answer.resolve();
+      await tick();
+      expect(queue.slotsInUse).toBe(2);
+
+      blockA.resolve();
+      await a;
+      expect(started).toEqual([]);
+      blockB.resolve();
+      await Promise.all([b, c]);
+      expect(started).toEqual(["c"]);
+      expect(queue.slotsInUse).toBe(0);
+    });
+  });
 });

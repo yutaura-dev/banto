@@ -1,6 +1,6 @@
 > **Stability**: 🌊 living
 > **最終更新**: 2026-12-19
-> **直近の変更 ADR**: [ADR-0025](decisions/0025-webapp-review-before-showing-pr.md)
+> **直近の変更 ADR**: [ADR-0027](decisions/0027-longer-approval-timeout-and-release-slot-while-waiting.md)
 
 # Architecture — banto
 
@@ -81,6 +81,7 @@
 - [ADR-0023: 番頭が作業ディレクトリの下の images/ に図を書き、Slack に画像として上げられるようにする](decisions/0023-main-posts-images.md)
 - [ADR-0024: Bash が sandbox の中で動くとき、手代の Bash の可否をパスの読み解きではなく分類器に任せる](decisions/0024-worker-bash-to-classifier-when-sandboxed.md)
 - [ADR-0025: 手代の PR は、主人に見せる前とマージする前に必ず webapp-review を通す](decisions/0025-webapp-review-before-showing-pr.md)
+- [ADR-0027: 承認と相談の期限を 24 時間にし、待つあいだは手代の同時実行の枠を返す](decisions/0027-longer-approval-timeout-and-release-slot-while-waiting.md)
 
 ## 外部依存
 
@@ -103,7 +104,8 @@
   - Bash は、`BANTO_BASH_SANDBOX=on` のときだけ Claude Code の sandbox（bubblewrap）で動く。既定は off で、そのあいだは `cat` や `head` のように Claude Code が読み解ける形だけが deny ルールで止まり、`python3` や `grep -r` で `.env*.local` を読むこと、worktree の外を読み書きすることは、分類器と役割の文に頼る（ADR-0019）
   - sandbox は番頭と手代で別々の設定を Agent SDK の `settings.sandbox` で渡す（`src/worker/bash-sandbox.ts`。ADR-0021）。手代の Bash は worktree（と元の checkout の `.git`、bun のキャッシュ、一時の場所）にだけ書け、ホームの下では作業場所・worktree・skill と plugin・git と gh の設定などだけを読める。番頭の Bash は作業ディレクトリ（画像の置き場を含む）と checkout の `.git` などにだけ書け、読み込みは広いまま。どちらも `.env*.local` の実際のパス（とよく作られる名前）と、番頭は `~/.config/banto` を読めない。ネットワークは許可ドメイン（GitHub と npm のレジストリ。env で足せる）の外を、auto の分類器がコマンドごとに審査する
 - **可用性**: 常駐プロセスは落ちても自動で再起動する（`Restart=always`）。止めるときは動いている手代を最大 10 分待つ（`SHUTDOWN_GRACE_MS`。unit の `TimeoutStopSec` はそれより長い 15 分）。再起動しても、スレッドとセッションの対応は失わない
-- **コスト**: 同時に動く手代の数に上限を設ける（`BANTO_WORKER_MAX_CONCURRENCY`。既定 3）
+- **コスト**: 同時に動く手代の数に上限を設ける（`BANTO_WORKER_MAX_CONCURRENCY`。既定 3）。承認や相談を待っている手代は枠を返し、答えが出たら枠の空きを待って続ける（ADR-0027）
+- **承認と相談の期限**: 番頭と手代のカード、手代からの相談は、`BANTO_APPROVAL_TIMEOUT_MINUTES`（既定 1440 分 = 24 時間）で期限が切れる（ADR-0027）
 
 ## テスト戦略
 
