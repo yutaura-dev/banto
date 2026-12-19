@@ -33,7 +33,9 @@ import { mainImagesDir, sweepOldImages } from "./main/images";
 import { mainInstructions } from "./main/instructions";
 import { workerInstructions } from "./worker/instructions";
 import { loadAgentDefinitions } from "./agent-definition";
-import { bantoAllowedTools, chiefBantoTools, developerBantoTools } from "./banto-tools";
+import { BANTO_TOOL_LIMITS, bantoAllowedTools, chiefBantoTools, developerBantoTools, keepTools } from "./banto-tools";
+import { AppliedDefinitionStore, DEFINITION_BASELINE, DefinitionGate, definitionSource } from "./agent-definition-gate";
+import { slackChannelLookup, type ChannelsClient } from "./adapters/slack/channels";
 import type { MainMessage } from "./main/message";
 import { MainSession, type MainQuery } from "./main/session";
 import { MainStatus } from "./main/status";
@@ -216,9 +218,48 @@ const reviewPersona = createPersonaReviewer({
   ...(config.claudeExecutable === undefined ? {} : { claudeExecutable: config.claudeExecutable }),
 });
 // 役割の文と既定の人格は、リポジトリの agents/<id>/ の定義から組み立てる（ADR-0037 の段 1）。
-// 道具の並びは、主人のカードで確かめる段 2 までコードが決め、定義の欄からは効かせない。
 // 壊れていれば投げて起動を止める（理由は loadAgentDefinitions）
 const agentDefinitions = await loadAgentDefinitions();
+// 権限の欄は、基盤が守る線で検査し、最後に効いた定義と比べて効かせる（ADR-0037 の段 2）。
+// 狭める変更はここで効かせ、広げる変更は Slack につながってから主人のカードに出し、許されるまで前の値のまま動く。
+// 名前とアイコンは、このカードではなく人格ファイルと同じ persona-seen.json のカードで尋ねる（PersonaFiles の identity）
+const definitionGate = await DefinitionGate.open({
+  definitions: agentDefinitions,
+  reload: async (id) => (await loadAgentDefinitions())[id],
+  baseline: DEFINITION_BASELINE,
+  toolLimits: BANTO_TOOL_LIMITS,
+  allowedOrgs: config.allowedOrgs,
+  // 管理用の app だけのチャンネルは、app を分ける段 6 までは無い。今は承認のカードもチーフの #main に出るので、ここで #main を断ると今の二人の定義が組めない
+  managementChannelIds: new Set(),
+  resolveChannels: async () => {
+    await slackConnected;
+    // 型の代入でなく包む理由: WebClient の引数の型は banto が使う形より広く、そのままでは代入できないため
+    const client = slack.client as unknown as { conversations: { list(args: Record<string, unknown>): ReturnType<ChannelsClient["conversations"]["list"]> } };
+    return slackChannelLookup({ conversations: { list: (args) => client.conversations.list({ ...args, token: config.slack.botToken }) } });
+  },
+  store: new AppliedDefinitionStore(join(dirname(config.sessionStorePath), "agent-definitions-applied.json"), (message, fields) => console.warn(message, fields)),
+  // リリースから動くときはディレクトリの名前で決まり、git は呼ばない。git を呼ぶのは手元の checkout から動かすときだけ
+  source: await definitionSource(join(import.meta.dir, ".."), () => createGit()(["rev-parse", "HEAD"], { cwd: join(import.meta.dir, "..") })),
+  labels: { chief: "チーフ", developer: "担当" },
+  ask: async (_id, input) => {
+    await slackConnected;
+    return askOwner(mainChannelConversation, mainChannelId, { id: crypto.randomUUID(), toolName: "agent の定義の変更", input }, new AbortController().signal);
+  },
+  // チーフを通さず #main に出す理由: 人格ファイルの知らせと同じく、チーフの判断を通さずに主人へ見せるため
+  notify: async (_id, text) => {
+    await slackConnected;
+    await personas.speakAs(mainPersona, () => postMarkdown(bot.channel(mainChannelId), text));
+  },
+  onApplied: (id) => {
+    console.log("agent definition applied after the owner's approval", { id, effective: definitionGate.effective(id) });
+    // チーフの道具は、セッションを始めるときにしか渡せないので、変わったら banto を立ち上げ直して効かせる。担当は run ごとに読むので、次の run から効く
+    if (id === "chief" && JSON.stringify(definitionGate.effective("chief").tools) !== JSON.stringify(chiefToolsAtStart)) {
+      void run("systemctl", ["--user", "restart", "--no-block", BANTO_UNIT]).catch((error: unknown) => console.error("restarting banto to apply the chief's tools failed", { error }));
+    }
+  },
+  warn: (message, fields) => console.warn(message, fields),
+});
+const chiefToolsAtStart = definitionGate.effective("chief").tools;
 const personaFiles = new PersonaFiles({
   dir: config.personasDir,
   seenPath: join(dirname(config.sessionStorePath), "persona-seen.json"),
@@ -356,7 +397,8 @@ const workQueue = new WorkQueue(config.maxConcurrency);
 function workerTools(run: WorkerRun): WorkerTools {
   const checkout = workspaces.checkoutOf(run.cwd);
   const envKeys = createEnvKeysHandler({ cwd: run.cwd, roots: checkout === undefined ? [run.cwd] : [run.cwd, checkout] });
-  const tools = developerBantoTools({ envKeys });
+  // 担当の定義の tools.banto（主人が許した値）で絞る。run ごとに読むので、カードで許されたら次の run から効く
+  const tools = keepTools(developerBantoTools({ envKeys }), definitionGate.effective("developer").tools.banto);
   const server = createSdkMcpServer({ name: "banto", tools });
   // env_keys を尋ねずに使わせる理由: 値を返さず、読める範囲も worktree と元の checkout に限っているため
   return { mcpServers: { banto: server }, allowedTools: bantoAllowedTools(tools) };
@@ -444,6 +486,7 @@ const reviewPullRequest = createReviewRunner({
 const router = new WorkerRouter({
   trustedAuthorIds,
   allowedOrgs: config.allowedOrgs,
+  allowsRepo: (target) => definitionGate.allowsRepo("developer", target.org, target.repo),
   sessions,
   newSessionId: () => crypto.randomUUID(),
   workspaces,
@@ -453,6 +496,7 @@ const router = new WorkerRouter({
     claudeExecutable: config.claudeExecutable,
     fileAccess: { reposRoot: config.reposRoot, home: homedir() },
     tools: workerTools,
+    disallowedTools: () => definitionGate.effective("developer").tools.disallow,
     instructions: workerInstructions(agentDefinitions.developer),
     persona: () => personaFiles.get("developer"),
     ...(workerSandbox === undefined ? {} : { sandbox: workerSandbox }),
@@ -615,7 +659,7 @@ const continueWorker = createContinueHandler({
   continueThread: (threadId, prompt) => router.continueDelegated(threadId, prompt),
   track: (threadId) => delegatedWorkers.track(threadId),
 });
-const chiefTools = chiefBantoTools({
+const chiefTools = keepTools(chiefBantoTools({
   reply: mainTools.reply,
   post: mainTools.post,
   postImage,
@@ -627,7 +671,7 @@ const chiefTools = chiefBantoTools({
   ...(deploy === undefined ? {} : { deploy }),
   ...(nixosSwitch === undefined ? {} : { nixosSwitch }),
   blocks: { schema: slackBlocksSchema, note: BLOCKS_TOOL_NOTE },
-});
+}), chiefToolsAtStart.banto);
 const bantoTools = createSdkMcpServer({ name: "banto", tools: chiefTools });
 // 担当の人格も起動のときに読む理由: 止まっていたあいだの書き換えを、担当が最初に動くのを待たずに主人へ知らせるため
 const [chiefPersona] = await Promise.all([personaFiles.get("chief"), personaFiles.get("developer")]);
@@ -657,6 +701,7 @@ const mainSession = new MainSession({
   // post_image を入れる理由: 上げられるのは番頭の画像の置き場の中の画像だけで、それ以外は道具の中で断るため（ADR-0023）
   // settings を入れる理由: 許可リストの鍵の値を読むだけで、何も書き換えないため。change_settings を入れる理由は deploy と同じ（道具の中で主人に尋ねる。ADR-0033）
   allowedTools: bantoAllowedTools(chiefTools),
+  disallowedTools: [...chiefToolsAtStart.disallow],
   // 起動のときに一度だけ読む理由: チーフは 1 つの長いセッションで、役割の文はセッションを始めるときにしか渡せないため
   appendSystemPrompt: withPersona(mainInstructions(agentDefinitions.chief), chiefPersona, { editableDir: config.personasDir }),
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),
@@ -818,6 +863,8 @@ await backfillDelegatedRuns({ runs: workerRuns, sessions, allowedOrgs: config.al
 );
 await bot.initialize();
 slackReady();
+// 待たない理由: カードの答えは主人がいるときにしか出ず、起動を止めないため。許されるまでは前の値のまま動く
+void definitionGate.review().catch((error: unknown) => console.error("reviewing the agent definitions failed", { error }));
 try {
   slackTeamId = (await slack.client.auth.test({ token: config.slack.botToken })).team_id;
 } catch (error) {

@@ -225,6 +225,10 @@ describe("isSensitivePath", () => {
     "agents/chief/agent.md",
     "agents/developer/instructions.md",
     "src/agent-definition.ts",
+    // 定義の権限の欄の検査・最後に効いた定義の記録・主人のカード（ADR-0037 段 2）
+    "src/agent-definition-policy.ts",
+    "src/agent-definition-gate.ts",
+    "src/adapters/slack/channels.ts",
     // 人格の文の検査とエスケープ、人格のレビュー役（ADR-0029）
     "src/persona.ts",
     "src/persona-review.ts",

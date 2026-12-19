@@ -93,7 +93,7 @@ export type PullRequestReviewer = {
 export type DelegateResult = { ok: true; done: Promise<void> } | { ok: false; error: string };
 
 /** no-mark は、対応はあるが番頭が始めた印が無いこと（この版より前のスレッドか、主人が始めたスレッド） */
-export type ContinueRefusal = "restarting" | "not-delegated" | "no-mark" | "org-refused" | "still-running" | "limit";
+export type ContinueRefusal = "restarting" | "not-delegated" | "no-mark" | "org-refused" | "repo-refused" | "still-running" | "limit";
 
 export type ContinueCheck = { ok: true } | { ok: false; error: string; reason: ContinueRefusal };
 
@@ -113,6 +113,8 @@ export type Conversation = {
 export type WorkerRouterDeps = {
   trustedAuthorIds: ReadonlySet<string>;
   allowedOrgs: ReadonlySet<string>;
+  /** 担当の定義の repos（主人が許した値）に入るか。org の許可リストに加えて確かめる（ADR-0037 段 2）。無ければ org だけで決める */
+  allowsRepo?: (target: { org: string; repo: string }) => boolean;
   sessions: SessionStore;
   newSessionId: () => string;
   workspaces: Workspaces;
@@ -250,6 +252,9 @@ export class WorkerRouter {
         case "refuse-org":
           reply.push({ kind: "text", text: refuseOrgMessage(plan.org) });
           return reply.finish();
+        case "refuse-repo":
+          reply.push({ kind: "text", text: refuseRepoMessage(plan) });
+          return reply.finish();
         case "resume":
           // 印は外さず回数だけ数え直す理由: 主人の返信のあとも番頭が続けられるようにし、上限は主人を挟まずに続けた回数として数えるため（ADR-0036）。
           // 待たない理由: メモリの数は同期で変わり、ファイルに書けなくても主人の run は止めないため
@@ -283,6 +288,7 @@ export class WorkerRouter {
     if (this.stopping) return { ok: false, error: RESTARTING };
     // 依頼でも許可リストを確かめる理由: 番頭は会話の場の文を読んで動くので、番頭を通して他人が push できる org で手代を動かされないようにするため
     if (!this.deps.allowedOrgs.has(target.org.toLowerCase())) return { ok: false, error: refuseOrgMessage(target.org) };
+    if (this.deps.allowsRepo?.(target) === false) return { ok: false, error: refuseRepoMessage(target) };
     const sessionId = this.deps.newSessionId();
     // キューに積む前に記録する理由: 同時に動ける数が埋まって順番を待っている間に落ちても、番頭に知らせられるようにするため
     // target を記録する理由: レビューの段で、PR が依頼のリポジトリのものかを、立ち上がり直したあとも確かめるため（ADR-0026）
@@ -310,6 +316,8 @@ export class WorkerRouter {
     if (target === undefined) return { ok: false, reason: "no-mark", error: NO_MARK };
     // 確かめ直す理由: 番頭が始めたあとに、主人が許可リストから org を外したかもしれないため。delegate と同じく他人が push できる org で動かさない
     if (!this.deps.allowedOrgs.has(target.org.toLowerCase())) return { ok: false, reason: "org-refused", error: refuseOrgMessage(target.org) };
+    // 確かめ直す理由: 始めたあとに、狭めた定義が効いたかもしれないため
+    if (this.deps.allowsRepo?.(target) === false) return { ok: false, reason: "repo-refused", error: refuseRepoMessage(target) };
     // 記録も見る理由: 再起動のあと、再開の処理より前に呼ばれても、再開する run と同じセッションを 2 つ動かさないため
     if (this.deps.queue.isBusy(threadId) || this.deps.runs?.list().some((run) => run.threadId === threadId)) {
       return { ok: false, reason: "still-running", error: STILL_RUNNING };
@@ -808,6 +816,10 @@ function reviewReport(progress: ReviewProgress, failure?: StageFailure): ReviewR
     ...(sensitiveFixPaths === undefined ? {} : { sensitiveFixPaths }),
     ...(failure === undefined ? {} : { reason: failure.reason, error: errorLine(failure.error) }),
   };
+}
+
+function refuseRepoMessage(target: { org: string; repo: string }): string {
+  return `\`${target.org}/${target.repo}\` は担当の定義の repos（主人が許した値）にありません。`;
 }
 
 function refuseOrgMessage(org: string): string {

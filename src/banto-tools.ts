@@ -1,5 +1,6 @@
 import { tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
+import type { AgentId } from "./agent-definition";
 import type { ToolResult } from "./main/tools";
 
 type Handler<Input> = (input: Input) => Promise<ToolResult>;
@@ -97,6 +98,19 @@ export function developerBantoTools(handlers: { envKeys: Handler<{ path: string 
       handlers.envKeys,
     ),
   ];
+}
+
+/**
+ * agent ごとに持たせてよい基盤の道具（ADR-0037「道具の上限」）。コードが組み立てられる道具で、定義の tools.banto はこの中に限る。
+ * 上限を超える定義は、読み込みのあとの検査で断る（src/agent-definition-policy.ts）。組み立てる並びとずれたら test/banto-tools.test.ts が落ちる
+ */
+export const BANTO_TOOL_LIMITS: Record<AgentId, readonly string[]> = {
+  chief: ["reply", "post", "post_image", "delegate", "continue", "answer", "settings", "change_settings", "deploy", "nixos_switch"],
+  developer: ["env_keys"],
+};
+
+export function keepTools<T extends { name: string }>(tools: readonly T[], allowed: readonly string[]): T[] {
+  return tools.filter((definition) => allowed.includes(definition.name));
 }
 
 /**

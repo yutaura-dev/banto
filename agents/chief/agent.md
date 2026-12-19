@@ -1,7 +1,7 @@
 ---
 # チーフ（主人と話す常駐の相棒）の定義（ADR-0037）。本文が人格の文、役割の文は instructions.md。
-# 段 1 では、tools・channels・checkin・repos・merge_repos・delegates_to・questions_to は読み込んで形を確かめるだけで、まだ効かせていない。
-# 今の振る舞いを書いたもので、違う値にすると banto は読み込みで断る（src/agent-definition.ts の FIXED_FIELDS）
+# 権限の欄は、banto が基盤の線で検査し、最後に効いた定義と比べる（src/agent-definition-gate.ts）。権限を広げる変更は、主人がカードで許すまで効かない。
+# 振る舞いに効くのは tools と repos（担当に任せるリポジトリ）だけで、channels・checkin・merge_repos・delegates_to・questions_to・skills は、検査して覚えるだけでまだ効かない（段 4〜6 で効かせる）
 schema: 1
 id: chief
 display_name: 王翦

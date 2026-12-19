@@ -33,6 +33,12 @@ describe("planRun", () => {
     expect(planRun(message({ text: "[other-org/some-repo] 調べて" }), deps())).toEqual({ kind: "refuse-org", org: "other-org" });
   });
 
+  it("許可リストの org でも、担当の定義の repos に無いリポジトリなら断る", () => {
+    const plan = planRun(message(), { ...deps(), allowsRepo: (target) => target.repo !== "some-repo" });
+
+    expect(plan).toEqual({ kind: "refuse-repo", org: "some-org", repo: "some-repo" });
+  });
+
   it("org は大文字小文字を区別せずに許可リストと照らす", () => {
     expect(planRun(message({ text: "[Some-Org/some-repo] 調べて" }), deps()).kind).toBe("start");
   });

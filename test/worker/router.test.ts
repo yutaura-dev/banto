@@ -35,7 +35,7 @@ function setup(
   approvalTimeoutMs = 1_000,
   questionDesk: (call: QuestionDeskCall) => Promise<QuestionOutcome> | undefined = () => undefined,
   reviewer?: PullRequestReviewer,
-  extra: { now?: () => number; reviewStageTimeoutMs?: number; maxConcurrency?: number } = {},
+  extra: { now?: () => number; reviewStageTimeoutMs?: number; maxConcurrency?: number; allowsRepo?: (target: { org: string; repo: string }) => boolean } = {},
 ) {
   const questionCalls: QuestionDeskCall[] = [];
   const sessions = new Map<string, WorkerSession>();
@@ -60,6 +60,7 @@ function setup(
   const router = new WorkerRouter({
     trustedAuthorIds: new Set([OWNER]),
     allowedOrgs: new Set(["some-org"]),
+    ...(extra.allowsRepo === undefined ? {} : { allowsRepo: extra.allowsRepo }),
     sessions: {
       get: (id) => sessions.get(id),
       set: async (id, s, delegated) => {
@@ -285,6 +286,15 @@ describe("WorkerRouter", () => {
     expect(JSON.stringify(replies[0]?.events)).toContain("[<org>/<repo>]");
   });
 
+  it("担当の定義の repos に無いリポジトリを指定されたら、worktree を用意せず、断る理由をスレッドに返す", async () => {
+    const { router, prepared, replies } = setup(undefined, undefined, undefined, undefined, { allowsRepo: () => false });
+
+    await router.handle(message({ text: "[some-org/some-repo] 調べて" }));
+
+    expect(prepared).toEqual([]);
+    expect(replies[0]?.events).toEqual([{ kind: "text", text: expect.stringContaining("some-org/some-repo") }]);
+  });
+
   it("許可リストに無い org を指定されたら、worktree を用意せず、断る理由をスレッドに返す", async () => {
     const { router, runs, prepared, replies, sessions } = setup();
 
@@ -450,6 +460,16 @@ describe("WorkerRouter", () => {
       expect(prepared).toEqual([{ target: { org: "some-org", repo: "some-repo" }, id: "session-new" }]);
       expect(runs).toEqual([{ run: { kind: "start", sessionId: "session-new", cwd: WORKTREE }, turn: { from: "chief", request: "delegate", text: "README を読んで" } }]);
       expect(sessions.get("thread-9")).toEqual({ sessionId: "session-new", cwd: WORKTREE });
+    });
+
+    it("担当の定義の repos に無いリポジトリの依頼は断り、担当を動かさない", () => {
+      const { router, runs, prepared } = setup(undefined, undefined, undefined, undefined, { allowsRepo: (target) => target.repo !== "some-repo" });
+
+      const accepted = router.delegate("thread-9", { org: "some-org", repo: "some-repo" }, "調べて");
+
+      expect(accepted).toEqual({ ok: false, error: expect.stringContaining("some-org/some-repo") });
+      expect(prepared).toEqual([]);
+      expect(runs).toEqual([]);
     });
 
     it("許可リストに無い org の依頼は断り、担当を動かさない", () => {
@@ -778,6 +798,15 @@ describe("WorkerRouter", () => {
       context.journal.set("thread-9", { threadId: "thread-9", origin: "delegate", resumes: 0, target: TARGET });
 
       expect(context.router.continueDelegated("thread-9", "直して").ok).toBe(false);
+      expect(context.runs).toEqual([]);
+    });
+
+    it("依頼のリポジトリが担当の定義の repos から外れていたら断る", () => {
+      const context = setup(undefined, undefined, undefined, undefined, { allowsRepo: () => false });
+      context.sessions.set("thread-9", SESSION);
+      context.delegatedTargets.set("thread-9", { org: "some-org", repo: "some-repo" });
+
+      expect(context.router.continueDelegated("thread-9", "直して")).toEqual({ ok: false, error: expect.stringContaining("some-org/some-repo") });
       expect(context.runs).toEqual([]);
     });
 

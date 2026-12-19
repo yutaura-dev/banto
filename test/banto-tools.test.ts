@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { z } from "zod";
-import { bantoAllowedTools, chiefBantoTools, developerBantoTools } from "../src/banto-tools";
+import { BANTO_TOOL_LIMITS, bantoAllowedTools, chiefBantoTools, developerBantoTools, keepTools } from "../src/banto-tools";
 import { AGENT_DEFINITIONS } from "./support/agent-definitions";
 
 const noop = async () => ({ content: [] });
@@ -48,5 +48,29 @@ describe("bantoAllowedTools", () => {
     const tools = developerBantoTools({ envKeys: noop });
 
     expect(bantoAllowedTools(tools)).toEqual(["mcp__banto__env_keys"]);
+  });
+});
+
+describe("道具の上限（BANTO_TOOL_LIMITS）", () => {
+  it("チーフの上限は、組み立てられる道具の並びと同じ", () => {
+    expect([...BANTO_TOOL_LIMITS.chief].sort()).toEqual(names(chiefBantoTools({ ...CHIEF_HANDLERS, deploy: noop, nixosSwitch: noop, blocks: BLOCKS })));
+  });
+
+  it("担当の上限は、組み立てられる道具の並びと同じ", () => {
+    expect([...BANTO_TOOL_LIMITS.developer].sort()).toEqual(names(developerBantoTools({ envKeys: noop })));
+  });
+
+  it("リポジトリの定義の tools.banto は、上限の中にある", () => {
+    for (const id of ["chief", "developer"] as const) {
+      expect(AGENT_DEFINITIONS[id].tools.banto.filter((name) => !BANTO_TOOL_LIMITS[id].includes(name))).toEqual([]);
+    }
+  });
+});
+
+describe("keepTools", () => {
+  it("効いている定義の tools.banto にある道具だけを残す", () => {
+    const tools = chiefBantoTools({ ...CHIEF_HANDLERS, blocks: BLOCKS });
+
+    expect(names(keepTools(tools, ["reply", "post"]))).toEqual(["post", "reply"]);
   });
 });
