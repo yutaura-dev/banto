@@ -1,3 +1,4 @@
+import type { Dirent } from "node:fs";
 import { lstat, readdir, stat } from "node:fs/promises";
 import { dirname, join, relative, resolve } from "node:path";
 import { SECRET_ENV_FILE_PATTERN } from "./file-access";
@@ -154,18 +155,54 @@ function writableCaches(home: string): string[] {
 }
 
 /**
- * roots の下の .env*.local と、根と .env* のあるディレクトリに、まだ無いがよく作られる .env*.local の名前を並べる。
- * glob で済ませない理由: Linux の sandbox は denyRead の glob を末尾の /** しか読まず、`**\/.env*.local` は何も隠さないため
+ * findSecretEnvFiles が同時に読むディレクトリの数。
+ * 上限を置く理由: 作業場所ごと探すと 1 万を超えるディレクトリを並べて読むことになり、上限なしでは開いたファイルの数が
+ * プロセスの上限（systemd のユーザー unit の既定で soft 1024）に届いて EMFILE で読めないディレクトリが出うるため。
+ * 32 にする理由: その上限に対して十分小さく、同じプロセスの Slack の接続や Agent SDK の子プロセスのパイプに余地を残せる。
+ * 読み出しは Bun の I/O のスレッドの数より多く並べても速くならないので、これより大きくしても走査は縮まない
  */
-export async function findSecretEnvFiles(roots: string[]): Promise<string[]> {
+export const MAX_OPEN_DIRECTORIES = 32;
+
+const TRANSIENT_ERROR_CODES = new Set(["EMFILE", "ENFILE", "ENOMEM", "EAGAIN", "EINTR"]);
+
+export type ReadDirectory = (dir: string) => Promise<Dirent[]>;
+
+const readDirectoryEntries: ReadDirectory = (dir) => readdir(dir, { withFileTypes: true });
+
+/**
+ * roots の下の .env*.local と、根と .env* のあるディレクトリに、まだ無いがよく作られる .env*.local の名前を並べる。
+ * glob で済ませない理由: Linux の sandbox は denyRead の glob を末尾の /** しか読まず、`**\/.env*.local` は何も隠さないため。
+ * 読めないディレクトリの扱い:
+ * - 走査のあいだに消えたもの（ENOENT）は飛ばす
+ * - 一時の失敗（EMFILE・ENFILE・ENOMEM・EAGAIN・EINTR）は投げる。番頭も手代も sandbox を組み立てられず、run が失敗として主人に見え、
+ *   次の run で読み直せる。隠して続けない理由: 開いたファイルが尽きている間はどこでも起こりうるので、根ごと隠すことになりかねないため
+ * - 根の下でそれ以外の理由（権限・EIO・読む間にファイルへ差し替え・深すぎる入れ子など）で読めないものは、そのディレクトリごと隠す。
+ *   投げない理由: 待っても直らず、1 つあるだけで番頭も全部の手代も、主人が手で直すまで動けなくなるため。手代は自分の worktree に
+ *   深い入れ子を作れ、そこは番頭の走査の根の下にもある。ごと隠してよい理由: 読めないので手代の仕事には使えず、x だけ許されていて
+ *   名前を当てれば開ける形でも隠れるため。パスが長すぎるものは、そのパスを sandbox に渡せないので一つ上を隠す
+ * - 根が読めないとき、隠すことになるディレクトリが根そのものか根の祖先のときは投げる。それを denyRead に入れて続けない理由: 根は
+ *   手代の worktree や読ませる場所そのもの（allowRead と同じパス）で、その祖先を deny すると、どちらが勝つかが sandbox の実装次第になり、
+ *   隠れる保証が無いうえ、deny が勝てば主人の承認した読ませる場所が知らせなく読めなくなるため
+ */
+export async function findSecretEnvFiles(roots: string[], readDirectory: ReadDirectory = readDirectoryEntries): Promise<string[]> {
   const found = new Set<string>();
+  const limited = concurrencyLimiter(MAX_OPEN_DIRECTORIES);
+  const rootDirs = new Set(roots.map((root) => resolve(root)));
   const visit = async (dir: string, isRoot: boolean): Promise<void> => {
     let entries;
     try {
-      entries = await readdir(dir, { withFileTypes: true });
-    } catch {
-      // 走査の途中で消えたディレクトリや、無い根は飛ばす
-      return;
+      entries = await limited(() => readDirectory(dir));
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === "ENOENT") return;
+      // 根がファイルのときも飛ばす理由: 主人の足す読ませる場所はファイルのこともあり、その下に探すものが無いため
+      if (isRoot && code === "ENOTDIR") return;
+      const hidden = isRoot ? undefined : unreadableDirectoryToHide(dir, code);
+      if (hidden !== undefined && ![...rootDirs].some((root) => isSameOrAncestor(hidden, root))) {
+        found.add(hidden);
+        return;
+      }
+      throw new Error(`${dir} を読めず、その下の .env*.local を隠せません（${code ?? String(error)}）`, { cause: error });
     }
     const hasEnvFile = entries.some((entry) => !entry.isDirectory() && entry.name.startsWith(".env"));
     if (isRoot || hasEnvFile) for (const name of LIKELY_SECRET_ENV_FILES) found.add(join(dir, name));
@@ -174,10 +211,38 @@ export async function findSecretEnvFiles(roots: string[]): Promise<string[]> {
     }
     await Promise.all(entries.filter((entry) => entry.isDirectory() && !SKIPPED_DIRECTORY(entry.name)).map((entry) => visit(join(dir, entry.name), false)));
   };
-  const existingRoots = [];
-  for (const root of roots) if (await isDirectory(root)) existingRoots.push(resolve(root));
-  await Promise.all(existingRoots.map((root) => visit(root, true)));
+  await Promise.all([...rootDirs].map((root) => visit(root, true)));
   return [...found].sort();
+}
+
+function unreadableDirectoryToHide(dir: string, code: string | undefined): string | undefined {
+  if (code === undefined || TRANSIENT_ERROR_CODES.has(code)) return undefined;
+  return code === "ENAMETOOLONG" ? dirname(dir) : dir;
+}
+
+function isSameOrAncestor(dir: string, path: string): boolean {
+  return path === dir || path.startsWith(`${dir}/`);
+}
+
+function concurrencyLimiter(limit: number): <T>(task: () => Promise<T>) => Promise<T> {
+  let running = 0;
+  const waiting: (() => void)[] = [];
+  return async (task) => {
+    if (running >= limit) await new Promise<void>((resume) => waiting.push(resume));
+    else running++;
+    try {
+      return await task();
+    } finally {
+      // 待っている読み出しに枠をそのまま渡す（running を減らさない）。減らしてから渡すと、その間に来た読み出しが割り込み上限を超えうるため
+      const next = waiting.shift();
+      if (next === undefined) running--;
+      else next();
+    }
+  };
+}
+
+function errorCode(error: unknown): string | undefined {
+  return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" ? error.code : undefined;
 }
 
 /**
