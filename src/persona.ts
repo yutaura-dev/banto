@@ -126,7 +126,7 @@ export class PersonaFiles {
 
   /** 送っている知らせと、その記録が終わるまで待つ */
   async idle(): Promise<void> {
-    while (this.notifying.length > 0) await Promise.allSettled(this.notifying.splice(0));
+    while (this.notifying.length > 0) await Promise.allSettled([...this.notifying]);
     await this.saving;
   }
 
@@ -149,9 +149,9 @@ export class PersonaFiles {
     const hash = personaHash(persona);
     const sent = (async () => this.deps.onChange?.(role, persona))().then(
       async () => {
-        if (this.pending.get(role) === hash) this.pending.delete(role);
         const seen = await this.loadSeen();
         seen[role] = hash;
+        if (this.pending.get(role) === hash) this.pending.delete(role);
         await this.saveSeen(seen);
       },
       (error: unknown) => {
@@ -163,6 +163,9 @@ export class PersonaFiles {
       },
     );
     this.notifying.push(sent);
+    void sent.finally(() => {
+      this.notifying = this.notifying.filter((item) => item !== sent);
+    });
   }
 
   private loadSeen(): Promise<SeenRecord> {
