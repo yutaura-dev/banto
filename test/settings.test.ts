@@ -8,6 +8,7 @@ import {
   clearSettingsRecovery,
   loadSettingsAtStartup,
   settingsRecoveryNotice,
+  settingsRecoveryOwnerMessage,
   isSettingKey,
   overriddenKeys,
   parseSettingsFile,
@@ -355,6 +356,24 @@ describe("起動のときに設定のファイルを読む", () => {
 
     expect(loaded.settings.get("BANTO_WORKER_REVIEW")).toBe("off");
     expect(await readFile(path, "utf8")).toBe("BANTO_WORKER_REVIEW=off\n");
+  });
+
+  it("戻す途中で止まっていて、前の中身も今は使えなければ、env だけで動いていると知らせる", async () => {
+    await writeFile(`${path}.prev`, "壊れた行\n");
+    await writeFile(`${path}.recovery.json`, JSON.stringify({ kind: "restored-previous", rejectedPath: `${path}.rejected`, reason: "x" }));
+    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept });
+    expect(loaded.settings.size).toBe(0);
+    expect(loaded.recovery?.kind).toBe("set-aside");
+  });
+
+  it("主人に #main で直接見せる文には、何が起きたか・退避先・理由を書き、値は入れない", async () => {
+    await writeFile(path, "BANTO_SLACK_BOT_TOKEN=xoxb-secret\n");
+    const loaded = await loadSettingsAtStartup({ path, policy: POLICY, validateBaseline: accept, validate: accept });
+    const text = settingsRecoveryOwnerMessage(loaded.recovery!);
+    expect(text).toContain(`${path}.rejected`);
+    expect(text).toContain("BANTO_SLACK_BOT_TOKEN");
+    expect(text).toContain("env ファイルと既定の値だけ");
+    expect(text).not.toContain("xoxb-secret");
   });
 
   it("知らせには値を入れない", async () => {

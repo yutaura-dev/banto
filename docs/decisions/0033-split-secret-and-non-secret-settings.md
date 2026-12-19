@@ -45,7 +45,7 @@ banto の設定は、すべて unit が読む 1 つの env ファイル（`~/.co
 
 許可リストの外の鍵は、秘匿値でなくても書けない。トークンと Slack の ID は秘匿値か公開できない値。`BANTO_WORKER_ALLOWED_ORGS` は担当が信頼の確認なしに読む `.claude/` の出どころを決め、`BANTO_DEPLOY_REPO`・`BANTO_NIXOS_REPO`・`BANTO_CLAUDE_EXECUTABLE` は動かすコードの出どころを決め、`BANTO_STATE_DIR`・`BANTO_WORKER_REPOS_ROOT` は守っている置き場所そのものを動かし、`BANTO_BASH_SANDBOX` は sandbox を丸ごと外せる。どれもカード 1 枚で変えるには影響が大きいので、主人が env ファイルで変える。
 
-設定のファイルに許可リストの外の鍵や形の違う値があるとき、またはその設定では banto が立ち上がれないとき（`loadWorkerConfig` が断るとき）は、起動を止めずに、ファイルを `<path>.rejected` に退避する。`change_settings` が書く前に残した中身（`<path>.prev`）が使えればそれに戻し、使えなければ設定のファイル無し（env と既定）で起動を続ける。どちらの場合も、行番号と鍵の名前の入った理由（値は入れない）をログに出し、チーフに `<settings-recovered>` を渡して主人に伝えさせる（`loadSettingsAtStartup`）。知らせは退避より先に `<path>.recovery.json` に書き、チーフに渡してから消す。退避や戻しの途中で落ちても、次の起動で戻しと知らせをやり直すため。
+設定のファイルに許可リストの外の鍵や形の違う値があるとき、またはその設定では banto が立ち上がれないとき（`loadWorkerConfig` が断るとき）は、起動を止めずに、ファイルを `<path>.rejected` に退避する。`change_settings` が書く前に残した中身（`<path>.prev`）が使えればそれに戻し、使えなければ設定のファイル無し（env と既定）で起動を続ける。どちらの場合も、行番号と鍵の名前の入った理由（値は入れない）をログに出し、チーフに `<settings-recovered>` を渡して主人に伝えさせる（`loadSettingsAtStartup`）。知らせは退避より先に `<path>.recovery.json` に書く。チーフに渡すほか、banto が #main にも直接投稿し、届いてから記録を消す（チーフが読む前に banto が落ちても、知らせを失わないため）。退避や戻しの途中で落ちても、次の起動で戻しと知らせをやり直すため。
 
 env だけで立ち上がれないとき（必須の鍵が無いなど）は、先にそれを確かめて、設定のファイルに触らずにこれまでどおり起動を止める。env の不備を設定のファイルのせいにして、承認済みの設定を退避しないため。
 

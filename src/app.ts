@@ -37,7 +37,7 @@ import { MainStatus } from "./main/status";
 import { FileMainState } from "./main/state-store";
 import { createPostImageHandler } from "./main/post-image";
 import { createChangeSettingsHandler, createShowSettingsHandler, takeSettingsApplied } from "./main/settings-tool";
-import { applySettings, checkReadPathOnDisk, clearSettingsRecovery, loadSettingsAtStartup, overriddenKeys, settingsFilePath, settingsPolicyFor, settingsRecoveryNotice } from "./settings";
+import { applySettings, checkReadPathOnDisk, clearSettingsRecovery, loadSettingsAtStartup, overriddenKeys, settingsFilePath, settingsPolicyFor, settingsRecoveryNotice, settingsRecoveryOwnerMessage } from "./settings";
 import { createMainToolHandlers } from "./main/tools";
 import { DelegatedWorkers } from "./main/worker-reports";
 import { createAgentRunner, type ApprovalRequest, type WorkerTools } from "./worker/agent";
@@ -835,7 +835,12 @@ await router
 if (sessionStoreCorruption !== undefined) mainSession.push(sessionStoreCorruptionNotice(sessionStoreCorruption), mainChannelId);
 if (settingsRecovery !== undefined) {
   mainSession.push(settingsRecoveryNotice(settingsRecovery), mainChannelId);
-  await clearSettingsRecovery(settingsPath).catch((error: unknown) => console.error("clearing settings recovery record failed", { error }));
+  // チーフを通さず #main にも出し、届いてから記録を消す理由: push はメモリに積むだけで、チーフが読む前に banto が落ちると知らせが消えるため。
+  // 届かなければ記録を残し、次に立ち上がったときにもう一度知らせる
+  void personas
+    .speakAs(mainPersona, () => postMarkdown(bot.channel(mainChannelId), settingsRecoveryOwnerMessage(settingsRecovery)))
+    .then(() => clearSettingsRecovery(settingsPath))
+    .catch((error: unknown) => console.error("settings recovery notice failed; will retry on next start", { error }));
 }
 // 立ち上げ直しの前に change_settings が残した記録。道具の結果がチーフに届く前に止まっても、反映したことを知らせるため
 await takeSettingsApplied(join(dirname(config.sessionStorePath), "settings-applied.json"))

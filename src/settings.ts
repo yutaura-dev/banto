@@ -246,13 +246,15 @@ export async function loadSettingsAtStartup({
 }): Promise<LoadedSettings> {
   validateBaseline();
   const recordPath = recoveryRecordPath(path);
-  const pending = await readRecovery(recordPath);
+  let pending = await readRecovery(recordPath);
   let current = await readOptional(path);
   if (current === undefined && pending?.kind === "restored-previous") {
     const previous = await readOptional(`${path}.prev`);
     if (previous !== undefined && tryLoad(previous, policy, validate).ok) {
       await writeFileAtomically(path, previous);
       current = previous;
+    } else {
+      pending = { ...pending, kind: "set-aside" };
     }
   }
   if (current === undefined) return { settings: new Map(), ...(pending === undefined ? {} : { recovery: pending }) };
@@ -304,6 +306,16 @@ function tryLoad(content: string, policy: SettingsPolicy, validate: StartupValid
   } catch (error) {
     return { ok: false, reason: error instanceof Error ? error.message : String(error) };
   }
+}
+
+/** 主人に #main で直接見せる文。チーフのセッションを通さないので、チーフが読む前に banto が落ちても届く。値は入れていない */
+export function settingsRecoveryOwnerMessage(recovery: SettingsRecovery): string {
+  const what =
+    recovery.kind === "restored-previous"
+      ? "change_settings で書く前の中身に戻して動いています"
+      : "設定のファイル無し（env ファイルと既定の値だけ）で動いています";
+  const where = recovery.rejectedPath === "" ? "" : `壊れたファイルは ${recovery.rejectedPath} に退避しました。`;
+  return `⚠️ banto の設定のファイルが読めないか、その設定では立ち上がれなかったので、${what}。${where}\n理由: ${recovery.reason.replaceAll("`", "'")}`;
 }
 
 /** チーフに渡す知らせ。理由は parseSettingsFile と loadWorkerConfig の文で、値は入れていない */
