@@ -16,6 +16,7 @@ import {
   type LineContext,
   type PermissionFields,
   type Rejections,
+  type WithinLine,
 } from "./agent-definition-policy";
 import { basename, dirname, join } from "node:path";
 import { PERSONA_ROLES, plainText } from "./persona";
@@ -388,17 +389,20 @@ const UNREADABLE_STEPS =
   "`ls -l ~/.local/state/banto/agent-definitions-applied.json ~/.local/state/banto/agent-definitions-written.json` で、banto を動かすユーザーが読めるかを確かめる。" +
   "読めるようになれば、banto が自分で立ち上げ直します。";
 
-type Inspected = { definition: AgentDefinition; fields: PermissionFields; rejected: Rejections };
+type Inspected = { definition: AgentDefinition; fields: PermissionFields; rejected: Rejections; withinLine: WithinLine };
 
 /**
  * 定義の権限の欄を、最後に効いた定義と比べて効かせる（ADR-0037 段 2「定義を変える道」）。
- * - 線を越える欄は断り、最後に効いた値のまま動いて #main に知らせる
+ * - 線を越える欄は断り、最後に効いた値と線の内側の値の狭いほうで動いて #main に知らせる
  * - 狭める欄と変わらない欄は、カードなしで効かせる
  * - 広げる欄は、主人がカードで許すまで、最後に効いた値（一度も許されていなければ baseline）のまま動く。どちらの場合も、いまの定義の値より広くはしない
  */
 export class DefinitionGate {
   private applying: Promise<void> = Promise.resolve();
-  /** いま読み込んでいる定義の、線を越えなかった欄。効く値をこれより広くしないために使う */
+  /**
+   * いま読み込んでいる定義の値。効く値をこれより広くしないために使う。
+   * 断った欄も線の内側の値で入れる理由: 線を越える値が一つ混じっただけで、同じ欄で狭めた値が効かなくならないようにするため
+   */
   private latest: Partial<Record<AgentId, PermissionFields>> = {};
   /** 書き込まない。新しい版の記録・読めない記録・保存に失敗したあと */
   private readOnly: boolean;
@@ -557,7 +561,7 @@ export class DefinitionGate {
   }
 
   private observe(inspected: readonly Inspected[]): void {
-    for (const { definition, fields } of inspected) this.latest[definition.id] = fields;
+    for (const { definition, fields, withinLine } of inspected) this.latest[definition.id] = { ...fields, ...withinLine };
   }
 
   /** 1 本ずつ動かす。記録を読んで書き戻すあいだに、ほかの変更の記録と書き込みが重ならないようにするため */

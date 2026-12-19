@@ -204,6 +204,26 @@ describe("覚えた定義から変わったとき", () => {
     expect(asked).toEqual([]);
   });
 
+  it("線を越える値が混じって断った欄も、線の内側の値で狭めて動く", async () => {
+    const mixed = { ...CHIEF, tools: { banto: ["reply", "deploy"], disallow: [] } };
+    const { deps } = setup({ definitions: { chief: mixed }, outcome: { kind: "expired" } });
+
+    const gate = await DefinitionGate.open(deps);
+    await gate.review();
+
+    expect(gate.effective("chief").tools.banto).toEqual(["reply"]);
+  });
+
+  it("許可リストの外の org が混じって断った repos も、線の内側の値で狭めて動く", async () => {
+    const mixed = { ...DEVELOPER, repos: ["example-org/base", "other-org/tool"] };
+    const { deps } = setup({ definitions: { developer: mixed }, outcome: { kind: "expired" } });
+
+    const gate = await DefinitionGate.open(deps);
+    await gate.review();
+
+    expect(gate.effective("developer").repos).toEqual(["example-org/base"]);
+  });
+
   it("広げる変更は、主人が許すまで前の値で動き、カードには変わる欄の前と後だけを出す", async () => {
     const widened = { ...CHIEF, tools: { banto: ["reply", "delegate", "post"], disallow: [] } };
     let decide: (outcome: ApprovalOutcome) => void = () => {};

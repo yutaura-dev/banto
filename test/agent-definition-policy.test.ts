@@ -72,6 +72,12 @@ describe("inspectDefinition（基盤が守る線の検査）", () => {
     expect(result.rejected.repos).toContain("other-org/tool");
   });
 
+  it("断った tools.banto と repos でも、線の内側の値を withinLine に残す", () => {
+    const result = inspectDefinition(definition({ tools: { banto: ["env_keys", "deploy"], disallow: [] }, repos: ["example-org/*", "other-org/tool", "example-org"] }), context());
+
+    expect(result.withinLine).toEqual({ "tools.banto": ["env_keys"], repos: ["example-org/*"] });
+  });
+
   it("許可リストの org のリポジトリと、* は通す（大文字小文字は問わない）", () => {
     const result = inspectDefinition(definition({ repos: ["Example-Org/tool", "example-org/*", "*"] }), context());
 

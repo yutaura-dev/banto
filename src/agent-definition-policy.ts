@@ -30,6 +30,9 @@ export type PermissionFields = Partial<FieldValues>;
 
 export type Rejections = Partial<Record<FieldKey, string>>;
 
+/** 断ったかどうかにかかわらず、線の内側に収まる値だけを残した欄。効く値を、定義で狭めた値より広くしないために使う */
+export type WithinLine = Pick<FieldValues, "tools.banto" | "repos">;
+
 export type ChannelResolution = { kind: "found"; id: string } | { kind: "not-member"; id: string } | { kind: "missing" };
 /** # を外したチャンネル名から、引き当てた結果を返す */
 export type ChannelLookup = (name: string) => ChannelResolution;
@@ -52,9 +55,13 @@ const QUESTION_TARGETS = ["requester", "owner"];
  * 定義の権限の欄を、基盤が守る線で検査する。線を越える欄は fields に入れず、rejected に理由を入れる。
  * 欄ごとに断る理由: 断った欄だけを最後に効いた値のまま動かし、ほかの欄の変更まで止めないため
  */
-export function inspectDefinition(definition: AgentDefinition, context: LineContext): { fields: PermissionFields; rejected: Rejections } {
+export function inspectDefinition(definition: AgentDefinition, context: LineContext): { fields: PermissionFields; rejected: Rejections; withinLine: WithinLine } {
   const fields: PermissionFields = {};
   const rejected: Rejections = {};
+  const withinLine: WithinLine = {
+    "tools.banto": definition.tools.banto.filter((name) => context.toolLimit.includes(name)),
+    repos: definition.repos.filter((pattern) => withinAllowedOrgs(pattern, context.allowedOrgs)),
+  };
 
   const overLimit = definition.tools.banto.filter((name) => !context.toolLimit.includes(name));
   if (overLimit.length > 0) rejected["tools.banto"] = `この agent が持てない基盤の道具があります: ${overLimit.join(", ")}`;
@@ -89,7 +96,7 @@ export function inspectDefinition(definition: AgentDefinition, context: LineCont
   else rejected.questions_to = `相談の返し先にできない相手です: ${target}`;
 
   fields.skills = [...definition.skills];
-  return { fields, rejected };
+  return { fields, rejected, withinLine };
 }
 
 function resolveChannels(names: readonly string[], channels: ChannelLookup | { error: string }, management: ReadonlySet<string>): ChannelRef[] | string {
