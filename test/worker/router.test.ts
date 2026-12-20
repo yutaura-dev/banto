@@ -2053,6 +2053,7 @@ describe("WorkerRouter の、チーフが頼んだ担当の PR のレビュー�
       backgroundTasksLeft: 0,
       launchedAfterConclusion: 0,
       concludedAlongsideLaunch: 0,
+      concludedUnverified: 0,
       runs: [],
     };
     const { reviewer } = fakeReviewer([{ ok: false, reason: "specialists-unfinished", error: "そろわない", specialists }]);

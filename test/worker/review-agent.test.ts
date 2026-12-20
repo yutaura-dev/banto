@@ -102,6 +102,15 @@ async function preToolUse(options: ReviewQueryOptions, toolName: string, toolInp
 
 const SECURITY = { subagent_type: "security-reviewer", description: "security", prompt: "見てください" };
 
+/** レビュー役の assistant のメッセージ。CLI は 1 回の応答のブロックを、同じ message.id の別のメッセージに分けて流すことがある */
+function assistantMessage(id: string | undefined, toolUses: { id: string; name: string; input: Record<string, unknown> }[], parent: string | null = null) {
+  return {
+    type: "assistant",
+    parent_tool_use_id: parent,
+    message: { ...(id === undefined ? {} : { id }), content: toolUses.map((use) => ({ type: "tool_use", ...use })) },
+  };
+}
+
 /** 専門レビュワーを頼み、結果が返る（PreToolUse と、status が completed の PostToolUse の両方が来る） */
 async function askSpecialist(options: ReviewQueryOptions, toolUseId: string, input: Record<string, unknown> = SECURITY) {
   await preToolUse(options, "Agent", input, toolUseId);
@@ -928,9 +937,11 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
     const { review } = runner(async function* (options) {
       yield INIT;
       await useSkill(options, SKILL);
+      yield assistantMessage("msg_1", [{ id: "agent-1", name: "Agent", input: SECURITY }]);
       await preToolUse(options, "Agent", SECURITY, "agent-1");
       decisions.push(await preToolUse(options, "StructuredOutput", CLEAN, "so-1"));
       await postToolUse(options, "Agent", SECURITY, "agent-1", { status: "completed", agentType: "security-reviewer" });
+      yield assistantMessage("msg_2", [{ id: "so-2", name: "StructuredOutput", input: CLEAN }]);
       decisions.push(await preToolUse(options, "StructuredOutput", CLEAN, "so-2"));
       yield DONE;
     });
@@ -950,6 +961,7 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
       yield INIT;
       await useSkill(options, SKILL);
       await askSpecialist(options, "agent-1");
+      yield assistantMessage("msg_2", [{ id: "so-1", name: "StructuredOutput", input: CLEAN }]);
       await preToolUse(options, "StructuredOutput", CLEAN, "so-1");
       afterConclusion = await preToolUse(options, "Agent", SRE, "agent-2");
       yield DONE;
@@ -968,11 +980,10 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
       // CLI が assistant のメッセージを流すより先に、hook を Agent・StructuredOutput の順で呼んだ場合
       await askSpecialist(options, "agent-1");
       await preToolUse(options, "StructuredOutput", CLEAN, "so-1");
-      yield {
-        type: "assistant",
-        parent_tool_use_id: null,
-        message: { content: [{ type: "tool_use", id: "agent-1", name: "Agent", input: SECURITY }, { type: "tool_use", id: "so-1", name: "StructuredOutput", input: CLEAN }] },
-      };
+      yield assistantMessage("msg_1", [
+        { id: "agent-1", name: "Agent", input: SECURITY },
+        { id: "so-1", name: "StructuredOutput", input: CLEAN },
+      ]);
       yield DONE;
     });
 
@@ -984,14 +995,13 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
     const { review } = runner(async function* (options) {
       yield INIT;
       await useSkill(options, SKILL);
-      yield {
-        type: "assistant",
-        parent_tool_use_id: null,
-        message: { content: [{ type: "tool_use", id: "agent-1", name: "Agent", input: SECURITY }, { type: "tool_use", id: "so-1", name: "StructuredOutput", input: CLEAN }] },
-      };
+      yield assistantMessage("msg_1", [
+        { id: "agent-1", name: "Agent", input: SECURITY },
+        { id: "so-1", name: "StructuredOutput", input: CLEAN },
+      ]);
       await askSpecialist(options, "agent-1");
       first = await preToolUse(options, "StructuredOutput", CLEAN, "so-1");
-      yield { type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "tool_use", id: "so-2", name: "StructuredOutput", input: CLEAN }] } };
+      yield assistantMessage("msg_2", [{ id: "so-2", name: "StructuredOutput", input: CLEAN }]);
       await preToolUse(options, "StructuredOutput", CLEAN, "so-2");
       yield DONE;
     });
@@ -1007,16 +1017,51 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
       yield INIT;
       await useSkill(options, SKILL);
       await askSpecialist(options, "agent-1");
-      yield {
-        type: "assistant",
-        parent_tool_use_id: "agent-1",
-        message: { content: [{ type: "tool_use", id: "inner", name: "Agent", input: SECURITY }, { type: "tool_use", id: "so-1", name: "StructuredOutput", input: CLEAN }] },
-      };
+      yield assistantMessage(
+        "msg_2",
+        [
+          { id: "inner", name: "Agent", input: SECURITY },
+          { id: "so-inner", name: "StructuredOutput", input: CLEAN },
+        ],
+        "agent-1",
+      );
+      yield assistantMessage("msg_2", [{ id: "so-1", name: "StructuredOutput", input: CLEAN }]);
       await preToolUse(options, "StructuredOutput", CLEAN, "so-1");
       yield DONE;
     });
 
     expect(await review(PR, () => {})).toMatchObject({ ok: true });
+  });
+
+  it("CLI が 1 回の応答を同じ message.id の別のメッセージに分けて流しても、Agent と同じ応答のまとめは通さない", async () => {
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      yield assistantMessage("msg_1", [{ id: "agent-1", name: "Agent", input: SECURITY }]);
+      await askSpecialist(options, "agent-1");
+      // まとめのブロックが流れに届くより先に、CLI がまとめの hook を呼んで受け付けた場合
+      await preToolUse(options, "StructuredOutput", CLEAN, "so-1");
+      yield assistantMessage("msg_1", [{ id: "so-1", name: "StructuredOutput", input: CLEAN }]);
+      yield DONE;
+    });
+
+    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "specialists-unfinished", specialists: { concludedAlongsideLaunch: 1 } });
+  });
+
+  it("StructuredOutput の hook が tool_use の ID なしで来たら、組を確かめられないので断る", async () => {
+    let decision: unknown;
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      await askSpecialist(options, "agent-1");
+      const [hook] = options.hooks.PreToolUse[0]?.hooks ?? [];
+      decision = await hook?.({ tool_name: "StructuredOutput", tool_input: CLEAN }, undefined, { signal: new AbortController().signal });
+      yield DONE;
+    });
+
+    await review(PR, () => {});
+
+    expect(decision).toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
   });
 
   it("専門レビュワーを 1 つも起動していなければ、StructuredOutput を断る", async () => {

@@ -11,6 +11,7 @@ export type SpecialistReport = {
   backgroundTasksLeft: number;
   launchedAfterConclusion: number;
   concludedAlongsideLaunch: number;
+  concludedUnverified: number;
   runs: { type: string; durationMs?: number; tokens?: number }[];
 };
 
@@ -28,8 +29,10 @@ export class SpecialistLedger {
   private backgroundTasksLeft = 0;
   private concluded = false;
   private launchedAfterConclusion = 0;
-  // 専門レビュワーを頼んだのと同じ assistant のメッセージに書かれたまとめの ID と、受け付けたまとめの ID
-  private readonly writtenAlongsideLaunch = new Set<string>();
+  // 専門レビュワーを頼んだ API 応答の message.id、まとめの ID から書かれた応答の message.id（無ければ null）、受け付けたまとめの ID
+  private readonly launchResponses = new Set<string>();
+  private launchWithoutResponseId = false;
+  private readonly conclusionResponses = new Map<string, string | null>();
   private readonly accepted = new Set<string>();
 
   constructor(private readonly warn: (...args: unknown[]) => void = console.warn) {}
@@ -63,23 +66,27 @@ export class SpecialistLedger {
    * まとめ（StructuredOutput）を受け付けたことを記録する。以後の起動は断らせ、起きたら数える。
    * 理由: まとめは受け付けた時点の結果だけで書かれている。そのあとに足した専門レビュワーの結果は、まとめに入っていないため
    */
-  conclude(toolUseId?: string): void {
+  conclude(toolUseId: string): void {
     this.concluded = true;
-    if (toolUseId !== undefined) this.accepted.add(toolUseId);
+    this.accepted.add(toolUseId);
   }
 
   /**
-   * レビュー役（subagent でない）の assistant のメッセージを読み、専門レビュワーを頼んだのと同じメッセージに書かれたまとめを覚える。
-   * 理由: そのまとめは、専門レビュワーの結果を見る前に書かれている。CLI が同じメッセージの Agent を最後まで動かしてから
-   * まとめの hook を呼ぶと、hook の時点では数がそろって見えるため、メッセージの組で確かめる
+   * レビュー役（subagent でない）の assistant のメッセージを読み、専門レビュワーとまとめが、どの API 応答（message.id）で頼まれたかを覚える。
+   * 理由: 専門レビュワーと同じ応答に書かれたまとめは、結果を見る前に書かれている。CLI が同じ応答の Agent を最後まで動かしてから
+   * まとめの hook を呼ぶと、hook の時点では数がそろって見えるため、応答の組で確かめる。
+   * SDK のメッセージ単位でなく message.id で見る理由: CLI は 1 回の応答のブロックを、同じ message.id の別のメッセージに分けて流すため
    */
-  observeAssistantMessage(content: readonly unknown[]): void {
-    const blocks = content.filter((block): block is { type: "tool_use"; id: string; name: string } => {
+  observeAssistantMessage(responseId: string | undefined, content: readonly unknown[]): void {
+    for (const block of content) {
       const { type, id, name } = (block ?? {}) as Record<string, unknown>;
-      return type === "tool_use" && typeof id === "string" && typeof name === "string";
-    });
-    if (!blocks.some((block) => isSubagentTool(block.name))) return;
-    for (const block of blocks) if (block.name === STRUCTURED_OUTPUT) this.writtenAlongsideLaunch.add(block.id);
+      if (type !== "tool_use" || typeof id !== "string" || typeof name !== "string") continue;
+      if (isSubagentTool(name)) {
+        if (responseId === undefined) this.launchWithoutResponseId = true;
+        else this.launchResponses.add(responseId);
+      }
+      if (name === STRUCTURED_OUTPUT) this.conclusionResponses.set(id, responseId ?? null);
+    }
   }
 
   canLaunch(): boolean {
@@ -97,20 +104,23 @@ export class SpecialistLedger {
 
   /** まとめ（StructuredOutput）を受け付けてよいか。背景の仕事の数は result の時点でしか分からないので、ここでは見ない */
   canConclude(toolUseId?: string): boolean {
-    if (toolUseId !== undefined && this.writtenAlongsideLaunch.has(toolUseId)) return false;
-    const report = this.report();
-    return this.calls.size > 0 && report.statuses.noResult === 0 && report.statuses.asyncLaunched === 0 && this.typesWithoutResult() === 0;
+    // まだ流れに見えていないまとめはここでは通す。受け付けたあと、result の時点で必ず突き合わせる
+    const pairing = toolUseId === undefined ? undefined : this.pairing(toolUseId);
+    if (pairing === "alongside" || pairing === "unverified") return false;
+    const { statuses } = this.report();
+    // 見たことのない status を救わない理由: async_launched と同じく、結果を待つ形で動いたかを確かめられないため
+    return this.calls.size > 0 && statuses.noResult === 0 && statuses.asyncLaunched === 0 && statuses.unknown === 0 && this.typesWithoutResult() === 0;
   }
 
   /** 結果がそろっていなければ、数だけを書いた失敗の文を返す。原因を言い切らない理由: 同じ数でも原因は版や状況で変わりうるため */
   unfinished(): string | undefined {
-    if (this.canConclude() && this.backgroundTasksLeft === 0 && this.launchedAfterConclusion === 0 && this.concludedAlongsideLaunch() === 0) return undefined;
-    const { launched, completed, statuses, backgroundTasksLeft } = this.report();
+    const { launched, completed, statuses, backgroundTasksLeft, concludedAlongsideLaunch, concludedUnverified } = this.report();
+    if (this.canConclude() && backgroundTasksLeft === 0 && this.launchedAfterConclusion === 0 && concludedAlongsideLaunch === 0 && concludedUnverified === 0) return undefined;
     return (
       "専門レビュワーの結果がそろわないまま、レビュー役が結果を返しました（" +
       `起動 ${this.calls.size} 回・${Object.keys(launched).length} 種類、completed ${completed}、結果の無い種類 ${this.typesWithoutResult()}、` +
       `async_launched ${statuses.asyncLaunched}、見たことのない status ${statuses.unknown}、結果が来ていない ${statuses.noResult}、失敗 ${statuses.failed}、` +
-      `残った背景の仕事 ${backgroundTasksLeft}、まとめのあとの起動 ${this.launchedAfterConclusion}、頼んだのと同じメッセージのまとめ ${this.concludedAlongsideLaunch()}）`
+      `残った背景の仕事 ${backgroundTasksLeft}、まとめのあとの起動 ${this.launchedAfterConclusion}、頼んだのと同じメッセージのまとめ ${concludedAlongsideLaunch}、組を確かめられないまとめ ${concludedUnverified}）`
     );
   }
 
@@ -127,12 +137,24 @@ export class SpecialistLedger {
       else statuses.failed += 1;
     }
     return { launched, completed, statuses, backgroundTasksLeft: this.backgroundTasksLeft, launchedAfterConclusion: this.launchedAfterConclusion,
-      concludedAlongsideLaunch: this.concludedAlongsideLaunch(),
+      concludedAlongsideLaunch: this.acceptedWith("alongside"),
+      concludedUnverified: this.acceptedWith("unverified") + this.acceptedWith("unseen"),
       runs: [...this.runs] };
   }
 
-  private concludedAlongsideLaunch(): number {
-    return [...this.accepted].filter((id) => this.writtenAlongsideLaunch.has(id)).length;
+  /**
+   * まとめと専門レビュワーの応答の組。message.id の無い応答があれば unverified にする。
+   * 理由: 組を確かめられないまとめを、別の応答のものとして通さないため（失敗の側に倒す）
+   */
+  private pairing(toolUseId: string): "alongside" | "separate" | "unverified" | "unseen" {
+    const responseId = this.conclusionResponses.get(toolUseId);
+    if (responseId === undefined) return "unseen";
+    if (responseId === null || this.launchWithoutResponseId) return "unverified";
+    return this.launchResponses.has(responseId) ? "alongside" : "separate";
+  }
+
+  private acceptedWith(pairing: ReturnType<SpecialistLedger["pairing"]>): number {
+    return [...this.accepted].filter((id) => this.pairing(id) === pairing).length;
   }
 
   private typesWithoutResult(): number {

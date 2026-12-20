@@ -38,33 +38,36 @@ ADR-0027 が「レビュー役は `done` と取り違えない」とした見立
 - **不変条件**: verdict を作る道は、すべて「専門レビュワーの結果がそろってから」の守りを通る
 - PreToolUse の hook で、`StructuredOutput` を受け付ける前に、結果がそろったか（下の「そろった」の定義）を確かめる。そろっていなければ deny し、理由に「専門レビュワーの結果をすべて受け取ってから返してください」と書く。モデルは断られた理由を読み、専門レビュワーの結果を待つか、失敗したものをやり直してから、もう一度呼べる
 - `StructuredOutput` を受け付けたら、そのあとの専門レビュワーの起動は deny する。まとめは受け付けた時点の結果だけで書かれている。同じメッセージで `StructuredOutput` を Agent より先に並べると、あとから足した専門レビュワー（webapp-review の手順 4 の検証など）の結果は、まとめに入らないため。それでも受け付けたあとに起動したものがあれば数え（`launchedAfterConclusion`）、結果のあとの突き合わせで失敗にする
-- 専門レビュワーを頼んだのと同じ assistant のメッセージに書かれたまとめは、通さない。そのまとめは結果を見る前に書かれている。CLI が同じメッセージの Agent を最後まで動かしてから `StructuredOutput` の hook を呼ぶと、hook の時点では数がそろって見えるので、数だけでは見分けられない。そこで、レビュー役（`parent_tool_use_id` が無いもの）の assistant のメッセージを流れの中で読み、Agent と同じメッセージにある `StructuredOutput` の ID を覚える
-  - 流れの中で先に見えていれば、hook でそのまとめを断る。モデルは結果を受け取ったあとの別のメッセージで書き直せる
-  - hook が先に呼ばれて受け付けていても、流れの中では assistant のメッセージが `result` より必ず先に届く。受け付けたまとめが同じメッセージのものなら、事後の突き合わせで失敗にする（`concludedAlongsideLaunch`）。hook の呼ばれる時機に頼らずに守るため
+- 専門レビュワーの Agent と同じ API 応答に書かれたまとめは、通さない。そのまとめは結果を見る前に書かれている。CLI が同じ応答の Agent を最後まで動かしてから `StructuredOutput` の hook を呼ぶと、hook の時点では数がそろって見えるので、数だけでは見分けられない
+  - **不変条件**: 受け付けるまとめは、どの専門レビュワーの Agent とも別の API 応答（別の `message.id`）にあり、その応答は専門レビュワーの結果を受け取ったあとに来ている。Agent は同期で動くので、別の応答はその前の応答の tool_result を受け取ってからでないと来ない
+  - 見分けは、SDK のメッセージ単位でなく `message.id` 単位で行う。CLI は 1 回の応答のブロックを、同じ `message.id` の別のメッセージに分けて流すため（下の「CLI で確かめたこと」）。レビュー役（`parent_tool_use_id` が無いもの）の assistant のメッセージを流れの中で読み、Agent の tool_use があった `message.id` の集合と、`StructuredOutput` の tool_use ごとの `message.id` を覚える。どちらが先に流れても、突き合わせは判定のときに行う
+  - 流れの中で先に見えていれば、hook でそのまとめを断る。モデルは結果を受け取ったあとの別の応答で書き直せる
+  - PreToolUse の時点で、まとめの `message.id` が引けるとは限らない。hook が先に呼ばれて受け付けていても、流れの中では assistant のメッセージが `result` より必ず先に届く。受け付けたまとめが Agent と同じ応答のものなら、事後の突き合わせで失敗にする（`concludedAlongsideLaunch`）
+  - 組を確かめられないものは、失敗の側に倒す（`concludedUnverified`）。受け付けたまとめが流れに見えていない、まとめの応答に `message.id` が無い、専門レビュワーを頼んだ応答に `message.id` が無い、のどれか。`StructuredOutput` の hook が tool_use の ID なしで来たときも、組を確かめられないので断る
 - 構造化の結果が無いときに、最後の文の中の JSON を拾って verdict にする救済の道はやめる。この道は `StructuredOutput` の守りを通らないため。構造化の結果が無ければ `not-structured` の失敗にする
 - 結果のあとの数の突き合わせ（下の検出）も残し、守りを二重にする
 
 ### 「そろった」の数え方（種類ごと）
 
 - hook で、起動を許した専門レビュワーの呼び出し（PreToolUse）を、tool_use の ID と種類（`subagent_type`。`yutaura-toolkit:` の頭は外す）で覚える
-- PostToolUse の `tool_response.status` が `completed` なら完了、`async_launched` なら背景に回ったもの、ほかの値なら見たことのない status として数える（見たことのない値は `console.warn` に出す）。PostToolUseFailure が来たら失敗した呼び出しとして数える。どれも来ていないものは「結果が来ていない」とする
+- PostToolUse の `tool_response.status` が `completed` なら完了、`async_launched` なら背景に回ったもの、ほかの値なら見たことのない status として数える（見たことのない値は `console.warn` に出す。`async_launched` と同じく、同じ種類の `completed` があっても救わない。結果を待つ形で動いたかを確かめられないため）。PostToolUseFailure が来たら失敗した呼び出しとして数える。どれも来ていないものは「結果が来ていない」とする
 - 次の全部を満たすとき、そろったとする
   - 専門レビュワーを 1 つ以上起動している。webapp-review は専門レビュワーの結果をまとめる skill で、専門レビュワーを通さないまとめは webapp-review の結果として渡せないため
   - 結果が来ていない呼び出しが 0 件
   - 起動した種類のそれぞれに、`completed` の結果が 1 つ以上ある。失敗した呼び出しは、同じ種類のやり直しが成功すれば救われる。段の側にやり直しの仕組みは足さない。レビュー役が `StructuredOutput` を断られて、自分でやり直せるため
-  - `async_launched` を一度も見ていない。見たら、やり直しが成功しても救わない。根の対策（変数）が破れたことを意味し、同じことがまた起きうるため
+  - `async_launched` も見たことのない status も一度も見ていない。見たら、やり直しが成功しても救わない。根の対策（変数）が破れたことを意味し、同じことがまた起きうるため
 
 ### 結果がそろっていないレビューを通さない（検出）
 
 レビュー役が結果を返したとき、そろっていない、または `result` の時点で背景の仕事の一覧（`background_tasks_changed`。`ambient` を除く。ADR-0027 の担当の安全網と同じ読み方）が空でなければ、結果が読めても `passed` にしない。決まったコード `specialists-unfinished` の失敗にする。失敗は既存の扱いどおり `outcome="failed"`・`escalate="true"` になり、チーフは自分で webapp-review をかけ直せる。
 
-- 失敗の文には原因を言い切らず、数だけを書く（起動の回数と種類の数・completed・結果の無い種類・`async_launched`・見たことのない status・結果が来ていない・失敗・残った背景の仕事・まとめのあとの起動・頼んだのと同じメッセージのまとめ）。同じ数でも、原因は版や状況で変わりうるため
+- 失敗の文には原因を言い切らず、数だけを書く（起動の回数と種類の数・completed・結果の無い種類・`async_launched`・見たことのない status・結果が来ていない・失敗・残った背景の仕事・まとめのあとの起動・頼んだのと同じメッセージのまとめ・組を確かめられないまとめ）。同じ数でも、原因は版や状況で変わりうるため
 - `result` が `is_error` なら、背景の仕事より先にそれを見て `reviewer-error` にする
 - 確かめる順は、`result` を読むときに背景の仕事、そのあと今までのレビュー役の失敗（`skill-not-used` など）、最後に数の突き合わせとする
 
 ### 記録
 
-- レビュー役の 1 回の結果（成功でも失敗でも）に、専門レビュワーの記録（`specialists`）を載せ、レビューの回のログ（`review round`）に出す。中身は、起動した種類ごとの数、`completed` の数、status ごとの数（`asyncLaunched`・`unknown`・`noResult`・`failed`）、`result` の時点で残っていた背景の仕事の数、まとめを受け付けたあとに起動した数、専門レビュワーを頼んだのと同じメッセージに書かれて受け付けたまとめの数、専門レビュワーごとの `totalDurationMs` と `totalTokens`
+- レビュー役の 1 回の結果（成功でも失敗でも）に、専門レビュワーの記録（`specialists`）を載せ、レビューの回のログ（`review round`）に出す。中身は、起動した種類ごとの数、`completed` の数、status ごとの数（`asyncLaunched`・`unknown`・`noResult`・`failed`）、`result` の時点で残っていた背景の仕事の数、まとめを受け付けたあとに起動した数、専門レビュワーと同じ API 応答に書かれて受け付けたまとめの数、組を確かめられずに受け付けたまとめの数、専門レビュワーごとの `totalDurationMs` と `totalTokens`
 
 ### CLI で確かめたこと
 
@@ -74,6 +77,7 @@ ADR-0027 が「レビュー役は `done` と取り違えない」とした見立
 - 変数なしで呼ぶと、`{ status: "async_launched", isAsync: true, agentId, … }` で来る。`background_tasks_changed` も届く
 - subagent が API エラーで終わると、PostToolUse は来ず、PostToolUseFailure が `error` の文とともに来る
 - `tools: ["Read","Grep","Glob","Agent","Skill"]` と `outputFormat` を渡すと、メインの道具は `Agent`・`Glob`・`Grep`・`Read`・`Skill`・`StructuredOutput`（と遅延読み込みの置き場所）になる
+- 1 回の応答に text・Agent・`StructuredOutput` を並べて返すと、CLI はブロックごとに別の `SDKAssistantMessage` で流す。`message.id` はどれも同じ（台本で付けた `msg_1`）。流れの順は「Agent のブロック → Agent の PreToolUse → `StructuredOutput` のブロック → その PreToolUse → その PostToolUse → Agent の PostToolUse（completed）」だった。この版では `StructuredOutput` の hook は Agent が走っている間に呼ばれたが、これは保証されていないので、事後の突き合わせに頼る
 - `StructuredOutput` の呼び出しも PreToolUse を通る。deny すると、CLI はモデルに `StructuredOutput` を呼ぶよう重ねて促す。呼ばないまま終わると、`structured_output` の無い `result` になる
 
 ### 変えないこと

@@ -109,7 +109,7 @@ describe("SpecialistLedger", () => {
     ledger.finish("t1", completed("security-reviewer"));
 
     expect(ledger.unfinished()).toBe(
-      "専門レビュワーの結果がそろわないまま、レビュー役が結果を返しました（起動 3 回・2 種類、completed 1、結果の無い種類 1、async_launched 0、見たことのない status 0、結果が来ていない 2、失敗 0、残った背景の仕事 0、まとめのあとの起動 0、頼んだのと同じメッセージのまとめ 0）",
+      "専門レビュワーの結果がそろわないまま、レビュー役が結果を返しました（起動 3 回・2 種類、completed 1、結果の無い種類 1、async_launched 0、見たことのない status 0、結果が来ていない 2、失敗 0、残った背景の仕事 0、まとめのあとの起動 0、頼んだのと同じメッセージのまとめ 0、組を確かめられないまとめ 0）",
     );
   });
 
@@ -130,6 +130,7 @@ describe("SpecialistLedger", () => {
       backgroundTasksLeft: 0,
       launchedAfterConclusion: 0,
       concludedAlongsideLaunch: 0,
+      concludedUnverified: 0,
       runs: [
         { type: "security-reviewer", durationMs: 1000, tokens: 2000 },
         { type: "sre-reviewer", durationMs: 3000, tokens: 4000 },
@@ -141,7 +142,7 @@ describe("SpecialistLedger", () => {
     const { ledger } = quietLedger();
     ledger.launch("t1", SECURITY);
     ledger.finish("t1", completed("security-reviewer"));
-    ledger.conclude();
+    ledger.conclude("so-1");
     ledger.launch("t2", SRE);
     ledger.finish("t2", completed("sre-reviewer"));
 
@@ -158,7 +159,7 @@ describe("SpecialistLedger", () => {
 
   it("専門レビュワーを頼んだのと同じメッセージに書かれたまとめを受け付けたら、結果がそろっていても、まとめが通らない", () => {
     const { ledger } = quietLedger();
-    ledger.observeAssistantMessage([
+    ledger.observeAssistantMessage("msg_1", [
       { type: "tool_use", id: "t1", name: "Agent", input: SECURITY },
       { type: "tool_use", id: "so-1", name: "StructuredOutput", input: {} },
     ]);
@@ -174,7 +175,7 @@ describe("SpecialistLedger", () => {
     const { ledger } = quietLedger();
     ledger.launch("t1", SECURITY);
     ledger.finish("t1", completed("security-reviewer"));
-    ledger.observeAssistantMessage([
+    ledger.observeAssistantMessage("msg_2", [
       { type: "tool_use", id: "t2", name: "Agent", input: SRE },
       { type: "tool_use", id: "so-1", name: "StructuredOutput", input: {} },
     ]);
@@ -184,13 +185,79 @@ describe("SpecialistLedger", () => {
 
   it("結果を受け取ったあとの別のメッセージに書かれたまとめは、受け付けてよい", () => {
     const { ledger } = quietLedger();
-    ledger.observeAssistantMessage([{ type: "tool_use", id: "t1", name: "Agent", input: SECURITY }]);
+    ledger.observeAssistantMessage("msg_1", [{ type: "tool_use", id: "t1", name: "Agent", input: SECURITY }]);
     ledger.launch("t1", SECURITY);
     ledger.finish("t1", completed("security-reviewer"));
-    ledger.observeAssistantMessage([{ type: "tool_use", id: "so-1", name: "StructuredOutput", input: {} }]);
+    ledger.observeAssistantMessage("msg_2", [{ type: "tool_use", id: "so-1", name: "StructuredOutput", input: {} }]);
     ledger.conclude("so-1");
 
     expect(ledger.canConclude("so-1")).toBe(true);
     expect(ledger.unfinished()).toBeUndefined();
+  });
+
+  it("CLI が 1 回の応答を、ブロックごとに別のメッセージ（同じ message.id）で流しても、Agent と同じ応答のまとめを通さない", () => {
+    const { ledger } = quietLedger();
+    ledger.observeAssistantMessage("msg_1", [{ type: "text", text: "考えます" }]);
+    ledger.observeAssistantMessage("msg_1", [{ type: "tool_use", id: "t1", name: "Agent", input: SECURITY }]);
+    ledger.launch("t1", SECURITY);
+    ledger.observeAssistantMessage("msg_1", [{ type: "tool_use", id: "so-1", name: "StructuredOutput", input: {} }]);
+    ledger.finish("t1", completed("security-reviewer"));
+    ledger.conclude("so-1");
+
+    expect(ledger.canConclude("so-1")).toBe(false);
+    expect(ledger.unfinished()).toContain("頼んだのと同じメッセージのまとめ 1");
+  });
+
+  it("まとめが先に流れ、同じ応答の Agent があとから流れても、同じ応答のまとめとみなす", () => {
+    const { ledger } = quietLedger();
+    ledger.observeAssistantMessage("msg_1", [{ type: "tool_use", id: "so-1", name: "StructuredOutput", input: {} }]);
+    ledger.observeAssistantMessage("msg_1", [{ type: "tool_use", id: "t1", name: "Agent", input: SECURITY }]);
+    ledger.launch("t1", SECURITY);
+    ledger.finish("t1", completed("security-reviewer"));
+    ledger.conclude("so-1");
+
+    expect(ledger.report().concludedAlongsideLaunch).toBe(1);
+  });
+
+  it("message.id の無いメッセージに書かれたまとめは、組を確かめられないので通さない", () => {
+    const { ledger } = quietLedger();
+    ledger.observeAssistantMessage("msg_1", [{ type: "tool_use", id: "t1", name: "Agent", input: SECURITY }]);
+    ledger.launch("t1", SECURITY);
+    ledger.finish("t1", completed("security-reviewer"));
+    ledger.observeAssistantMessage(undefined, [{ type: "tool_use", id: "so-1", name: "StructuredOutput", input: {} }]);
+
+    expect(ledger.canConclude("so-1")).toBe(false);
+    ledger.conclude("so-1");
+    expect(ledger.unfinished()).toContain("組を確かめられないまとめ 1");
+  });
+
+  it("message.id の無いメッセージで専門レビュワーを頼んでいたら、まとめの組を確かめられないので通さない", () => {
+    const { ledger } = quietLedger();
+    ledger.observeAssistantMessage(undefined, [{ type: "tool_use", id: "t1", name: "Agent", input: SECURITY }]);
+    ledger.launch("t1", SECURITY);
+    ledger.finish("t1", completed("security-reviewer"));
+    ledger.observeAssistantMessage("msg_2", [{ type: "tool_use", id: "so-1", name: "StructuredOutput", input: {} }]);
+    ledger.conclude("so-1");
+
+    expect(ledger.unfinished()).toContain("組を確かめられないまとめ 1");
+  });
+
+  it("受け付けたまとめが流れの中に見えていなければ、組を確かめられないので通さない", () => {
+    const { ledger } = quietLedger();
+    ledger.launch("t1", SECURITY);
+    ledger.finish("t1", completed("security-reviewer"));
+    ledger.conclude("so-1");
+
+    expect(ledger.report().concludedUnverified).toBe(1);
+  });
+
+  it("見たことのない status を一度でも見たら、同じ種類の completed があっても、まとめてよいとしない", () => {
+    const { ledger } = quietLedger();
+    ledger.launch("t1", SECURITY);
+    ledger.finish("t1", { status: "remote_launched" });
+    ledger.launch("t2", SECURITY);
+    ledger.finish("t2", completed("security-reviewer"));
+
+    expect(ledger.canConclude()).toBe(false);
   });
 });
