@@ -93,18 +93,27 @@ function runner(script: Script, extra: Extra = {}) {
   return { review, calls, workspaces, removed };
 }
 
-async function preToolUse(options: ReviewQueryOptions, toolName: string, toolInput: Record<string, unknown>) {
+async function preToolUse(options: ReviewQueryOptions, toolName: string, toolInput: Record<string, unknown>, toolUseId = "t-1") {
   const [matcher] = options.hooks.PreToolUse;
   const [hook] = matcher?.hooks ?? [];
   if (hook === undefined) throw new Error("PreToolUse の hook がありません");
-  return hook({ tool_name: toolName, tool_input: toolInput }, "t-1", { signal: new AbortController().signal });
+  return hook({ tool_name: toolName, tool_input: toolInput }, toolUseId, { signal: new AbortController().signal });
 }
 
-/** webapp-review を呼んでから結果を返す */
+const SECURITY = { subagent_type: "security-reviewer", description: "security", prompt: "見てください" };
+
+/** 専門レビュワーを頼み、結果が返る（PreToolUse と、status が completed の PostToolUse の両方が来る） */
+async function askSpecialist(options: ReviewQueryOptions, toolUseId: string, input: Record<string, unknown> = SECURITY) {
+  await preToolUse(options, "Agent", input, toolUseId);
+  await postToolUse(options, "Agent", input, toolUseId, { status: "completed", content: [{ type: "text", text: "指摘なし" }] });
+}
+
+/** webapp-review を呼び、専門レビュワーの結果を受け取ってから結果を返す */
 function reviews(result: Record<string, unknown>): Script {
   return async function* (options) {
     yield INIT;
     await useSkill(options, SKILL);
+    await askSpecialist(options, "agent-1");
     yield { type: "result", subtype: "success", is_error: false, result: "", ...result };
   };
 }
@@ -140,7 +149,7 @@ describe("createReviewRunner", () => {
 
     await review(PR, () => {});
 
-    expect(calls[0]?.options.env).toEqual({ HOME: "/home/someone" });
+    expect(calls[0]?.options.env).toEqual({ HOME: "/home/someone", CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1" });
   });
 
   it.each(["security-reviewer", "sre-reviewer"])("必須の専門レビュワー（%s）を写せなければ、レビュー役を起こさずに plugin-missing で失敗にする", async (name) => {
@@ -178,7 +187,7 @@ describe("createReviewRunner", () => {
     expect(calls[0]?.prompt).toContain("yutaura-toolkit:webapp-review");
     expect(calls[0]?.options.cwd).toBe(join(String(workspaces[0]?.dir), "checkout"));
     expect(calls[0]?.options.sessionId).toBe("review-session");
-    expect(calls[0]?.options.env).toEqual({ HOME: "/home/someone" });
+    expect(calls[0]?.options.env).toEqual({ HOME: "/home/someone", CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1" });
   });
 
   it("banto が取った差分と PR の情報を読むだけのファイルに置き、その置き場所だけをレビュー役に読める範囲として渡し、終わったら消す", async () => {
@@ -538,11 +547,11 @@ async function useSkill(options: ReviewQueryOptions, input: Record<string, unkno
   await postToolUse(options, "Skill", input);
 }
 
-async function postToolUse(options: ReviewQueryOptions, toolName: string, toolInput: Record<string, unknown>) {
+async function postToolUse(options: ReviewQueryOptions, toolName: string, toolInput: Record<string, unknown>, toolUseId = "t-1", toolResponse: unknown = {}) {
   const [matcher] = options.hooks.PostToolUse ?? [];
   const [hook] = matcher?.hooks ?? [];
   if (hook === undefined) throw new Error("PostToolUse の hook がありません");
-  return hook({ tool_name: toolName, tool_input: toolInput }, "t-1", { signal: new AbortController().signal });
+  return hook({ tool_name: toolName, tool_input: toolInput, tool_response: toolResponse }, toolUseId, { signal: new AbortController().signal });
 }
 
 /** webapp-review と banto の決まりの skill を呼び、決まりの skill が成功してから結果を返す */
@@ -550,6 +559,7 @@ function reviewsWithBantoRules(result: Record<string, unknown>): Script {
   return async function* (options) {
     yield BANTO_INIT;
     await useSkill(options, SKILL);
+    await askSpecialist(options, "agent-1");
     await preToolUse(options, "Skill", BANTO_SKILL);
     await postToolUse(options, "Skill", BANTO_SKILL);
     yield { type: "result", subtype: "success", is_error: false, result: "", ...result };
@@ -796,3 +806,112 @@ describe("webapp-review が読み込まれ、成功したことの確かめ", ()
   });
 });
 
+
+describe("専門レビュワーの結果がそろってからまとめさせる（ADR-0038）", () => {
+  const SRE = { subagent_type: "yutaura-toolkit:sre-reviewer", description: "sre", prompt: "見てください" };
+  const DONE = { type: "result", subtype: "success", is_error: false, result: "", structured_output: CLEAN };
+
+  it("レビュー役の env に、背景の仕事を止める変数を、banto の環境の値より優先して入れる", async () => {
+    const { review, calls } = runner(reviews({ structured_output: CLEAN }), { env: { HOME: "/home/someone", CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "0" } });
+
+    await review(PR, () => {});
+
+    expect(calls[0]?.options.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS).toBe("1");
+  });
+
+  it("変数では止まらない背景の道具（Monitor・cron・ScheduleWakeup・Workflow）を道具の一覧から外す", async () => {
+    const { review, calls } = runner(reviews({ structured_output: CLEAN }));
+
+    await review(PR, () => {});
+
+    expect(calls[0]?.options.disallowedTools).toEqual(expect.arrayContaining(["Monitor", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "Workflow"]));
+  });
+
+  it("専門レビュワーが背景で起動されたまま（結果が async_launched）まとめを返したら、指摘が無くても通さずに失敗にする", async () => {
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      await preToolUse(options, "Agent", SECURITY, "agent-1");
+      await postToolUse(options, "Agent", SECURITY, "agent-1", { status: "async_launched", agentId: "a-1", description: "security", prompt: "x" });
+      yield DONE;
+    });
+
+    expect(await review(PR, () => {})).toMatchObject({
+      ok: false,
+      reason: "specialists-unfinished",
+      error: expect.stringContaining("専門レビュワーの結果を待たずに終わった"),
+      files: ["src/a.ts"],
+    });
+  });
+
+  it("起動した専門レビュワーのうち 1 つでも結果が返らないまままとめを返したら、失敗にする", async () => {
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      await askSpecialist(options, "agent-1");
+      await preToolUse(options, "Agent", SRE, "agent-2");
+      yield DONE;
+    });
+
+    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "specialists-unfinished", error: expect.stringContaining("2 つのうち 1 つ") });
+  });
+
+  it("専門レビュワーの結果がそろっていても、背景の仕事が残ったまままとめを返したら、失敗にする", async () => {
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      await askSpecialist(options, "agent-1");
+      yield { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "x", task_type: "local_agent" }] };
+      yield DONE;
+    });
+
+    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "specialists-unfinished", error: expect.stringContaining("背景の仕事") });
+  });
+
+  it("背景の仕事の一覧が空に戻っていれば、背景の仕事が残ったとはみなさない", async () => {
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      await askSpecialist(options, "agent-1");
+      yield { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "x", task_type: "local_agent" }] };
+      yield { type: "system", subtype: "background_tasks_changed", tasks: [] };
+      yield DONE;
+    });
+
+    expect(await review(PR, () => {})).toMatchObject({ ok: true });
+  });
+
+  it("専門レビュワーを 1 つも起動せずにまとめを返したら、失敗にする", async () => {
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      yield DONE;
+    });
+
+    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "specialists-unfinished", error: expect.stringContaining("1 つも") });
+  });
+
+  it("断った subagent（専門レビュワーでないもの）は、起動したものと数えない", async () => {
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      await askSpecialist(options, "agent-1");
+      await preToolUse(options, "Agent", { subagent_type: "general-purpose", prompt: "x" }, "agent-2");
+      yield DONE;
+    });
+
+    expect(await review(PR, () => {})).toMatchObject({ ok: true });
+  });
+
+  it("起動したすべての専門レビュワーの結果が返っていれば、結果を通す", async () => {
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      await askSpecialist(options, "agent-1");
+      await askSpecialist(options, "agent-2", SRE);
+      yield DONE;
+    });
+
+    expect(await review(PR, () => {})).toMatchObject({ ok: true, verdict: { temperature: "問題なし" } });
+  });
+});

@@ -1,5 +1,6 @@
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { activeTasks, BACKGROUND_TASKS_CHANGED, BACKGROUND_TOOLS, NO_BACKGROUND_ENV } from "./agent";
 import { BANTO_REVIEW_PLUGIN_NAME, BANTO_REVIEW_SKILL, isBantoPullRequest } from "./banto-review";
 import { workerEnv } from "./env";
 import { errorMessage } from "./error-message";
@@ -21,11 +22,11 @@ import {
   type ReviewVerdict,
 } from "./review";
 import { MATERIALS_DIR, type ReviewWorkspace } from "./review-workspace";
-import { isWebappReviewSkill, REVIEWER_PLUGIN_NAME, reviewerToolDecision, SPECIALIST_REVIEWERS } from "./reviewer-guard";
+import { isSubagentTool, isWebappReviewSkill, REVIEWER_PLUGIN_NAME, reviewerToolDecision, SPECIALIST_REVIEWERS } from "./reviewer-guard";
 
 type DenyDecision = { hookSpecificOutput: { hookEventName: "PreToolUse"; permissionDecision: "deny"; permissionDecisionReason: string } };
 type PreToolUseHook = (input: { tool_name?: unknown; tool_input?: unknown }, toolUseId: string | undefined, options: { signal: AbortSignal }) => Promise<DenyDecision | { hookSpecificOutput?: undefined }>;
-type PostToolUseHook = (input: { tool_name?: unknown; tool_input?: unknown }, toolUseId: string | undefined, options: { signal: AbortSignal }) => Promise<{ hookSpecificOutput?: undefined }>;
+type PostToolUseHook = (input: { tool_name?: unknown; tool_input?: unknown; tool_response?: unknown }, toolUseId: string | undefined, options: { signal: AbortSignal }) => Promise<{ hookSpecificOutput?: undefined }>;
 type ReviewerHooks = { PreToolUse: { hooks: PreToolUseHook[] }[]; PostToolUse?: { hooks: PostToolUseHook[] }[] };
 
 /** レビュー役の Agent SDK の query に渡す設定のうち、banto が使うもの。 */
@@ -109,7 +110,8 @@ const WEBAPP_REVIEW_SKILL = `${REVIEWER_PLUGIN_NAME}:webapp-review`;
 
 // 書き換える道具と Bash を、道具の一覧から外しておく。hook でも断るので二重の守り。
 // mcp__banto はサーバーごと外すルール。mcpServers に渡さないので見えないはずだが、名前が同じ MCP をどこかから拾っても使えないようにする
-const UNAVAILABLE_TOOLS = ["Bash", "Edit", "Write", "NotebookEdit", "MultiEdit", "WebFetch", "WebSearch", "mcp__banto"];
+// 背景の仕事を作る道具も外す（ADR-0038）。変数（NO_BACKGROUND_ENV）では止まらないため
+const UNAVAILABLE_TOOLS = ["Bash", "Edit", "Write", "NotebookEdit", "MultiEdit", "WebFetch", "WebSearch", "mcp__banto", ...BACKGROUND_TOOLS];
 const READING_TOOLS = ["Read", "Grep", "Glob", "Agent", "Task"];
 
 const SUBSCRIPTION_KEY_SOURCE = "none";
@@ -128,7 +130,9 @@ type RunResult = { ok: true; verdict: ReviewVerdict } | Failure;
  * signal は banto を止めるときの合図。来たらレビュー役を止めて aborted で返す
  */
 export function createReviewRunner(options: ReviewRunnerOptions) {
-  const env = reviewerEnv(options.env);
+  // 背景の仕事を止める変数を後ろに置く理由: Agent は既定で背景で動き、レビュー役が専門レビュワーの結果を待たずに
+  // まとめを返せてしまう（ADR-0038）。banto の環境や主人のシェルの値で打ち消されないようにする
+  const env = { ...reviewerEnv(options.env), ...NO_BACKGROUND_ENV };
   const newSessionId = options.newSessionId ?? (() => crypto.randomUUID());
   const timeoutMs = options.timeoutMs ?? REVIEW_TIMEOUT_MS;
 
@@ -180,28 +184,38 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
       const deniedTools: string[] = [];
       let skillUsed = false;
       let bantoSkillUsed = false;
+      // 起動を許した専門レビュワーと、そのうち結果が返ったもの。tool_use の ID で突き合わせる（ADR-0038）
+      const launchedSpecialists = new Set<string>();
+      const finishedSpecialists = new Set<string>();
       // 断るときだけ決定を返す理由: allow を返すと、設定の deny ルールや読む範囲の制限より先に通してしまうため
-      const guard: PreToolUseHook = async ({ tool_name, tool_input }) => {
+      const guard: PreToolUseHook = async ({ tool_name, tool_input }, toolUseId) => {
         const toolName = typeof tool_name === "string" ? tool_name : "";
         const input = typeof tool_input === "object" && tool_input !== null ? (tool_input as Record<string, unknown>) : {};
         // banto の PR のときだけ通す理由: ほかの PR のレビュー役には、banto の決まりの skill を渡していないため
         if (bantoRules && isBantoReviewSkill(toolName, input)) return {};
         const decision = reviewerToolDecision(toolName, input);
-        if (decision.allow) return {};
+        if (decision.allow) {
+          // ID が無いときも数える理由: 結果と突き合わせられないものを、結果が返ったものとして扱わないため
+          if (isSubagentTool(toolName)) launchedSpecialists.add(toolUseId ?? crypto.randomUUID());
+          return {};
+        }
         if (!deniedTools.includes(toolName)) deniedTools.push(toolName);
         return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: decision.reason } };
       };
       // 呼んだかを PreToolUse でなく PostToolUse で数える理由: PostToolUse は呼び出しが成功したときだけ来る。
       // 読み込めていない skill を呼ぶと入力の検査で失敗し、決まりの中身がレビュー役に渡らないまま「呼んだ」ことになるため
       // webapp-review も同じく数える。写した plugin が読み込まれなかったときに、呼び出しの失敗を「呼んだ」と数えないため
-      const confirmSkills: PostToolUseHook = async ({ tool_name, tool_input }) => {
+      // 専門レビュワーは、結果が completed のものだけを返ったと数える。背景で起動されると、PostToolUse は
+      // 結果を待たずに async_launched で来るため
+      const confirmTools: PostToolUseHook = async ({ tool_name, tool_input, tool_response }, toolUseId) => {
         const toolName = typeof tool_name === "string" ? tool_name : "";
         const input = typeof tool_input === "object" && tool_input !== null ? (tool_input as Record<string, unknown>) : {};
         if (isWebappReviewSkill(toolName, input)) skillUsed = true;
         if (bantoRules && isBantoReviewSkill(toolName, input)) bantoSkillUsed = true;
+        if (isSubagentTool(toolName) && toolUseId !== undefined && launchedSpecialists.has(toolUseId) && isCompletedAgent(tool_response)) finishedSpecialists.add(toolUseId);
         return {};
       };
-      const hooks: ReviewerHooks = { PreToolUse: [{ hooks: [guard] }], PostToolUse: [{ hooks: [confirmSkills] }] };
+      const hooks: ReviewerHooks = { PreToolUse: [{ hooks: [guard] }], PostToolUse: [{ hooks: [confirmTools] }] };
       const result = await runReviewer(workspace, plugins, bantoRules, reviewPrompt(pr, paths, bantoRules ? BANTO_REVIEW_SKILL : undefined), hooks, onEvent, signal);
       if (!result.ok) return { ...result, ...known, deniedTools };
       // webapp-review を通さずに返した結果を使わない理由: 専門レビュワーの観点を通さない見立てを、webapp-review の結果として番頭に渡さないため
@@ -209,6 +223,9 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
       if (bantoRules && !bantoSkillUsed) {
         return { ok: false, reason: "skill-not-used", error: `レビュー役が banto の決まりのスキル（${BANTO_REVIEW_SKILL}）を呼ばずに終わりました`, ...known, deniedTools };
       }
+      // まとめの文から「待っている」の印を探さずに数で確かめる理由: 文の言い回しは版やモデルで変わり、印が無いだけで黙って通るため
+      const unfinished = unfinishedSpecialists(launchedSpecialists.size, finishedSpecialists.size);
+      if (unfinished !== undefined) return { ok: false, reason: "specialists-unfinished", error: unfinished, ...known, deniedTools };
       return { ok: true, verdict: confineLocations(result.verdict, materials.files), ...known, deniedTools };
     } finally {
       await options.workspaces.remove(workspace.dir).catch((error: unknown) => console.warn("removing review workspace failed", { dir: workspace.dir, error }));
@@ -273,6 +290,8 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
       else signal?.addEventListener("abort", onAbort, { once: true });
     });
     const iterator = messages[Symbol.asyncIterator]();
+    // SDK の、生きている背景の仕事の一覧。届くたびに置き換える（ADR-0027 の安全網と同じ読み方）
+    let liveBackgroundTasks: string[] = [];
     const stop = () => {
       abortController.abort();
       void iterator.return?.()?.catch(() => {});
@@ -306,6 +325,12 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
           stop();
           return { ok: false, reason: "banto-rules-missing", error: `レビュー役が banto の決まりの skill（${BANTO_REVIEW_SKILL}）を読み込めませんでした` };
         }
+        if (type === "system" && subtype === BACKGROUND_TASKS_CHANGED) liveBackgroundTasks = activeTasks((message as Record<string, unknown>).tasks);
+        // 結果を読む前に確かめる理由: 背景の仕事が残ったままのまとめは、その仕事の結果を入れずに書かれているため
+        if (type === "result" && liveBackgroundTasks.length > 0) {
+          stop();
+          return { ok: false, reason: "specialists-unfinished", error: `${SPECIALISTS_UNFINISHED}（背景の仕事 ${liveBackgroundTasks.length} 件が残っていました）` };
+        }
         if (type === "result") {
           if (is_error === true) return { ok: false, reason: "reviewer-error", error: typeof result === "string" ? result : String(subtype) };
           const verdict = parseVerdict(structured_output) ?? parseVerdict(typeof result === "string" ? result : undefined);
@@ -320,6 +345,23 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
       if (onAbort !== undefined) signal?.removeEventListener("abort", onAbort);
     }
   }
+}
+
+const SPECIALISTS_UNFINISHED = "レビュー役が、専門レビュワーの結果を待たずに終わったため、結果を通しませんでした";
+
+/**
+ * 専門レビュワーの結果がそろっていなければ、失敗の文を返す（ADR-0038）。
+ * 1 つも起動していないときも失敗にする理由: webapp-review は専門レビュワーに頼んで結果をまとめる skill で、
+ * 専門レビュワーを通さないまとめは、webapp-review の結果として番頭に渡せないため
+ */
+function unfinishedSpecialists(launched: number, finished: number): string | undefined {
+  if (launched === 0) return `${SPECIALISTS_UNFINISHED}（専門レビュワーを 1 つも起動していません）`;
+  if (finished < launched) return `${SPECIALISTS_UNFINISHED}（起動した ${launched} つのうち ${launched - finished} つの結果が返っていません）`;
+  return undefined;
+}
+
+function isCompletedAgent(response: unknown): boolean {
+  return typeof response === "object" && response !== null && (response as { status?: unknown }).status === "completed";
 }
 
 /**
