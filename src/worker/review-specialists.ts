@@ -9,6 +9,7 @@ export type SpecialistReport = {
   completed: number;
   statuses: { asyncLaunched: number; unknown: number; noResult: number; failed: number };
   backgroundTasksLeft: number;
+  launchedAfterConclusion: number;
   runs: { type: string; durationMs?: number; tokens?: number }[];
 };
 
@@ -24,10 +25,13 @@ export class SpecialistLedger {
   private readonly calls = new Map<string, Call>();
   private readonly runs: SpecialistReport["runs"] = [];
   private backgroundTasksLeft = 0;
+  private concluded = false;
+  private launchedAfterConclusion = 0;
 
   constructor(private readonly warn: (...args: unknown[]) => void = console.warn) {}
 
   launch(toolUseId: string, input: Record<string, unknown>): void {
+    if (this.concluded) this.launchedAfterConclusion += 1;
     this.calls.set(toolUseId, { type: specialistType(input.subagent_type), state: "pending" });
   }
 
@@ -51,6 +55,18 @@ export class SpecialistLedger {
     }
   }
 
+  /**
+   * まとめ（StructuredOutput）を受け付けたことを記録する。以後の起動は断らせ、起きたら数える。
+   * 理由: まとめは受け付けた時点の結果だけで書かれている。そのあとに足した専門レビュワーの結果は、まとめに入っていないため
+   */
+  conclude(): void {
+    this.concluded = true;
+  }
+
+  canLaunch(): boolean {
+    return !this.concluded;
+  }
+
   fail(toolUseId: string | undefined): void {
     const call = toolUseId === undefined ? undefined : this.calls.get(toolUseId);
     if (call !== undefined) call.state = "failed";
@@ -68,13 +84,13 @@ export class SpecialistLedger {
 
   /** 結果がそろっていなければ、数だけを書いた失敗の文を返す。原因を言い切らない理由: 同じ数でも原因は版や状況で変わりうるため */
   unfinished(): string | undefined {
-    if (this.canConclude() && this.backgroundTasksLeft === 0) return undefined;
+    if (this.canConclude() && this.backgroundTasksLeft === 0 && this.launchedAfterConclusion === 0) return undefined;
     const { launched, completed, statuses, backgroundTasksLeft } = this.report();
     return (
       "専門レビュワーの結果がそろわないまま、レビュー役が結果を返しました（" +
       `起動 ${this.calls.size} 回・${Object.keys(launched).length} 種類、completed ${completed}、結果の無い種類 ${this.typesWithoutResult()}、` +
       `async_launched ${statuses.asyncLaunched}、見たことのない status ${statuses.unknown}、結果が来ていない ${statuses.noResult}、失敗 ${statuses.failed}、` +
-      `残った背景の仕事 ${backgroundTasksLeft}）`
+      `残った背景の仕事 ${backgroundTasksLeft}、まとめのあとの起動 ${this.launchedAfterConclusion}）`
     );
   }
 
@@ -90,7 +106,7 @@ export class SpecialistLedger {
       else if (call.state === "pending") statuses.noResult += 1;
       else statuses.failed += 1;
     }
-    return { launched, completed, statuses, backgroundTasksLeft: this.backgroundTasksLeft, runs: [...this.runs] };
+    return { launched, completed, statuses, backgroundTasksLeft: this.backgroundTasksLeft, launchedAfterConclusion: this.launchedAfterConclusion, runs: [...this.runs] };
   }
 
   private typesWithoutResult(): number {

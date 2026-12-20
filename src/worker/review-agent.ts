@@ -119,6 +119,7 @@ const READING_TOOLS = ["Read", "Grep", "Glob", "Agent", "Task"];
 // disallowedTools だけに頼らない理由: SDK を上げて背景の仕事を作る道具などが増えても、レビュー役には見えないようにするため
 const REVIEWER_TOOLS = ["Read", "Grep", "Glob", "Agent", "Skill"];
 const STRUCTURED_OUTPUT_TOOL = "StructuredOutput";
+const NO_SPECIALISTS_AFTER_CONCLUSION = "まとめ（結果を返す道具）を受け付けたあとは、専門レビュワーを新しく頼めません";
 const WAIT_FOR_SPECIALISTS = "専門レビュワーの結果をすべて受け取ってから返してください。結果が返っていない、失敗したままやり直していない、または背景で起動した専門レビュワーがあります";
 
 const SUBSCRIPTION_KEY_SOURCE = "none";
@@ -200,10 +201,18 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
         if (bantoRules && isBantoReviewSkill(toolName, input)) return {};
         // まとめを受け付ける前に確かめる理由: 結果のあとで数を突き合わせるだけでは、Agent と StructuredOutput を同じメッセージで
         // 並べて呼ばれると、結果を見ないまま書いたまとめでも数がそろってしまうため（ADR-0038）
-        const decision = toolName === STRUCTURED_OUTPUT_TOOL && !specialists.canConclude() ? { allow: false as const, reason: WAIT_FOR_SPECIALISTS } : reviewerToolDecision(toolName, input);
+        // まとめを受け付けたあとの起動を断る理由: 同じメッセージで StructuredOutput を Agent より先に並べると、まとめは
+        // あとから足した専門レビュワーの結果を見ないまま確定するため
+        const decision =
+          toolName === STRUCTURED_OUTPUT_TOOL && !specialists.canConclude()
+            ? { allow: false as const, reason: WAIT_FOR_SPECIALISTS }
+            : isSubagentTool(toolName) && !specialists.canLaunch()
+              ? { allow: false as const, reason: NO_SPECIALISTS_AFTER_CONCLUSION }
+              : reviewerToolDecision(toolName, input);
         if (decision.allow) {
           // ID が無いときも数える理由: 結果と突き合わせられないものを、結果が返ったものとして扱わないため
           if (isSubagentTool(toolName)) specialists.launch(toolUseId ?? crypto.randomUUID(), input);
+          if (toolName === STRUCTURED_OUTPUT_TOOL) specialists.conclude();
           return {};
         }
         if (!deniedTools.includes(toolName)) deniedTools.push(toolName);

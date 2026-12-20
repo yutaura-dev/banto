@@ -944,6 +944,23 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
     expect(outcome).toMatchObject({ ok: true });
   });
 
+  it("StructuredOutput を受け付けたあとは、新しい専門レビュワーの起動を断る（あとから足した結果を見ないまとめを通さないため）", async () => {
+    let afterConclusion: unknown;
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      await askSpecialist(options, "agent-1");
+      await preToolUse(options, "StructuredOutput", CLEAN, "so-1");
+      afterConclusion = await preToolUse(options, "Agent", SRE, "agent-2");
+      yield DONE;
+    });
+
+    const outcome = await review(PR, () => {});
+
+    expect(afterConclusion).toMatchObject({ hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: expect.stringContaining("まとめ") } });
+    expect(outcome).toMatchObject({ ok: true, specialists: { launched: { "security-reviewer": 1 }, launchedAfterConclusion: 0 } });
+  });
+
   it("専門レビュワーを 1 つも起動していなければ、StructuredOutput を断る", async () => {
     let decision: unknown;
     const { review } = runner(async function* (options) {

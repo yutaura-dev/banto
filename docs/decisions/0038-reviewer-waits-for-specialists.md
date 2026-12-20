@@ -37,6 +37,7 @@ ADR-0027 が「レビュー役は `done` と取り違えない」とした見立
 
 - **不変条件**: verdict を作る道は、すべて「専門レビュワーの結果がそろってから」の守りを通る
 - PreToolUse の hook で、`StructuredOutput` を受け付ける前に、結果がそろったか（下の「そろった」の定義）を確かめる。そろっていなければ deny し、理由に「専門レビュワーの結果をすべて受け取ってから返してください」と書く。モデルは断られた理由を読み、専門レビュワーの結果を待つか、失敗したものをやり直してから、もう一度呼べる
+- `StructuredOutput` を受け付けたら、そのあとの専門レビュワーの起動は deny する。まとめは受け付けた時点の結果だけで書かれている。同じメッセージで `StructuredOutput` を Agent より先に並べると、あとから足した専門レビュワー（webapp-review の手順 4 の検証など）の結果は、まとめに入らないため。それでも受け付けたあとに起動したものがあれば数え（`launchedAfterConclusion`）、結果のあとの突き合わせで失敗にする
 - 構造化の結果が無いときに、最後の文の中の JSON を拾って verdict にする救済の道はやめる。この道は `StructuredOutput` の守りを通らないため。構造化の結果が無ければ `not-structured` の失敗にする
 - 結果のあとの数の突き合わせ（下の検出）も残し、守りを二重にする
 
@@ -54,13 +55,13 @@ ADR-0027 が「レビュー役は `done` と取り違えない」とした見立
 
 レビュー役が結果を返したとき、そろっていない、または `result` の時点で背景の仕事の一覧（`background_tasks_changed`。`ambient` を除く。ADR-0027 の担当の安全網と同じ読み方）が空でなければ、結果が読めても `passed` にしない。決まったコード `specialists-unfinished` の失敗にする。失敗は既存の扱いどおり `outcome="failed"`・`escalate="true"` になり、チーフは自分で webapp-review をかけ直せる。
 
-- 失敗の文には原因を言い切らず、数だけを書く（起動の回数と種類の数・completed・結果の無い種類・`async_launched`・見たことのない status・結果が来ていない・失敗・残った背景の仕事）。同じ数でも、原因は版や状況で変わりうるため
+- 失敗の文には原因を言い切らず、数だけを書く（起動の回数と種類の数・completed・結果の無い種類・`async_launched`・見たことのない status・結果が来ていない・失敗・残った背景の仕事・まとめのあとの起動）。同じ数でも、原因は版や状況で変わりうるため
 - `result` が `is_error` なら、背景の仕事より先にそれを見て `reviewer-error` にする
 - 確かめる順は、`result` を読むときに背景の仕事、そのあと今までのレビュー役の失敗（`skill-not-used` など）、最後に数の突き合わせとする
 
 ### 記録
 
-- レビュー役の 1 回の結果（成功でも失敗でも）に、専門レビュワーの記録（`specialists`）を載せ、レビューの回のログ（`review round`）に出す。中身は、起動した種類ごとの数、`completed` の数、status ごとの数（`asyncLaunched`・`unknown`・`noResult`・`failed`）、`result` の時点で残っていた背景の仕事の数、専門レビュワーごとの `totalDurationMs` と `totalTokens`
+- レビュー役の 1 回の結果（成功でも失敗でも）に、専門レビュワーの記録（`specialists`）を載せ、レビューの回のログ（`review round`）に出す。中身は、起動した種類ごとの数、`completed` の数、status ごとの数（`asyncLaunched`・`unknown`・`noResult`・`failed`）、`result` の時点で残っていた背景の仕事の数、まとめを受け付けたあとに起動した数、専門レビュワーごとの `totalDurationMs` と `totalTokens`
 
 ### CLI で確かめたこと
 

@@ -109,7 +109,7 @@ describe("SpecialistLedger", () => {
     ledger.finish("t1", completed("security-reviewer"));
 
     expect(ledger.unfinished()).toBe(
-      "専門レビュワーの結果がそろわないまま、レビュー役が結果を返しました（起動 3 回・2 種類、completed 1、結果の無い種類 1、async_launched 0、見たことのない status 0、結果が来ていない 2、失敗 0、残った背景の仕事 0）",
+      "専門レビュワーの結果がそろわないまま、レビュー役が結果を返しました（起動 3 回・2 種類、completed 1、結果の無い種類 1、async_launched 0、見たことのない status 0、結果が来ていない 2、失敗 0、残った背景の仕事 0、まとめのあとの起動 0）",
     );
   });
 
@@ -128,10 +128,30 @@ describe("SpecialistLedger", () => {
       completed: 2,
       statuses: { asyncLaunched: 0, unknown: 0, noResult: 0, failed: 1 },
       backgroundTasksLeft: 0,
+      launchedAfterConclusion: 0,
       runs: [
         { type: "security-reviewer", durationMs: 1000, tokens: 2000 },
         { type: "sre-reviewer", durationMs: 3000, tokens: 4000 },
       ],
     });
+  });
+
+  it("まとめを受け付けたあとに起動した専門レビュワーがあれば、結果がそろっていても、まとめが通らない", () => {
+    const { ledger } = quietLedger();
+    ledger.launch("t1", SECURITY);
+    ledger.finish("t1", completed("security-reviewer"));
+    ledger.conclude();
+    ledger.launch("t2", SRE);
+    ledger.finish("t2", completed("sre-reviewer"));
+
+    expect(ledger.canLaunch()).toBe(false);
+    expect(ledger.unfinished()).toContain("まとめのあとの起動 1");
+    expect(ledger.report().launchedAfterConclusion).toBe(1);
+  });
+
+  it("まとめを受け付ける前は、専門レビュワーを起動できる", () => {
+    const { ledger } = quietLedger();
+
+    expect(ledger.canLaunch()).toBe(true);
   });
 });
