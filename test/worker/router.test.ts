@@ -35,7 +35,7 @@ function setup(
   approvalTimeoutMs = 1_000,
   questionDesk: (call: QuestionDeskCall) => Promise<QuestionOutcome> | undefined = () => undefined,
   reviewer?: PullRequestReviewer,
-  extra: { now?: () => number; reviewStageTimeoutMs?: number; maxConcurrency?: number } = {},
+  extra: { now?: () => number; reviewStageTimeoutMs?: number; maxConcurrency?: number; allowsRepo?: (target: { org: string; repo: string }) => boolean; sessionTarget?: (session: WorkerSession) => { org: string; repo: string } | undefined; reposUncertain?: () => boolean } = {},
 ) {
   const questionCalls: QuestionDeskCall[] = [];
   const sessions = new Map<string, WorkerSession>();
@@ -60,6 +60,9 @@ function setup(
   const router = new WorkerRouter({
     trustedAuthorIds: new Set([OWNER]),
     allowedOrgs: new Set(["some-org"]),
+    ...(extra.allowsRepo === undefined ? {} : { allowsRepo: extra.allowsRepo }),
+    ...(extra.sessionTarget === undefined ? {} : { sessionTarget: extra.sessionTarget }),
+    ...(extra.reposUncertain === undefined ? {} : { reposUncertain: extra.reposUncertain }),
     sessions: {
       get: (id) => sessions.get(id),
       set: async (id, s, delegated) => {
@@ -285,6 +288,49 @@ describe("WorkerRouter", () => {
     expect(JSON.stringify(replies[0]?.events)).toContain("[<org>/<repo>]");
   });
 
+  it("主人の返信で再開するときも、作業場所のリポジトリが担当の定義の repos から外れていれば（org を許可リストから外したときを含む）、担当を動かさず記録も変えずに断る", async () => {
+    const { router, runs, replies, sessions, journal, continueCounts } = setup(undefined, undefined, undefined, undefined, {
+      allowsRepo: () => false,
+      sessionTarget: () => ({ org: "some-org", repo: "some-repo" }),
+    });
+    sessions.set("thread-1", { sessionId: "session-1", cwd: WORKTREE });
+    continueCounts.set("thread-1", 2);
+
+    await router.handle(message({ startsThread: false, text: "続けて" }));
+
+    expect(runs).toEqual([]);
+    expect([...journal.values()]).toEqual([]);
+    expect(continueCounts.get("thread-1")).toBe(2);
+    expect(replies[0]?.events).toEqual([{ kind: "text", text: expect.stringContaining("some-org/some-repo") }]);
+  });
+
+  it("保留した run のスレッドに主人が返信しても、その場で再開せず、記録も変えずに保留していると伝える", async () => {
+    const { router, runs, replies, sessions, journal, continueCounts } = setup(undefined, undefined, undefined, undefined, {
+      allowsRepo: () => true,
+      sessionTarget: () => ({ org: "some-org", repo: "some-repo" }),
+    });
+    sessions.set("thread-1", { sessionId: "session-1", cwd: WORKTREE });
+    continueCounts.set("thread-1", 2);
+    const held = { threadId: "thread-1", origin: "delegate" as const, resumes: 0, held: true as const, target: { org: "some-org", repo: "some-repo" } };
+    journal.set("thread-1", held);
+
+    await router.handle(message({ startsThread: false, text: "続けて" }));
+
+    expect(runs).toEqual([]);
+    expect(journal.get("thread-1")).toEqual(held);
+    expect(continueCounts.get("thread-1")).toBe(2);
+    expect(replies[0]?.events).toEqual([{ kind: "text", text: expect.stringContaining("保留") }]);
+  });
+
+  it("担当の定義の repos に無いリポジトリを指定されたら、worktree を用意せず、断る理由をスレッドに返す", async () => {
+    const { router, prepared, replies } = setup(undefined, undefined, undefined, undefined, { allowsRepo: () => false });
+
+    await router.handle(message({ text: "[some-org/some-repo] 調べて" }));
+
+    expect(prepared).toEqual([]);
+    expect(replies[0]?.events).toEqual([{ kind: "text", text: expect.stringContaining("some-org/some-repo") }]);
+  });
+
   it("許可リストに無い org を指定されたら、worktree を用意せず、断る理由をスレッドに返す", async () => {
     const { router, runs, prepared, replies, sessions } = setup();
 
@@ -450,6 +496,16 @@ describe("WorkerRouter", () => {
       expect(prepared).toEqual([{ target: { org: "some-org", repo: "some-repo" }, id: "session-new" }]);
       expect(runs).toEqual([{ run: { kind: "start", sessionId: "session-new", cwd: WORKTREE }, turn: { from: "chief", request: "delegate", text: "README を読んで" } }]);
       expect(sessions.get("thread-9")).toEqual({ sessionId: "session-new", cwd: WORKTREE });
+    });
+
+    it("担当の定義の repos に無いリポジトリの依頼は断り、担当を動かさない", () => {
+      const { router, runs, prepared } = setup(undefined, undefined, undefined, undefined, { allowsRepo: (target) => target.repo !== "some-repo" });
+
+      const accepted = router.delegate("thread-9", { org: "some-org", repo: "some-repo" }, "調べて");
+
+      expect(accepted).toEqual({ ok: false, error: expect.stringContaining("some-org/some-repo") });
+      expect(prepared).toEqual([]);
+      expect(runs).toEqual([]);
     });
 
     it("許可リストに無い org の依頼は断り、担当を動かさない", () => {
@@ -778,6 +834,27 @@ describe("WorkerRouter", () => {
       context.journal.set("thread-9", { threadId: "thread-9", origin: "delegate", resumes: 0, target: TARGET });
 
       expect(context.router.continueDelegated("thread-9", "直して").ok).toBe(false);
+      expect(context.runs).toEqual([]);
+    });
+
+    it("印ではなく作業場所のリポジトリで repos を確かめる", () => {
+      const context = setup(undefined, undefined, undefined, undefined, {
+        allowsRepo: (target) => target.repo !== "other-repo",
+        sessionTarget: () => ({ org: "some-org", repo: "other-repo" }),
+      });
+      context.sessions.set("thread-9", SESSION);
+      context.delegatedTargets.set("thread-9", { org: "some-org", repo: "some-repo" });
+
+      expect(context.router.continueDelegated("thread-9", "直して")).toEqual({ ok: false, error: expect.stringContaining("some-org/other-repo") });
+      expect(context.runs).toEqual([]);
+    });
+
+    it("作業場所のリポジトリが担当の定義の repos から外れていたら断る", () => {
+      const context = setup(undefined, undefined, undefined, undefined, { allowsRepo: () => false, sessionTarget: () => ({ org: "some-org", repo: "some-repo" }) });
+      context.sessions.set("thread-9", SESSION);
+      context.delegatedTargets.set("thread-9", { org: "some-org", repo: "some-repo" });
+
+      expect(context.router.continueDelegated("thread-9", "直して")).toEqual({ ok: false, error: expect.stringContaining("some-org/some-repo") });
       expect(context.runs).toEqual([]);
     });
 
@@ -1531,6 +1608,113 @@ describe("WorkerRouter の run の記録と、banto が止まったあとの再�
     expect([...journal.values()]).toEqual([]);
   });
 
+  it("作業場所のリポジトリが担当の定義の repos から外れていれば、再開せず、止まったことを知らせて記録から消す", async () => {
+    const { router, sessions, journal, runs, replies, observed } = setup(undefined, undefined, undefined, undefined, {
+      allowsRepo: () => false,
+      sessionTarget: () => ({ org: "some-org", repo: "some-repo" }),
+    });
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 0, prompt: "直して" });
+
+    const recovered = await router.recover();
+
+    expect(recovered).toEqual([{ threadId: THREAD, kind: "interrupted", reason: "repo-refused" }]);
+    expect(runs).toEqual([]);
+    expect(replies[0]?.events).toEqual([{ kind: "text", text: expect.stringContaining("some-org/some-repo") }]);
+    expect(observed).toEqual([{ event: "interrupted", threadId: THREAD, detail: "delegate" }]);
+    expect([...journal.values()]).toEqual([]);
+  });
+
+  it("レビューの段で止まった run も、repos から外れていれば再開しない", async () => {
+    const { router, sessions, journal, runs } = setup(undefined, undefined, undefined, undefined, {
+      allowsRepo: () => false,
+      sessionTarget: () => ({ org: "some-org", repo: "some-repo" }),
+    });
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 0, review: { report: "済みました", reviews: 0, fixes: 0, fixing: false, startedAt: 0 } });
+
+    const recovered = await router.recover();
+
+    expect(recovered).toEqual([{ threadId: THREAD, kind: "interrupted", reason: "repo-refused" }]);
+    expect(runs).toEqual([]);
+  });
+
+  it("作業場所の形からリポジトリが分からない run は、repos を確かめられないので再開しない", async () => {
+    const { router, sessions, journal, runs, replies } = setup(undefined, undefined, undefined, undefined, {
+      allowsRepo: () => true,
+      sessionTarget: () => undefined,
+    });
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "owner", resumes: 0 });
+
+    const recovered = await router.recover();
+
+    expect(recovered).toEqual([{ threadId: THREAD, kind: "interrupted", reason: "repo-unknown" }]);
+    expect(runs).toEqual([]);
+    expect(replies[0]?.events).toEqual([{ kind: "text", text: expect.stringContaining("再開しません") }]);
+    expect([...journal.values()]).toEqual([]);
+  });
+
+  it("担当の定義の記録が壊れて repos が最低限の値のあいだは、run を消さずに保留し、再開もしない", async () => {
+    const { router, sessions, journal, runs, replies } = setup(undefined, undefined, undefined, undefined, {
+      allowsRepo: () => false,
+      sessionTarget: () => ({ org: "some-org", repo: "some-repo" }),
+      reposUncertain: () => true,
+    });
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 0 });
+
+    const recovered = await router.recover();
+
+    expect(recovered).toEqual([{ threadId: THREAD, kind: "held" }]);
+    expect(runs).toEqual([]);
+    expect(journal.get(THREAD)).toEqual({ threadId: THREAD, origin: "delegate", resumes: 0, held: true });
+    expect(replies[0]?.events).toEqual([{ kind: "text", text: expect.stringContaining("カードを許すと") }]);
+    expect(router.hasHeldRuns()).toBe(true);
+  });
+
+  it("保留の知らせは、スレッドごとに一度だけ出す", async () => {
+    const { router, sessions, journal, replies } = setup(undefined, undefined, undefined, undefined, {
+      allowsRepo: () => false,
+      sessionTarget: () => ({ org: "some-org", repo: "some-repo" }),
+      reposUncertain: () => true,
+    });
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 0, held: true });
+
+    const recovered = await router.recover();
+
+    expect(recovered).toEqual([{ threadId: THREAD, kind: "held" }]);
+    expect(replies.flatMap((reply) => reply.events)).toEqual([]);
+  });
+
+  it("保留した run のスレッドにチーフが continue しても断り、保留していると伝える", async () => {
+    const { router, sessions, journal, delegatedTargets } = setup(undefined, undefined, undefined, undefined, {
+      allowsRepo: () => true,
+      sessionTarget: () => ({ org: "some-org", repo: "some-repo" }),
+    });
+    sessions.set(THREAD, SESSION);
+    delegatedTargets.set(THREAD, { org: "some-org", repo: "some-repo" });
+    journal.set(THREAD, { threadId: THREAD, origin: "delegate", resumes: 0, held: true });
+
+    expect(router.checkContinue(THREAD)).toEqual({ ok: false, reason: "still-running", error: expect.stringContaining("保留") });
+  });
+
+  it("作業場所のリポジトリが repos に入っていれば、これまでどおり再開する", async () => {
+    const { router, sessions, journal, runs } = setup(undefined, undefined, undefined, undefined, {
+      allowsRepo: () => true,
+      sessionTarget: () => ({ org: "some-org", repo: "some-repo" }),
+    });
+    sessions.set(THREAD, SESSION);
+    journal.set(THREAD, { threadId: THREAD, origin: "owner", resumes: 0 });
+
+    const [recovered] = await router.recover();
+    if (recovered?.kind === "resumed") await recovered.done;
+
+    expect(recovered?.kind).toBe("resumed");
+    expect(runs).toHaveLength(1);
+  });
+
   it("再起動のために承認が取り消された run は、終わっても記録に残し、チーフに終わったとは知らせない", async () => {
     const { router, journal, approvals, observed } = setup(async (hooks) => {
       await ask(hooks);
@@ -1925,6 +2109,26 @@ describe("WorkerRouter の、チーフが頼んだ担当の PR のレビュー�
     expect(seen[0]).toBe(`${THREAD}:work`);
     expect(seen.slice(1).length).toBeGreaterThan(0);
     expect(seen.slice(1).every((entry) => entry === `${THREAD}:review-fix`)).toBe(true);
+  });
+
+  it("直させる前に repos から外れていたら、直しの run を動かさず、段のログに repo-refused を出す", async () => {
+    let allowed = true;
+    const { reviewer } = fakeReviewer([{ ok: true, verdict: MUST_FIX }]);
+    const { router, runs, reviewLogs } = setup(
+      async () => {
+        allowed = false;
+        return { ok: true, result: "済みました" };
+      },
+      1_000,
+      undefined,
+      reviewer,
+      { allowsRepo: () => allowed, sessionTarget: () => ({ org: "some-org", repo: "some-repo" }) },
+    );
+
+    await delegate(router);
+
+    expect(runs).toHaveLength(1);
+    expect(reviewLogs.at(-1)).toEqual({ event: "stage", fields: expect.objectContaining({ outcome: "failed", reason: "repo-refused" }) });
   });
 
   it("直す run が失敗したら、段のログに fix-failed を出す", async () => {

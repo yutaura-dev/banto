@@ -786,7 +786,7 @@ function personaLines(persona: Persona): string[] {
 }
 
 // 理由の文は YAML の読み込みのエラーなど、ファイルの中身を含みうるので、名前と同じく記号と見えない文字を外し、短くする
-function plainText(text: string): string {
+export function plainText(text: string): string {
   return text.replace(/[<>@`[\]()*_~|]/g, "").replace(new RegExp(INVISIBLE_CHARS.source, "gu"), "").slice(0, 300);
 }
 

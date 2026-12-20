@@ -33,6 +33,42 @@ describe("planRun", () => {
     expect(planRun(message({ text: "[other-org/some-repo] 調べて" }), deps())).toEqual({ kind: "refuse-org", org: "other-org" });
   });
 
+  it("許可リストの org でも、担当の定義の repos に無いリポジトリなら断る", () => {
+    const plan = planRun(message(), { ...deps(), allowsRepo: (target) => target.repo !== "some-repo" });
+
+    expect(plan).toEqual({ kind: "refuse-repo", org: "some-org", repo: "some-repo" });
+  });
+
+  it("スレッドへの返信でも、作業場所のリポジトリが担当の定義の repos から外れていれば断る", () => {
+    const plan = planRun(message({ startsThread: false, text: "続けて" }), {
+      ...deps({ "thread-1": SESSION }),
+      allowsRepo: () => false,
+      sessionTarget: () => ({ org: "some-org", repo: "some-repo" }),
+    });
+
+    expect(plan).toEqual({ kind: "refuse-repo", org: "some-org", repo: "some-repo" });
+  });
+
+  it("スレッドへの返信で、作業場所の形からリポジトリが分からなければ、repos を確かめられないので断る", () => {
+    const plan = planRun(message({ startsThread: false, text: "続けて" }), {
+      ...deps({ "thread-1": SESSION }),
+      allowsRepo: () => true,
+      sessionTarget: () => undefined,
+    });
+
+    expect(plan).toEqual({ kind: "refuse-unknown-repo" });
+  });
+
+  it("スレッドへの返信で、作業場所のリポジトリが repos に入っていれば再開する", () => {
+    const plan = planRun(message({ startsThread: false, text: "続けて" }), {
+      ...deps({ "thread-1": SESSION }),
+      allowsRepo: () => true,
+      sessionTarget: () => ({ org: "some-org", repo: "some-repo" }),
+    });
+
+    expect(plan.kind).toBe("resume");
+  });
+
   it("org は大文字小文字を区別せずに許可リストと照らす", () => {
     expect(planRun(message({ text: "[Some-Org/some-repo] 調べて" }), deps()).kind).toBe("start");
   });

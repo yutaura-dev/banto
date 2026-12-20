@@ -43,7 +43,8 @@ export type ReviewFailureReason =
   | "background-tasks-left"
   | "restore-failed"
   | "stage-timeout"
-  | "resume-limit";
+  | "resume-limit"
+  | "repo-refused";
 
 /**
  * レビュー役の 1 回の結果。files は PR の diff にあるファイル、alerts は banto が差分から見つけた相談の理由、
@@ -123,6 +124,12 @@ export const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
   // 役割の文と道具の並びが src/*/instructions.ts と src/app.ts から移っても、変える PR で今と同じく主人に相談するため
   /^agents\//,
   /^src\/agent-definition\.ts$/,
+  // 定義の権限の欄を、基盤が守る線で検査し、最後に効いた定義と比べ、広げる変更を主人のカードに出すところ（ADR-0037 段 2）。
+  // チャンネル名の引き当ては、カードに見せる ID と、効かせる ID を決めるので含める
+  /^src\/agent-definition-(?:policy|gate)\.ts$/,
+  /^src\/adapters\/slack\/channels\.ts$/,
+  // 許した道具の変更を効かせる立ち上げ直し。デプロイ中に banto を止めないかを決めるので含める
+  /^src\/definition-restart\.ts$/,
   // 人格の文の検査とエスケープ、人格のレビュー役（ADR-0029）。人格の文は役割の文に足すので、検査を緩める PR を役割の文と同じく相談するため。
   // src/adapters/slack/persona.ts を入れない理由: 投稿に表示名とアイコンを付けるだけで、主人かどうかは表示名でなく送り手の ID で決め（src/main/inbox.ts）、
   // 名前の中身は src/persona.ts が確かめるため

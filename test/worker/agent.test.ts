@@ -360,6 +360,15 @@ describe("createAgentRunner", () => {
       expect(calls[0]?.options.disallowedTools).toEqual(expect.arrayContaining(BACKGROUND_TOOLS));
     });
 
+    it("定義の tools.disallow で外す道具も、背景の仕事の道具に足して外す（ADR-0037 段 2）", async () => {
+      const { query, calls } = fakeQuery(finishes);
+      const run = createAgentRunner({ ...ACCESS, env: {}, query, disallowedTools: () => ["WebSearch"] });
+
+      await run({ kind: "start", sessionId: "s-1", cwd: "/work" }, owner("調べて"), recordingHooks().hooks);
+
+      expect(calls[0]?.options.disallowedTools).toEqual([...BACKGROUND_TOOLS, "WebSearch"]);
+    });
+
     it("背景の仕事を残したままターンを終えたら、done にせず止めて失敗を返す", async () => {
       let aborted = false;
       const { query } = fakeQuery(async function* (options) {

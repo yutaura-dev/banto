@@ -29,7 +29,7 @@ function fakeQuery(behavior: (turn: Turn) => Promise<unknown[]> = async () => [{
   return { query, calls, turns };
 }
 
-function setup(query: MainSessionDeps["query"], sessionId?: string, status?: MainSessionDeps["status"]) {
+function setup(query: MainSessionDeps["query"], sessionId?: string, status?: MainSessionDeps["status"], disallowedTools?: string[]) {
   const saved: string[] = [];
   const approvals: { toolName: string; threadId: string | undefined }[] = [];
   const session = new MainSession({
@@ -47,6 +47,7 @@ function setup(query: MainSessionDeps["query"], sessionId?: string, status?: Mai
       return { kind: "allow", by: "owner-1" };
     },
     status,
+    ...(disallowedTools === undefined ? {} : { disallowedTools }),
   });
   return { session, saved, approvals };
 }
@@ -99,6 +100,18 @@ describe("MainSession", () => {
     await running;
 
     expect(turns).toEqual(["一つ目", "二つ目"]);
+  });
+
+  it("定義の tools.disallow で外す道具を、セッションに外す道具として渡す（ADR-0037 段 2）", async () => {
+    const { query, calls } = fakeQuery();
+    const { session } = setup(query, undefined, undefined, ["WebSearch"]);
+
+    const running = session.run();
+    await until(() => calls.length > 0);
+    session.stop();
+    await running;
+
+    expect(calls[0]?.disallowedTools).toEqual(["WebSearch"]);
   });
 
   it("主人の設定を読み、auto の分類器が決めきれない操作だけを尋ね、チーフの道具と役割を渡し、API の認証情報を渡さない", async () => {

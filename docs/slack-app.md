@@ -27,6 +27,12 @@ Slack CLI が開発用の app を作ってワークスペースに入れ、ト�
 
 `groups:history` / `message.groups` はチャンネルを private にする場合のため。`chat:write.customize` は、1 つの bot のまま投稿ごとに「番頭」「手代」と名前を変えて見分けられるようにするため。
 
+## agent の定義のチャンネル名を引き当てる
+
+banto は、agent の定義（`agents/<id>/agent.md`）の `channels` に書いたチャンネル名を、`conversations.list` で ID に引き当て、権限を広げるカードに名前と ID の両方を出す（[ADR-0037](decisions/0037-agents-defined-outside-banto.md) の段 2）。これには `channels:read`（public のチャンネル）と `groups:read`（private のチャンネル）の scope が要る。manifest には入っているが、入れてある app に無い場合は、主人が scope を足して app を再インストールする。
+
+scope が無いあいだも banto は落ちない。チャンネルの欄だけを引き当てられなかったとして断り、#main に `missing_scope` と知らせて、ほかの欄は進める。scope を足して banto を立ち上げ直すと、チャンネルの欄を尋ねるカードが出る。
+
 ## チーフと担当の名前とアイコン
 
 チーフ（番頭）と担当（手代）の投稿の名前とアイコンは、banto の状態ディレクトリ（既定は `~/.local/state/banto`）の `agents/chief.md` と `agents/developer.md`（人格ファイル）の `display_name` と `icon_emoji` で決まる。ファイルが無いか壊れているときは、リポジトリの agent の定義（`agents/chief/agent.md`・`agents/developer/agent.md`。[ADR-0037](decisions/0037-agents-defined-outside-banto.md)）の既定（王翦 / `:banto-ousen:`、蒙恬 / `:banto-moten:`）で出る。監督役（デプロイ）の投稿は app の名前（`banto`）のまま出る（[ADR-0014](decisions/0014-separate-names-for-main-and-worker.md)、[ADR-0029](decisions/0029-persona-files-and-new-role-names.md)）。

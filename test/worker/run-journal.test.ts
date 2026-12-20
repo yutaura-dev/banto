@@ -33,6 +33,16 @@ describe("FileRunJournal", () => {
     ]);
   });
 
+  it("保留した印も保存し、開き直すと読める", async () => {
+    const path = join(await tempDir(), "worker-runs.json");
+    const journal = await FileRunJournal.open(path);
+
+    await journal.add({ threadId: "slack:C:1", origin: "delegate", resumes: 0, held: true });
+    const reopened = await FileRunJournal.open(path);
+
+    expect(reopened.list()).toEqual([{ threadId: "slack:C:1", origin: "delegate", resumes: 0, held: true }]);
+  });
+
   it("同じスレッドを記録し直すと、前の記録を置き換える", async () => {
     const journal = await FileRunJournal.open(join(await tempDir(), "worker-runs.json"));
 

@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { createSdkMcpServer, query, tool } from "@anthropic-ai/claude-agent-sdk";
 import { createSlackAdapter } from "@chat-adapter/slack";
@@ -33,7 +33,11 @@ import { mainImagesDir, sweepOldImages } from "./main/images";
 import { mainInstructions } from "./main/instructions";
 import { workerInstructions } from "./worker/instructions";
 import { loadAgentDefinitions } from "./agent-definition";
-import { bantoAllowedTools, chiefBantoTools, developerBantoTools } from "./banto-tools";
+import { BANTO_TOOL_LIMITS, bantoAllowedTools, chiefBantoTools, developerBantoTools, keepTools } from "./banto-tools";
+import { AppliedDefinitionStore, DEFINITION_BASELINE, DEFINITION_MINIMUM, DefinitionGate, definitionSource } from "./agent-definition-gate";
+import { RestartLatch, restartForChiefTools, restartForRecovery, watchUnreadableRecord, type RestartDeps, type RestartResult } from "./definition-restart";
+import { WebClient } from "@slack/web-api";
+import { slackChannelLookup, type ChannelsClient } from "./adapters/slack/channels";
 import type { MainMessage } from "./main/message";
 import { MainSession, type MainQuery } from "./main/session";
 import { MainStatus } from "./main/status";
@@ -179,6 +183,8 @@ function mainStateLocations(): MainStateLocations {
       // unit が %h で決め打ちしている env ファイルと bun の置き場
       join(home, ".config", "banto"),
       join(home, ".local", "state", "banto", "tools"),
+      // 回復の時刻と劣化の知らせの窓。書き換えられると、回復の立ち上げ直しを止めたり、劣化の知らせを黙らせたりできるため
+      ...(env.XDG_RUNTIME_DIR ? [join(env.XDG_RUNTIME_DIR, "banto")] : []),
     ],
     reposRoot: config.reposRoot,
     mainCwd: config.main.cwd,
@@ -216,9 +222,86 @@ const reviewPersona = createPersonaReviewer({
   ...(config.claudeExecutable === undefined ? {} : { claudeExecutable: config.claudeExecutable }),
 });
 // 役割の文と既定の人格は、リポジトリの agents/<id>/ の定義から組み立てる（ADR-0037 の段 1）。
-// 道具の並びは、主人のカードで確かめる段 2 までコードが決め、定義の欄からは効かせない。
 // 壊れていれば投げて起動を止める（理由は loadAgentDefinitions）
 const agentDefinitions = await loadAgentDefinitions();
+// 権限の欄は、基盤が守る線で検査し、最後に効いた定義と比べて効かせる（ADR-0037 の段 2）。
+// 狭める変更はここで効かせ、広げる変更は Slack につながってから主人のカードに出し、許されるまで前の値のまま動く。
+// 名前とアイコンは、このカードではなく人格ファイルと同じ persona-seen.json のカードで尋ねる（PersonaFiles の identity）
+// 1 回の呼び出しの締め切り。リトライ 2 回と合わせても、ゲートの全体の締め切り（60 秒）に収まる長さにする
+const CHANNEL_LOOKUP_TIMEOUT_MS = 15_000;
+const definitionStore = new AppliedDefinitionStore(
+  join(dirname(config.sessionStorePath), "agent-definitions-applied.json"),
+  join(dirname(config.sessionStorePath), "agent-definitions-written.json"),
+  (message, fields) => console.warn(message, fields),
+);
+// チーフの道具用と回復用の立ち上げ直しで共有し、二重に頼まないための印
+const restartLatch = new RestartLatch();
+// 劣化の知らせを抑える窓。回復の時刻と同じく state の外に置く（理由は DefinitionGateDeps の noticeWindow）
+const noticeWindowPath = runtimePath("agent-definitions-state-notice.json");
+const definitionGate = await DefinitionGate.open({
+  definitions: agentDefinitions,
+  reload: async (id) => (await loadAgentDefinitions())[id],
+  baseline: DEFINITION_BASELINE,
+  minimum: DEFINITION_MINIMUM,
+  toolLimits: BANTO_TOOL_LIMITS,
+  allowedOrgs: config.allowedOrgs,
+  // 管理用の app だけのチャンネルは、app を分ける段 6 までは無い。今は承認のカードもチーフの #main に出るので、ここで #main を断ると今の二人の定義が組めない
+  managementChannelIds: new Set(),
+  resolveChannels: async () => {
+    await slackConnected;
+    // 引き当て専用の client を作る理由: 共有の client は失敗を長くリトライし続け（既定で約 30 分）、許した変更の記録が Slack の遅さで止まるため。
+    // 共有の client の設定は、投稿などほかの呼び出しに効くので変えない
+    const client = new WebClient(config.slack.botToken, { timeout: CHANNEL_LOOKUP_TIMEOUT_MS, retryConfig: { retries: 2 }, rejectRateLimitedCalls: true });
+    // 型の代入でなく包む理由: WebClient の返り値の型は banto が使う形より広く、そのままでは代入できないため
+    return slackChannelLookup({ conversations: { list: (args) => client.conversations.list(args) as ReturnType<ChannelsClient["conversations"]["list"]> } });
+  },
+  store: definitionStore,
+  // リリースから動くときはディレクトリの名前で決まり、git は呼ばない。git を呼ぶのは手元の checkout から動かすときだけ
+  source: await definitionSource(join(import.meta.dir, ".."), () => createGit()(["rev-parse", "HEAD"], { cwd: join(import.meta.dir, "..") })),
+  labels: { chief: "チーフ", developer: "担当" },
+  ask: async (_id, input) => {
+    await slackConnected;
+    return askOwner(mainChannelConversation, mainChannelId, { id: crypto.randomUUID(), toolName: "agent の定義の変更", input }, new AbortController().signal);
+  },
+  // チーフを通さず #main に出す理由: 人格ファイルの知らせと同じく、チーフの判断を通さずに主人へ見せるため
+  notify: async (_id, text) => {
+    await slackConnected;
+    await personas.speakAs(mainPersona, () => postMarkdown(bot.channel(mainChannelId), text));
+  },
+  onApplied: (id) => {
+    console.log("agent definition applied after the owner's approval", { id, effective: definitionGate.effective(id) });
+    // チーフの道具は、セッションを始めるときにしか渡せないので、変わったら banto を立ち上げ直して効かせる。担当は run ごとに読むので、次の run から効く。
+    // 待たない理由: onApplied は許しを効かせる鎖の中で呼ばれ、立ち上げ直しはその鎖が空になるのを待つため
+    if (id === "chief" && JSON.stringify(definitionGate.effective("chief").tools) !== JSON.stringify(chiefToolsAtStart)) {
+      void restartForChiefTools(restartDeps())
+        .then((result) => console.log("restarting banto to apply the chief's tools", { result }))
+        .catch((error: unknown) => console.error("restarting banto to apply the chief's tools failed", { error }));
+    }
+    // 保留した担当の run は、同じプロセスの中では再開せず、立ち上げ直したあとの recover に任せる（確かめ直しを含むため）。待たない理由: 許しを効かせる鎖の中で呼ばれるため
+    if (!stopping && !definitionGate.reposUncertain("developer") && router.hasHeldRuns()) {
+      void restartToRecover()
+        .then((result) => console.log("restarting banto to resume held workers", { result }))
+        .catch((error: unknown) => console.error("restarting banto to resume held workers failed", { error }));
+    }
+  },
+  warn: (message, fields) => console.warn(message, fields),
+  ...(noticeWindowPath === undefined
+    ? {}
+    : {
+        noticeWindow: {
+          read: async () => {
+            const parsed: unknown = JSON.parse(await readFile(noticeWindowPath, "utf8"));
+            const { hash, at } = (parsed ?? {}) as Record<string, unknown>;
+            return typeof hash === "string" && typeof at === "number" ? { hash, at } : undefined;
+          },
+          write: async (entry) => {
+            await mkdir(dirname(noticeWindowPath), { recursive: true });
+            await writeFile(noticeWindowPath, JSON.stringify(entry));
+          },
+        },
+      }),
+});
+const chiefToolsAtStart = definitionGate.effective("chief").tools;
 const personaFiles = new PersonaFiles({
   dir: config.personasDir,
   seenPath: join(dirname(config.sessionStorePath), "persona-seen.json"),
@@ -356,7 +439,8 @@ const workQueue = new WorkQueue(config.maxConcurrency);
 function workerTools(run: WorkerRun): WorkerTools {
   const checkout = workspaces.checkoutOf(run.cwd);
   const envKeys = createEnvKeysHandler({ cwd: run.cwd, roots: checkout === undefined ? [run.cwd] : [run.cwd, checkout] });
-  const tools = developerBantoTools({ envKeys });
+  // 担当の定義の tools.banto（主人が許した値）で絞る。run ごとに読むので、カードで許されたら次の run から効く
+  const tools = keepTools(developerBantoTools({ envKeys }), definitionGate.effective("developer").tools.banto);
   const server = createSdkMcpServer({ name: "banto", tools });
   // env_keys を尋ねずに使わせる理由: 値を返さず、読める範囲も worktree と元の checkout に限っているため
   return { mcpServers: { banto: server }, allowedTools: bantoAllowedTools(tools) };
@@ -444,6 +528,13 @@ const reviewPullRequest = createReviewRunner({
 const router = new WorkerRouter({
   trustedAuthorIds,
   allowedOrgs: config.allowedOrgs,
+  allowsRepo: (target) => definitionGate.allowsRepo("developer", target.org, target.repo),
+  reposUncertain: () => definitionGate.reposUncertain("developer"),
+  // 作業場所は <worktreesRoot>/<org>/<repo>/<セッション ID>（src/worker/workspace.ts）。形が違えば引けないとして、repos を確かめられないので再開しない
+  sessionTarget: (session) => {
+    const [org, repo, id, ...rest] = relative(config.worktreesRoot, session.cwd).split(sep);
+    return org === undefined || repo === undefined || id === undefined || rest.length > 0 || org === ".." ? undefined : { org, repo };
+  },
   sessions,
   newSessionId: () => crypto.randomUUID(),
   workspaces,
@@ -453,6 +544,7 @@ const router = new WorkerRouter({
     claudeExecutable: config.claudeExecutable,
     fileAccess: { reposRoot: config.reposRoot, home: homedir() },
     tools: workerTools,
+    disallowedTools: () => definitionGate.effective("developer").tools.disallow,
     instructions: workerInstructions(agentDefinitions.developer),
     persona: () => personaFiles.get("developer"),
     ...(workerSandbox === undefined ? {} : { sandbox: workerSandbox }),
@@ -574,6 +666,35 @@ const nixosSwitch =
         switcher: nixosSwitchWatcher,
       });
 const BANTO_UNIT = "banto.service";
+async function restartBanto(): Promise<void> {
+  await run("systemctl", ["--user", "restart", "--no-block", BANTO_UNIT]);
+}
+function notifyMain(text: string): Promise<void> {
+  return personas
+    .speakAs(mainPersona, () => postMarkdown(bot.channel(mainChannelId), text))
+    .then(() => {})
+    .catch((error: unknown) => console.error("notifying #main about the agent definitions failed", { error }));
+}
+function restartDeps(): RestartDeps {
+  return {
+    idle: () => definitionGate.idle(),
+    deployRunning,
+    restart: restartBanto,
+    notify: notifyMain,
+    stopping: () => stopping,
+    sleep: (ms) => Bun.sleep(ms),
+    now: () => Date.now(),
+    latch: restartLatch,
+    log: (message, fields) => console.warn(message, fields),
+  };
+}
+function restartToRecover(): Promise<RestartResult> {
+  return restartForRecovery(restartDeps());
+}
+async function deployRunning(): Promise<boolean> {
+  const { stdout } = await run("systemctl", ["--user", "list-units", "--no-legend", "--plain", "--state=active,activating,deactivating", "banto-deploy@*.service"]);
+  return stdout.trim() !== "";
+}
 const showSettings = createShowSettingsHandler({ path: settingsPath, baseline: baselineEnv, policy: settingsPolicy, bashSandboxEnabled: settingsFileEnabled });
 const changeSettings = createChangeSettingsHandler({
   path: settingsPath,
@@ -583,10 +704,7 @@ const changeSettings = createChangeSettingsHandler({
   validateConfig: (env) => void loadWorkerConfig(env),
   checkReadPath: checkReadPathOnDisk,
   log: (message, fields) => console.log(message, fields),
-  deployRunning: async () => {
-    const { stdout } = await run("systemctl", ["--user", "list-units", "--no-legend", "--plain", "--state=active,activating,deactivating", "banto-deploy@*.service"]);
-    return stdout.trim() !== "";
-  },
+  deployRunning,
   askOwner: (input) =>
     askOwner(mainChannelConversation, mainChannelId, { id: crypto.randomUUID(), toolName: "mcp__banto__change_settings", input }, new AbortController().signal),
   // --no-block で頼むだけにする理由: 立ち上げ直しは banto 自身を止めるので、終わりを待つと自分の停止を待つことになるため。
@@ -615,7 +733,7 @@ const continueWorker = createContinueHandler({
   continueThread: (threadId, prompt) => router.continueDelegated(threadId, prompt),
   track: (threadId) => delegatedWorkers.track(threadId),
 });
-const chiefTools = chiefBantoTools({
+const chiefTools = keepTools(chiefBantoTools({
   reply: mainTools.reply,
   post: mainTools.post,
   postImage,
@@ -627,7 +745,7 @@ const chiefTools = chiefBantoTools({
   ...(deploy === undefined ? {} : { deploy }),
   ...(nixosSwitch === undefined ? {} : { nixosSwitch }),
   blocks: { schema: slackBlocksSchema, note: BLOCKS_TOOL_NOTE },
-});
+}), chiefToolsAtStart.banto);
 const bantoTools = createSdkMcpServer({ name: "banto", tools: chiefTools });
 // 担当の人格も起動のときに読む理由: 止まっていたあいだの書き換えを、担当が最初に動くのを待たずに主人へ知らせるため
 const [chiefPersona] = await Promise.all([personaFiles.get("chief"), personaFiles.get("developer")]);
@@ -657,6 +775,7 @@ const mainSession = new MainSession({
   // post_image を入れる理由: 上げられるのは番頭の画像の置き場の中の画像だけで、それ以外は道具の中で断るため（ADR-0023）
   // settings を入れる理由: 許可リストの鍵の値を読むだけで、何も書き換えないため。change_settings を入れる理由は deploy と同じ（道具の中で主人に尋ねる。ADR-0033）
   allowedTools: bantoAllowedTools(chiefTools),
+  disallowedTools: [...chiefToolsAtStart.disallow],
   // 起動のときに一度だけ読む理由: チーフは 1 つの長いセッションで、役割の文はセッションを始めるときにしか渡せないため
   appendSystemPrompt: withPersona(mainInstructions(agentDefinitions.chief), chiefPersona, { editableDir: config.personasDir }),
   askApproval: (request, signal) => askOwner(mainChannelConversation, mainChannelId, request, signal),
@@ -748,9 +867,27 @@ function sweepWorktrees(): void {
     .catch((error: unknown) => console.error("worktree sweep failed", { error }));
 }
 
+/**
+ * 最後に回復のために立ち上げ直した時刻を置く場所。state の外（$XDG_RUNTIME_DIR の下）に置く理由: state が読めないときにも読み書きでき、再起動のたびに消える場所で十分なため。
+ * 無ければ undefined を返し、呼び出し側は立ち上げ直さない（周期的な立ち上げ直しを確かめられないため）
+ */
+function recoveryStampPath(): string | undefined {
+  return runtimePath("agent-definitions-recovered-at");
+}
+
+/** $XDG_RUNTIME_DIR/banto/ の下のパス。無ければ undefined */
+function runtimePath(name: string): string | undefined {
+  const runtime = process.env.XDG_RUNTIME_DIR;
+  return runtime === undefined || runtime === "" ? undefined : join(runtime, "banto", name);
+}
+
 function logRecoveredRun(run: RecoveredRun): void {
   if (run.kind === "reported") {
     console.warn("worker stopped in review; reported without resuming", { threadId: run.threadId });
+    return;
+  }
+  if (run.kind === "held") {
+    console.warn("interrupted worker held; the agent definitions record is broken or unreadable", { threadId: run.threadId });
     return;
   }
   if (run.kind === "interrupted") {
@@ -818,6 +955,35 @@ await backfillDelegatedRuns({ runs: workerRuns, sessions, allowedOrgs: config.al
 );
 await bot.initialize();
 slackReady();
+// 待たない理由: カードの答えは主人がいるときにしか出ず、起動を止めないため。許されるまでは前の値のまま動く
+void definitionGate.review().catch((error: unknown) => console.error("reviewing the agent definitions failed", { error }));
+// 記録が読めないあいだは、書かずに読み直し、読めるようになったら立ち上げ直す。ここで始める理由: stopping を宣言したあとに呼ぶため
+if ((await definitionStore.load().catch(() => undefined))?.kind === "unreadable") {
+  void watchUnreadableRecord({
+    probe: () => definitionStore.probe(),
+    sleep: (ms) => Bun.sleep(ms),
+    stopping: () => stopping,
+    now: () => Date.now(),
+    readLastRecovery: async () => {
+      const path = recoveryStampPath();
+      if (path === undefined) return "unavailable";
+      const text = await readFile(path, "utf8").catch(() => undefined);
+      const at = text === undefined ? Number.NaN : Number(text);
+      return Number.isFinite(at) ? at : undefined;
+    },
+    writeLastRecovery: async (at) => {
+      const path = recoveryStampPath();
+      if (path === undefined) throw new Error("XDG_RUNTIME_DIR is not set");
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, String(at));
+    },
+    restartForRecovery: restartToRecover,
+    notify: notifyMain,
+    log: (message, fields) => console.warn(message, fields),
+  })
+    .then((result) => console.warn("probing the unreadable agent definitions record ended", { result }))
+    .catch((error: unknown) => console.error("probing the unreadable agent definitions record failed", { error }));
+}
 try {
   slackTeamId = (await slack.client.auth.test({ token: config.slack.botToken })).team_id;
 } catch (error) {

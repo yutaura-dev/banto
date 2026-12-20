@@ -98,7 +98,7 @@ describe("リポジトリの agent の定義（段 1 の移し）", () => {
     expect(DEFINITION_INSTRUCTIONS_HEADING).toContain("上の基盤の決まりと食い違うときは、上の決まりに従ってください");
   });
 
-  it("道具の欄は、今コードが渡している道具の並びと同じ値で書いてある（段 1 では効かせない）", async () => {
+  it("道具の欄は、今コードが渡している道具の並びと同じ値で書いてある", async () => {
     const definitions = await loadAgentDefinitions();
 
     expect(definitions.chief.tools).toEqual({
@@ -182,8 +182,25 @@ describe("parseAgentDefinition", () => {
         mergeRepos: ["yutaura-dev/banto"],
         delegatesTo: ["developer"],
         questionsTo: "owner",
+        skills: [],
       },
     });
+  });
+
+  it("skills の欄があれば読む（無ければ空の並び）", () => {
+    const parsed = parseAgentDefinition("chief", chiefAgentMd(`${CHIEF_FRONTMATTER}\nskills: [lint]`), "## 返事のしかた\n");
+
+    expect(parsed.kind === "definition" && parsed.definition.skills).toEqual(["lint"]);
+  });
+
+  it("権限の欄が今の振る舞いと違っても、形が合っていれば読む（線の検査とカードは読み込みの後で行う。ADR-0037 段 2）", () => {
+    const parsed = parseAgentDefinition(
+      "chief",
+      chiefAgentMd(CHIEF_FRONTMATTER.replace("delegates_to: [developer]", "delegates_to: [developer, other]").replace("checkin: false", "checkin: true")),
+      "## 返事のしかた\n",
+    );
+
+    expect(parsed.kind === "definition" && parsed.definition.delegatesTo).toEqual(["developer", "other"]);
   });
 
   it.each([
@@ -191,17 +208,13 @@ describe("parseAgentDefinition", () => {
     ["id がディレクトリの名前と違う", CHIEF_FRONTMATTER.replace("id: chief", "id: developer"), "id"],
     ["承認者の欄がある", `${CHIEF_FRONTMATTER}\napprovers: [someone]`, "approvers"],
     ["permissionMode の欄がある", `${CHIEF_FRONTMATTER}\npermissionMode: bypassPermissions`, "permissionMode"],
-    ["まだ読めない skills の欄がある", `${CHIEF_FRONTMATTER}\nskills: [webapp-review]`, "skills"],
-    ["まだ効かせていない道具の欄で、今より道具を足す", CHIEF_FRONTMATTER.replace("banto: [reply, post,", "banto: [env_keys, reply, post,"), "tools"],
-    ["まだ効かせていない道具の欄で、今より道具を減らす", CHIEF_FRONTMATTER.replace("banto: [reply, post,", "banto: [reply,"), "tools"],
-    ["まだ効かせていない道具の欄で、外す道具を足す", CHIEF_FRONTMATTER.replace("disallow: []", "disallow: [WebSearch]"), "tools"],
+    ["skills が並びでない", `${CHIEF_FRONTMATTER}\nskills: lint`, "skills"],
     ["基盤の道具が並びでない", CHIEF_FRONTMATTER.replace(/banto: \[.*\]/, "banto: reply"), "tools.banto"],
     ["外す道具に名前でないものがある", CHIEF_FRONTMATTER.replace("disallow: []", 'disallow: ["Bash; rm"]'), "tools.disallow"],
-    ["まだ効かせていない欄が今の振る舞いと違う（頼める相手）", CHIEF_FRONTMATTER.replace("delegates_to: [developer]", "delegates_to: [developer, other]"), "delegates_to"],
-    ["まだ効かせていない欄が今の振る舞いと違う（マージしてよいリポジトリ）", CHIEF_FRONTMATTER.replace("merge_repos: [yutaura-dev/banto]", "merge_repos: [yutaura-dev/banto, someone/else]"), "merge_repos"],
-    ["まだ効かせていない欄が今の振る舞いと違う（checkin）", CHIEF_FRONTMATTER.replace("checkin: false", "checkin: true"), "checkin"],
-    ["まだ効かせていない欄が今の振る舞いと違う（チャンネル）", CHIEF_FRONTMATTER.replace('listen: ["#main"]', 'listen: ["#main", "#worker"]'), "channels"],
-    ["まだ効かせていない欄が無い", CHIEF_FRONTMATTER.replace("questions_to: owner", ""), "questions_to"],
+    ["権限の欄が無い", CHIEF_FRONTMATTER.replace("questions_to: owner", ""), "questions_to"],
+    ["基盤の道具の名前の形が違う", CHIEF_FRONTMATTER.replace("banto: [reply,", 'banto: ["reply now",'), "tools.banto"],
+    ["チャンネル名が # で始まらない", CHIEF_FRONTMATTER.replace('listen: ["#main"]', 'listen: ["main"]'), "channels"],
+    ["マージしてよいリポジトリが org/repo の形でない", CHIEF_FRONTMATTER.replace("merge_repos: [yutaura-dev/banto]", "merge_repos: [example-org/*]"), "merge_repos"],
   ])("%s ときは壊れているとする", (_label, frontmatter, word) => {
     const parsed = parseAgentDefinition("chief", chiefAgentMd(frontmatter), "## 返事のしかた\n");
 

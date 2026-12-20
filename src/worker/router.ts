@@ -93,7 +93,7 @@ export type PullRequestReviewer = {
 export type DelegateResult = { ok: true; done: Promise<void> } | { ok: false; error: string };
 
 /** no-mark は、対応はあるが番頭が始めた印が無いこと（この版より前のスレッドか、主人が始めたスレッド） */
-export type ContinueRefusal = "restarting" | "not-delegated" | "no-mark" | "org-refused" | "still-running" | "limit";
+export type ContinueRefusal = "restarting" | "not-delegated" | "no-mark" | "org-refused" | "repo-refused" | "still-running" | "limit";
 
 export type ContinueCheck = { ok: true } | { ok: false; error: string; reason: ContinueRefusal };
 
@@ -113,6 +113,11 @@ export type Conversation = {
 export type WorkerRouterDeps = {
   trustedAuthorIds: ReadonlySet<string>;
   allowedOrgs: ReadonlySet<string>;
+  /** 担当の定義の repos（主人が許した値）に入るか。org の許可リストに加えて確かめる（ADR-0037 段 2）。無ければ org だけで決める */
+  allowsRepo?: (target: { org: string; repo: string }) => boolean;
+  sessionTarget?: (session: WorkerSession) => { org: string; repo: string } | undefined;
+  /** repos が、担当の定義の記録の壊れで最低限の値に落ちているか。落ちているあいだは、再開できない run を消さずに保留する */
+  reposUncertain?: () => boolean;
   sessions: SessionStore;
   newSessionId: () => string;
   workspaces: Workspaces;
@@ -154,8 +159,9 @@ export type ReviewLogEvent = "round" | "stage";
 /** 起動したときに、前の banto が終わらせられなかった run をどうしたか。 */
 export type RecoveredRun =
   | { threadId: string; kind: "resumed"; done: Promise<void> }
-  | { threadId: string; kind: "interrupted"; reason: "no-session" | "resume-limit" }
-  | { threadId: string; kind: "reported" };
+  | { threadId: string; kind: "interrupted"; reason: "no-session" | "resume-limit" | "repo-refused" | "repo-unknown" }
+  | { threadId: string; kind: "reported" }
+  | { threadId: string; kind: "held" };
 
 /** run が最後まで動いたか、banto の再起動で承認や相談を取り消されて切れたか。 */
 type RunEnd = "finished" | "cut-by-restart";
@@ -171,6 +177,15 @@ const REVIEW_CUT_BY_RESTART = "再起動で、レビューの途中で止まっ�
 const FIX_CUT_BY_RESTART = "再起動で、担当が指摘を直している途中で止まったため、直しの途中で止まったまま終えました";
 
 const RESTARTING = "banto を再起動しています。少し待ってから、もう一度送ってください。";
+
+const HELD_NOTE =
+  "担当の定義の記録が壊れているか読めないので、この担当を任せてよいリポジトリかを確かめられず、再開を見合わせています。" +
+  "#main に出る担当の定義のカードを許すと、banto が立ち上げ直して再開します（記録が読めないだけのときは、読めるようになったら立ち上げ直します）。";
+
+const HELD_CONTINUE =
+  "このスレッドの担当は、担当の定義の記録が壊れているか読めないため、再開を保留しています。#main に出る担当の定義のカードが許されるか、記録が読めるようになると、banto が立ち上げ直して再開します";
+
+const UNKNOWN_REPO = "担当の作業場所がどのリポジトリのものか分からないので、担当の定義の repos（主人が許した値）に入るかを確かめられません。";
 
 const NOT_DELEGATED = "チーフが delegate で始めたスレッドではないので、続けられません。新しく頼むときは delegate を使ってください";
 
@@ -250,7 +265,18 @@ export class WorkerRouter {
         case "refuse-org":
           reply.push({ kind: "text", text: refuseOrgMessage(plan.org) });
           return reply.finish();
+        case "refuse-repo":
+          reply.push({ kind: "text", text: refuseRepoMessage(plan) });
+          return reply.finish();
+        case "refuse-unknown-repo":
+          reply.push({ kind: "text", text: UNKNOWN_REPO });
+          return reply.finish();
         case "resume":
+          // 保留を解くのは起動のときの recover だけにする理由: その場で begin すると保留の記録（review・target）を上書きし、立ち上げ直したあとの recover とも重なるため
+          if (this.deps.runs?.list().some((run) => run.threadId === message.threadId && run.held === true) === true) {
+            reply.push({ kind: "text", text: HELD_CONTINUE });
+            return reply.finish();
+          }
           // 印は外さず回数だけ数え直す理由: 主人の返信のあとも番頭が続けられるようにし、上限は主人を挟まずに続けた回数として数えるため（ADR-0036）。
           // 待たない理由: メモリの数は同期で変わり、ファイルに書けなくても主人の run は止めないため
           this.record(this.deps.sessions.ownerReplied(message.threadId));
@@ -283,6 +309,7 @@ export class WorkerRouter {
     if (this.stopping) return { ok: false, error: RESTARTING };
     // 依頼でも許可リストを確かめる理由: 番頭は会話の場の文を読んで動くので、番頭を通して他人が push できる org で手代を動かされないようにするため
     if (!this.deps.allowedOrgs.has(target.org.toLowerCase())) return { ok: false, error: refuseOrgMessage(target.org) };
+    if (this.deps.allowsRepo?.(target) === false) return { ok: false, error: refuseRepoMessage(target) };
     const sessionId = this.deps.newSessionId();
     // キューに積む前に記録する理由: 同時に動ける数が埋まって順番を待っている間に落ちても、番頭に知らせられるようにするため
     // target を記録する理由: レビューの段で、PR が依頼のリポジトリのものかを、立ち上がり直したあとも確かめるため（ADR-0026）
@@ -293,6 +320,11 @@ export class WorkerRouter {
       ),
     );
     return { ok: true, done };
+  }
+
+  /** 担当の定義の記録の壊れで、再開を保留している run があるか */
+  hasHeldRuns(): boolean {
+    return this.deps.runs?.list().some((run) => run.held === true) ?? false;
   }
 
   /** 番頭の continue で、そのスレッドを続けられるか。手代は動かさない。断ったときは理由のコードをログに出す（ADR-0028） */
@@ -310,8 +342,14 @@ export class WorkerRouter {
     if (target === undefined) return { ok: false, reason: "no-mark", error: NO_MARK };
     // 確かめ直す理由: 番頭が始めたあとに、主人が許可リストから org を外したかもしれないため。delegate と同じく他人が push できる org で動かさない
     if (!this.deps.allowedOrgs.has(target.org.toLowerCase())) return { ok: false, reason: "org-refused", error: refuseOrgMessage(target.org) };
+    // 確かめ直す理由: 始めたあとに、狭めた定義が効いたかもしれないため。印ではなく作業場所で確かめる理由: 実際に動くのは作業場所のリポジトリなため
+    const session = this.deps.sessions.get(threadId);
+    const refusal = session === undefined ? undefined : this.repoRefusal(session);
+    if (refusal !== undefined) return { ok: false, reason: "repo-refused", error: refusal.text };
     // 記録も見る理由: 再起動のあと、再開の処理より前に呼ばれても、再開する run と同じセッションを 2 つ動かさないため
-    if (this.deps.queue.isBusy(threadId) || this.deps.runs?.list().some((run) => run.threadId === threadId)) {
+    const recorded = this.deps.runs?.list().find((run) => run.threadId === threadId);
+    if (recorded?.held === true) return { ok: false, reason: "still-running", error: HELD_CONTINUE };
+    if (this.deps.queue.isBusy(threadId) || recorded !== undefined) {
       return { ok: false, reason: "still-running", error: STILL_RUNNING };
     }
     if (this.deps.sessions.continues(threadId) >= MAX_CONTINUES) return { ok: false, reason: "limit", error: CONTINUE_LIMIT };
@@ -351,7 +389,8 @@ export class WorkerRouter {
    */
   async recover(): Promise<RecoveredRun[]> {
     const recovered: RecoveredRun[] = [];
-    for (const { threadId, origin, resumes, review, target, prompt } of this.deps.runs?.list() ?? []) {
+    for (const run of this.deps.runs?.list() ?? []) {
+      const { threadId, origin, resumes, review, target, prompt } = run;
       const session = this.deps.sessions.get(threadId);
       const reply = new LazyReply(this.deps.conversation, threadId);
       // 手代の作業は終わっているので、止まったとだけ知らせず、手代の報告を番頭に渡す（ADR-0026）
@@ -372,7 +411,26 @@ export class WorkerRouter {
         recovered.push({ threadId, kind: "interrupted", reason });
         continue;
       }
-      const pending = review === undefined && this.mayRedeliver(threadId, origin) ? prompt : undefined;
+      // 再開でも確かめる理由: 止まっているあいだに、狭めた定義が効いたかもしれないため（主人の返信・delegate・continue と同じ確かめ）
+      const refusal = this.repoRefusal(session);
+      if (refusal !== undefined && this.deps.reposUncertain?.() === true) {
+        // 記録を残す理由: 記録が一時的に壊れただけで、走っていた仕事を失わないため。
+        // 保留を解く再開は、立ち上げ直したあとの起動の recover だけが行う（同じプロセスの中で再開すると、確かめた時点と動かす時点がずれ、主人の返信とも重なりうるため）
+        if (run.held !== true) {
+          await this.note(reply, HELD_NOTE);
+          this.record(this.deps.runs?.add({ ...run, held: true }));
+        }
+        recovered.push({ threadId, kind: "held" });
+        continue;
+      }
+      if (refusal !== undefined) {
+        this.record(this.deps.runs?.remove(threadId));
+        this.deps.observer?.interrupted(threadId, origin);
+        await this.note(reply, `${refusal.text} 再開しません。`);
+        recovered.push({ threadId, kind: "interrupted", reason: refusal.reason });
+        continue;
+      }
+      const pending = review === undefined && this.mayRedeliver(threadId, origin, session) ? prompt : undefined;
       const record = this.begin(threadId, origin, resumes + 1, review, target, pending);
       const resumeTurn: WorkerTurn = pending === undefined ? AFTER_RESTART_TURN : { from: "chief", request: "continue", text: pending, notice: CONTINUE_REDELIVERY_NOTE };
       this.deps.observer?.resumed(threadId, origin);
@@ -399,13 +457,21 @@ export class WorkerRouter {
   }
 
   /**
-   * 記録に残った番頭の文を渡し直してよいか。起点が番頭で、対応表に番頭が始めた印があり、依頼の org が今も許可リストにあるときだけ。
+   * 記録に残った番頭の文を渡し直してよいか。起点が番頭で、対応表に番頭が始めた印があり、依頼の org が今も許可リストにあり、リポジトリが今も担当の定義の repos にあるときだけ。
    * 記録の起点だけで決めない理由: 記録のファイルの中身だけで、主人が始めたスレッドや、主人が許可リストから外した org の手代に番頭の文を渡させないため。
    * 主人が返信したかは見ない理由: 返信のあとも番頭は continue で続けられ、主人の文とは別の出どころとして担当に渡るため（ADR-0036）
    */
-  private mayRedeliver(threadId: string, origin: RunOrigin): boolean {
+  private mayRedeliver(threadId: string, origin: RunOrigin, session: WorkerSession): boolean {
     const target = this.deps.sessions.delegatedTarget(threadId);
-    return origin === "delegate" && target !== undefined && this.deps.allowedOrgs.has(target.org.toLowerCase());
+    return origin === "delegate" && target !== undefined && this.deps.allowedOrgs.has(target.org.toLowerCase()) && this.repoRefusal(session) === undefined;
+  }
+
+  /** セッションの作業場所のリポジトリが、効いている repos の外か、作業場所から分からなければ、その理由を返す */
+  private repoRefusal(session: WorkerSession): { reason: "repo-refused" | "repo-unknown"; text: string } | undefined {
+    if (this.deps.allowsRepo === undefined) return undefined;
+    const target = this.deps.sessionTarget?.(session);
+    if (target === undefined) return { reason: "repo-unknown", text: UNKNOWN_REPO };
+    return this.deps.allowsRepo(target) ? undefined : { reason: "repo-refused", text: refuseRepoMessage(target) };
   }
 
   /** 手代のセッションが動き始めたら、記録から番頭の文を消す。渡し終えた依頼を、次の再開で二重に渡さないため */
@@ -553,6 +619,9 @@ export class WorkerRouter {
       if (this.stopping) return this.stopForRestart(threadId, record, progress);
       if (this.now() >= deadline) return end(progress, timedOut());
       if (progress.fixing) {
+        // 直させる前にも確かめる理由: レビューのあいだに、狭めた定義が効いたかもしれないため
+        const refusal = this.repoRefusal(session);
+        if (refusal !== undefined) return end(progress, { reason: "repo-refused", error: refusal.text });
         // 直す前に記録する理由: 直している途中で止まっても、立ち上がり直したあとに直しの続きから再開するため
         this.saveProgress(record, progress);
         const { outcome, cut } = await this.work(threadId, { kind: "resume", ...session }, fixRequest, reply, record.origin, "review-fix");
@@ -808,6 +877,10 @@ function reviewReport(progress: ReviewProgress, failure?: StageFailure): ReviewR
     ...(sensitiveFixPaths === undefined ? {} : { sensitiveFixPaths }),
     ...(failure === undefined ? {} : { reason: failure.reason, error: errorLine(failure.error) }),
   };
+}
+
+function refuseRepoMessage(target: { org: string; repo: string }): string {
+  return `\`${target.org}/${target.repo}\` は担当の定義の repos（主人が許した値）にありません。`;
 }
 
 function refuseOrgMessage(org: string): string {

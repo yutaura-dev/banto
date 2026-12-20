@@ -82,6 +82,8 @@ export type AgentRunnerOptions = {
   fileAccess: WorkerFileAccessOptions;
   /** run ごとに作る理由: env_keys のように、その run の worktree に範囲を絞る道具があるため */
   tools: (run: WorkerRun) => WorkerTools;
+  /** 定義の tools.disallow（主人が許した値）。run ごとに読む理由: 担当の定義の変更は、カードで許されたら次の run から効かせるため（ADR-0037 段 2） */
+  disallowedTools?: () => readonly string[];
   /** 担当の役割の文（ADR-0037）。基盤の決まりの文と、リポジトリの agents/developer/ の定義の役割の文から組み立てる */
   instructions: string;
   /**
@@ -202,7 +204,7 @@ export function createAgentRunner(options: AgentRunnerOptions) {
         settingSources: ["user", "project"],
         settings: sandbox === undefined ? settings : { ...settings, sandbox },
         ...options.tools(run),
-        disallowedTools: BACKGROUND_TOOLS,
+        disallowedTools: [...BACKGROUND_TOOLS, ...(options.disallowedTools?.() ?? []).filter((name) => !BACKGROUND_TOOLS.includes(name))],
         ...(run.kind === "start" ? { sessionId: run.sessionId } : { resume: run.sessionId }),
         ...(options.claudeExecutable === undefined ? {} : { pathToClaudeCodeExecutable: options.claudeExecutable }),
         // 記録を使い回さない理由: 記録すると、この注意を足す前に始まったスレッドを続けたとき、注意が届かないため
