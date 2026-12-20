@@ -1090,6 +1090,23 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
     expect(decision).toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
   });
 
+  it("専門レビュワーの中から頼まれた専門レビュワー（agent_id 付き）は断り、起動として数えない", async () => {
+    let decision: unknown;
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      const [hook] = options.hooks.PreToolUse[0]?.hooks ?? [];
+      if (hook === undefined) throw new Error("PreToolUse の hook がありません");
+      decision = await hook({ tool_name: "Agent", tool_input: SECURITY, agent_id: "agent-inner" }, "t-inner", { signal: new AbortController().signal });
+      yield DONE;
+    });
+
+    const outcome = await review(PR, () => {});
+
+    expect(decision).toMatchObject({ hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: "専門レビュワーの中から、ほかの専門レビュワーは頼めません" } });
+    expect(outcome.specialists?.launched).toEqual({});
+  });
+
   it("専門レビュワーを頼まないまま、まとめを同じ理由で 3 回断ったら、期限を待たずにその場で打ち切って失敗にする", async () => {
     const decisions: unknown[] = [];
     let continued = false;

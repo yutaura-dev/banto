@@ -26,7 +26,7 @@ import { MATERIALS_DIR, type ReviewWorkspace } from "./review-workspace";
 import { isSubagentTool, isWebappReviewSkill, REVIEWER_PLUGIN_NAME, reviewerToolDecision, SPECIALIST_REVIEWERS } from "./reviewer-guard";
 
 type DenyDecision = { hookSpecificOutput: { hookEventName: "PreToolUse"; permissionDecision: "deny"; permissionDecisionReason: string } };
-type PreToolUseHook = (input: { tool_name?: unknown; tool_input?: unknown }, toolUseId: string | undefined, options: { signal: AbortSignal }) => Promise<DenyDecision | { hookSpecificOutput?: undefined }>;
+type PreToolUseHook = (input: { tool_name?: unknown; tool_input?: unknown; agent_id?: unknown }, toolUseId: string | undefined, options: { signal: AbortSignal }) => Promise<DenyDecision | { hookSpecificOutput?: undefined }>;
 type PostToolUseHook = (input: { tool_name?: unknown; tool_input?: unknown; tool_response?: unknown; error?: unknown }, toolUseId: string | undefined, options: { signal: AbortSignal }) => Promise<{ hookSpecificOutput?: undefined }>;
 type ReviewerHooks = { PreToolUse: { hooks: PreToolUseHook[] }[]; PostToolUse?: { hooks: PostToolUseHook[] }[]; PostToolUseFailure?: { hooks: PostToolUseHook[] }[] };
 
@@ -120,6 +120,7 @@ const READING_TOOLS = ["Read", "Grep", "Glob", "Agent", "Task"];
 const REVIEWER_TOOLS = ["Read", "Grep", "Glob", "Agent", "Skill"];
 const STRUCTURED_OUTPUT_TOOL = "StructuredOutput";
 const NO_SPECIALISTS_AFTER_CONCLUSION = "まとめ（結果を返す道具）を受け付けたあとは、専門レビュワーを新しく頼めません";
+const NO_NESTED_SPECIALISTS = "専門レビュワーの中から、ほかの専門レビュワーは頼めません";
 const NO_TOOL_USE_ID = "呼び出しの ID が無く、専門レビュワーとまとめが別の応答かを確かめられないため、受け付けられません";
 
 const SUBSCRIPTION_KEY_SOURCE = "none";
@@ -195,7 +196,7 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
       let bantoSkillUsed = false;
       const specialists = new SpecialistLedger();
       // 断るときだけ決定を返す理由: allow を返すと、設定の deny ルールや読む範囲の制限より先に通してしまうため
-      const guard: PreToolUseHook = async ({ tool_name, tool_input }, toolUseId) => {
+      const guard: PreToolUseHook = async ({ tool_name, tool_input, agent_id }, toolUseId) => {
         const toolName = typeof tool_name === "string" ? tool_name : "";
         const input = typeof tool_input === "object" && tool_input !== null ? (tool_input as Record<string, unknown>) : {};
         // banto の PR のときだけ通す理由: ほかの PR のレビュー役には、banto の決まりの skill を渡していないため
@@ -207,10 +208,15 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
         const refusal = toolName !== STRUCTURED_OUTPUT_TOOL ? undefined : toolUseId === undefined ? NO_TOOL_USE_ID : specialists.refusalReason(toolUseId);
         // 断った回数を数える理由: CLI はまとめを重ねて促すので、救えないまま断り続けると期限まで空回りするため
         if (refusal !== undefined) specialists.refuse(refusal);
+        // 入れ子の起動を断る理由: subagent の中の tool_use は parent_tool_use_id 付きで流れの組から外れ、数えると
+        // 組が常に確かめられないものになるため。ledger に数えるのはレビュー役（メインのスレッド）の呼び出しだけにする
+        const nested = agent_id !== undefined && isSubagentTool(toolName);
         const decision =
           refusal !== undefined
             ? { allow: false as const, reason: refusal }
-            : isSubagentTool(toolName) && !specialists.canLaunch()
+            : nested
+              ? { allow: false as const, reason: NO_NESTED_SPECIALISTS }
+              : isSubagentTool(toolName) && !specialists.canLaunch()
               ? { allow: false as const, reason: NO_SPECIALISTS_AFTER_CONCLUSION }
               : reviewerToolDecision(toolName, input);
         if (decision.allow) {
