@@ -110,12 +110,12 @@ const SUBSCRIPTION_KEY_SOURCE = "none";
  * 手代に背景の仕事を作らせない（ADR-0027）。banto は最初の result で run を終えるので、残った背景の仕事の結果は誰にも届かないため。
  * 変数で止まらない Monitor と、あとからセッションを起こす cron・ScheduleWakeup・Workflow は道具ごと外す
  */
-const NO_BACKGROUND_ENV = { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1" };
+export const NO_BACKGROUND_ENV = { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1" };
 export const BACKGROUND_TOOLS = ["Monitor", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "Workflow"];
 
 // SDK の型から取る理由: SDK を上げてメッセージの名前が変わったら、安全網が黙って効かなくなる前に typecheck で落とすため
 const INIT_SUBTYPE: SDKSystemMessage["subtype"] = "init";
-const BACKGROUND_TASKS_CHANGED: SDKBackgroundTasksChangedMessage["subtype"] = "background_tasks_changed";
+export const BACKGROUND_TASKS_CHANGED: SDKBackgroundTasksChangedMessage["subtype"] = "background_tasks_changed";
 const TASK_STARTED: SDKTaskStartedMessage["subtype"] = "task_started";
 const TASK_UPDATED: SDKTaskUpdatedMessage["subtype"] = "task_updated";
 const TASK_NOTIFICATION: SDKTaskNotificationMessage["subtype"] = "task_notification";
@@ -287,7 +287,7 @@ function trackBackgroundTask(open: Set<string>, message: Record<string, unknown>
 }
 
 // ambient を数えない理由: SDK が「活動ではない」と印を付ける見張りで、手代が結果を待つものではないため
-function activeTasks(tasks: unknown): string[] {
+export function activeTasks(tasks: unknown): string[] {
   if (!Array.isArray(tasks)) return [];
   return tasks
     .filter((task) => (task as { ambient?: unknown } | null)?.ambient !== true)

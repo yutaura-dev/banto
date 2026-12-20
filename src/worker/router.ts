@@ -685,6 +685,8 @@ export class WorkerRouter {
         ...(roundFailure === undefined ? {} : { reason: roundFailure.reason }),
         elapsedMs: this.now() - roundStartedAt,
         deniedTools: result.deniedTools ?? [],
+        // 専門レビュワーの起動と結果の数、それぞれの時間と使用量（ADR-0038）。失敗の原因と、レビューにかかる時間の増え方を journald から追えるようにする
+        ...(result.specialists === undefined ? {} : { specialists: result.specialists }),
       });
       if (!result.ok) {
         const known = { ...(result.files === undefined ? {} : { files: result.files }), ...(result.alerts === undefined || result.alerts.length === 0 ? {} : { alerts: result.alerts }) };

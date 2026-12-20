@@ -69,7 +69,7 @@
 - 直したら、もう一度レビューの段に進む。手代に返して直させるのは 2 回まで（`MAX_FIX_ROUNDS`）。レビューは最大 3 回になる。3 回目でも直すべき指摘が残れば、繰り返しをやめ、残った指摘を付けて番頭に渡す
 - 直す run が失敗したとき、レビュー役が失敗したときも、繰り返しをやめ、そのことを付けて番頭に渡す
 - スレッドには、レビューを始めること、結果の temperature、手代に返して直させることを一行ずつ残す。主人はスレッドで流れを見られる
-- 各回と段の終わりに、構造化したログ（スレッド、PR、何回目か、結果、かかった時間、断った道具）を journald に出す。失敗のときは、決まった理由のコード（`checkout-failed`・`materials-failed`・`plugin-missing`・`timeout`・`aborted`・`skill-not-used`・`not-structured`・`reviewer-error`・`api-key`・`no-target`・`pr-lookup-failed`・`pr-mismatch`・`pr-missing`・`no-pr`・`fix-failed`・`restore-failed`・`stage-timeout`・`resume-limit`）も出す。作業場所を戻せずに続けられなかった経路と、再開の上限で段を終えた経路も、同じ段の終わりのログを通す。段の終わりのかかった時間は、記録に残した段に入った時刻から測る
+- 各回と段の終わりに、構造化したログ（スレッド、PR、何回目か、結果、かかった時間、断った道具）を journald に出す。失敗のときは、決まった理由のコード（`checkout-failed`・`materials-failed`・`plugin-missing`・`timeout`・`aborted`・`skill-not-used`・`specialists-unfinished`（ADR-0038）・`not-structured`・`reviewer-error`・`api-key`・`no-target`・`pr-lookup-failed`・`pr-mismatch`・`pr-missing`・`no-pr`・`fix-failed`・`restore-failed`・`stage-timeout`・`resume-limit`）も出す。作業場所を戻せずに続けられなかった経路と、再開の上限で段を終えた経路も、同じ段の終わりのログを通す。段の終わりのかかった時間は、記録に残した段に入った時刻から測る
 - レビューの段全体にも期限（90 分、`REVIEW_STAGE_TIMEOUT_MS`）を付ける。段に入った時刻を記録に残し、再起動をまたいでも同じ時刻から測る。期限は、次のレビューや直しを始める前と、走っているレビューに効く。過ぎたら続きを止め、`failed`（`stage-timeout`）で番頭に渡す。直しの run は途中で止めない（手代の承認や相談の途中で切ると、操作が中途半端に残るため）
 - `BANTO_WORKER_REVIEW=off` で、レビューの段を通らないようにできる（既定は `on`）。レビューの段が壊れたときに、env だけで番頭のレビューに戻すため
 

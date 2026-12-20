@@ -96,6 +96,7 @@
 - [ADR-0035: 担当は PR を出す前に自己レビューを回さず、チーフも依頼文で頼まない](decisions/0035-no-self-review-before-worker-pr.md)
 - [ADR-0036: 主人が担当のスレッドに返信したあとも、チーフが始めたスレッドはチーフが continue で続けられる](decisions/0036-main-continues-after-owner-reply.md)
 - [ADR-0037: agent を一人ずつ定義で雇える形にし、基盤と agent の定義を分ける](decisions/0037-agents-defined-outside-banto.md)（Proposed）
+- [ADR-0038: レビュー役に背景の仕事を使わせず、専門レビュワーの結果がそろわないレビューを通さない](decisions/0038-reviewer-waits-for-specialists.md)
 
 ## 外部依存
 

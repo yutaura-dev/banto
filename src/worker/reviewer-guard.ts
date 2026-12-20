@@ -49,6 +49,10 @@ export function isWebappReviewSkill(toolName: string, input: Record<string, unkn
   return toolName === "Skill" && typeof input.skill === "string" && WEBAPP_REVIEW_SKILLS.has(input.skill);
 }
 
+export function isSubagentTool(toolName: string): boolean {
+  return SUBAGENT_TOOLS.has(toolName);
+}
+
 export function reviewerToolDecision(toolName: string, input: Record<string, unknown>): ToolDecision {
   if (READ_ONLY_TOOLS.has(toolName) || isWebappReviewSkill(toolName, input)) return { allow: true };
   if (SUBAGENT_TOOLS.has(toolName)) return subagentDecision(input);
