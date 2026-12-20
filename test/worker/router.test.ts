@@ -1,3 +1,4 @@
+import type { SpecialistReport } from "../../src/worker/review-specialists";
 import { describe, expect, it } from "bun:test";
 import type { ApprovalRequest, RunHooks, WorkerOutcome } from "../../src/worker/agent";
 import { ApprovalBook, type ApprovalOutcome } from "../../src/worker/approval";
@@ -1761,7 +1762,7 @@ describe("WorkerRouter の、チーフが頼んだ担当の PR のレビュー�
   type Verdict = typeof CLEAN | typeof MUST_FIX | { temperature: "要修正"; findings: { severity: "High"; location: string; summary: string }[] };
   type FakeOutcome =
     | { ok: true; verdict: Verdict; alerts?: string[]; deniedTools?: string[] }
-    | { ok: false; reason: ReviewFailureReason; error: string; files?: string[]; alerts?: string[] };
+    | { ok: false; reason: ReviewFailureReason; error: string; files?: string[]; alerts?: string[]; specialists?: SpecialistReport };
 
   function fakeReviewer(
     outcomes: FakeOutcome[],
@@ -2042,6 +2043,22 @@ describe("WorkerRouter の、チーフが頼んだ担当の PR のレビュー�
       { event: "round", fields: { threadId: THREAD, pr: PR.url, round: 2, outcome: "passed", elapsedMs: expect.any(Number), deniedTools: [] } },
       { event: "stage", fields: { threadId: THREAD, pr: PR.url, round: 2, outcome: "passed", elapsedMs: expect.any(Number), deniedTools: ["Bash"] } },
     ]);
+  });
+
+  it("レビュー役が専門レビュワーの記録を返したら、回のログに載せる（失敗でも成功でも）", async () => {
+    const specialists = {
+      launched: { "security-reviewer": 1 },
+      completed: 0,
+      statuses: { asyncLaunched: 1, unknown: 0, noResult: 0, failed: 0 },
+      backgroundTasksLeft: 0,
+      runs: [],
+    };
+    const { reviewer } = fakeReviewer([{ ok: false, reason: "specialists-unfinished", error: "そろわない", specialists }]);
+    const { router, reviewLogs } = setup(async () => ({ ok: true, result: "済みました" }), 1_000, undefined, reviewer);
+
+    await delegate(router);
+
+    expect(reviewLogs[0]).toEqual({ event: "round", fields: expect.objectContaining({ outcome: "failed", reason: "specialists-unfinished", specialists }) });
   });
 
   it("レビューの回と段が失敗したら、ログに決まった理由のコードを出す", async () => {

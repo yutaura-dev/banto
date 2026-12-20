@@ -105,7 +105,8 @@ const SECURITY = { subagent_type: "security-reviewer", description: "security", 
 /** 専門レビュワーを頼み、結果が返る（PreToolUse と、status が completed の PostToolUse の両方が来る） */
 async function askSpecialist(options: ReviewQueryOptions, toolUseId: string, input: Record<string, unknown> = SECURITY) {
   await preToolUse(options, "Agent", input, toolUseId);
-  await postToolUse(options, "Agent", input, toolUseId, { status: "completed", content: [{ type: "text", text: "指摘なし" }] });
+  const type = String(input.subagent_type).replace(/^yutaura-toolkit:/, "");
+  await postToolUse(options, "Agent", input, toolUseId, { status: "completed", agentType: type, totalDurationMs: 1000, totalTokens: 2000, content: [{ type: "text", text: "指摘なし" }] });
 }
 
 /** webapp-review を呼び、専門レビュワーの結果を受け取ってから結果を返す */
@@ -300,7 +301,7 @@ describe("createReviewRunner", () => {
 
     const outcome = await review(PR, () => {});
 
-    expect(outcome).toEqual({ ok: false, reason: "not-structured", error: expect.any(String), files: ["deploy/x"], alerts: [expect.stringContaining("deploy/x")], deniedTools: [] });
+    expect(outcome).toEqual({ ok: false, reason: "not-structured", error: expect.any(String), files: ["deploy/x"], alerts: [expect.stringContaining("deploy/x")], deniedTools: [], specialists: expect.any(Object) });
   });
 
   it("ファイルの設定を一つも読まない（主人の hook と plugin、PR のブランチの .claude の設定と CLAUDE.md を読み込まない）", async () => {
@@ -355,7 +356,7 @@ describe("createReviewRunner", () => {
     const outcome = await review(PR, () => {}, stop.signal);
 
     expect(aborted).toBe(true);
-    expect(outcome).toEqual({ ok: false, reason: "aborted", error: expect.any(String), files: MATERIALS.files, alerts: [], deniedTools: [] });
+    expect(outcome).toEqual({ ok: false, reason: "aborted", error: expect.any(String), files: MATERIALS.files, alerts: [], deniedTools: [], specialists: expect.any(Object) });
   });
 
   it("Bash と書き換える道具を道具の一覧から外し、主人に尋ねるモードにもしない", async () => {
@@ -451,6 +452,7 @@ describe("createReviewRunner", () => {
       files: ["src/a.ts", ".claude/settings.json"],
       alerts: [expect.stringContaining(".claude/settings.json")],
       deniedTools: [],
+      specialists: expect.any(Object),
     });
   });
 
@@ -463,12 +465,10 @@ describe("createReviewRunner", () => {
     expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "skill-not-used", error: expect.stringContaining("webapp-review"), deniedTools: [] });
   });
 
-  it("構造化の結果が無ければ、最後の文の中の JSON を読む", async () => {
+  it("構造化の結果が無ければ、最後の文に JSON があっても読まずに失敗にする（StructuredOutput の守りを通らない道を残さないため）", async () => {
     const { review } = runner(reviews({ result: '```json\n{"findings":[]}\n```' }));
 
-    const outcome = await review(PR, () => {});
-
-    expect(outcome.ok && outcome.verdict).toEqual({ temperature: "問題なし", findings: [] });
+    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "not-structured" });
   });
 
   it("結果が読めなければ失敗として返す", async () => {
@@ -545,6 +545,13 @@ describe("createReviewRunner", () => {
 async function useSkill(options: ReviewQueryOptions, input: Record<string, unknown>) {
   await preToolUse(options, "Skill", input);
   await postToolUse(options, "Skill", input);
+}
+
+async function postToolUseFailure(options: ReviewQueryOptions, toolName: string, toolInput: Record<string, unknown>, toolUseId: string) {
+  const [matcher] = options.hooks.PostToolUseFailure ?? [];
+  const [hook] = matcher?.hooks ?? [];
+  if (hook === undefined) throw new Error("PostToolUseFailure の hook がありません");
+  return hook({ tool_name: toolName, tool_input: toolInput, error: "Agent terminated early due to an API error" }, toolUseId, { signal: new AbortController().signal });
 }
 
 async function postToolUse(options: ReviewQueryOptions, toolName: string, toolInput: Record<string, unknown>, toolUseId = "t-1", toolResponse: unknown = {}) {
@@ -839,8 +846,9 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
     expect(await review(PR, () => {})).toMatchObject({
       ok: false,
       reason: "specialists-unfinished",
-      error: expect.stringContaining("専門レビュワーの結果を待たずに終わった"),
+      error: expect.stringContaining("async_launched 1"),
       files: ["src/a.ts"],
+      specialists: { statuses: { asyncLaunched: 1 } },
     });
   });
 
@@ -853,7 +861,7 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
       yield DONE;
     });
 
-    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "specialists-unfinished", error: expect.stringContaining("2 つのうち 1 つ") });
+    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "specialists-unfinished", error: expect.stringContaining("結果が来ていない 1") });
   });
 
   it("専門レビュワーの結果がそろっていても、背景の仕事が残ったまままとめを返したら、失敗にする", async () => {
@@ -865,7 +873,7 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
       yield DONE;
     });
 
-    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "specialists-unfinished", error: expect.stringContaining("背景の仕事") });
+    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "specialists-unfinished", error: expect.stringContaining("残った背景の仕事 1"), specialists: { backgroundTasksLeft: 1 } });
   });
 
   it("背景の仕事の一覧が空に戻っていれば、背景の仕事が残ったとはみなさない", async () => {
@@ -888,7 +896,7 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
       yield DONE;
     });
 
-    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "specialists-unfinished", error: expect.stringContaining("1 つも") });
+    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "specialists-unfinished", error: expect.stringContaining("起動 0 回") });
   });
 
   it("断った subagent（専門レビュワーでないもの）は、起動したものと数えない", async () => {
@@ -913,5 +921,78 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
     });
 
     expect(await review(PR, () => {})).toMatchObject({ ok: true, verdict: { temperature: "問題なし" } });
+  });
+
+  it("専門レビュワーの結果が返る前に StructuredOutput を呼んだら断り、結果がそろってからは通す", async () => {
+    const decisions: unknown[] = [];
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      await preToolUse(options, "Agent", SECURITY, "agent-1");
+      decisions.push(await preToolUse(options, "StructuredOutput", CLEAN, "so-1"));
+      await postToolUse(options, "Agent", SECURITY, "agent-1", { status: "completed", agentType: "security-reviewer" });
+      decisions.push(await preToolUse(options, "StructuredOutput", CLEAN, "so-2"));
+      yield DONE;
+    });
+
+    const outcome = await review(PR, () => {});
+
+    expect(decisions).toEqual([
+      { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: expect.stringContaining("専門レビュワーの結果をすべて受け取ってから返してください") } },
+      {},
+    ]);
+    expect(outcome).toMatchObject({ ok: true });
+  });
+
+  it("専門レビュワーを 1 つも起動していなければ、StructuredOutput を断る", async () => {
+    let decision: unknown;
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      decision = await preToolUse(options, "StructuredOutput", CLEAN, "so-1");
+      yield DONE;
+    });
+
+    await review(PR, () => {});
+
+    expect(decision).toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
+  });
+
+  it("失敗した専門レビュワーの呼び出しは、レビュー役が同じ種類をやり直して結果を受け取れば、通す", async () => {
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      await preToolUse(options, "Agent", SECURITY, "agent-1");
+      await postToolUseFailure(options, "Agent", SECURITY, "agent-1");
+      await askSpecialist(options, "agent-2");
+      yield DONE;
+    });
+
+    expect(await review(PR, () => {})).toMatchObject({ ok: true, specialists: { completed: 1, statuses: { failed: 1 } } });
+  });
+
+  it("通した結果にも、専門レビュワーごとの時間と使用量を載せる", async () => {
+    const { review } = runner(reviews({ structured_output: CLEAN }));
+
+    expect(await review(PR, () => {})).toMatchObject({ ok: true, specialists: { launched: { "security-reviewer": 1 }, runs: [{ type: "security-reviewer", durationMs: 1000, tokens: 2000 }] } });
+  });
+
+  it("レビュー役がエラーで終わったときは、背景の仕事が残っていても、エラーとして返す", async () => {
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      yield { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "x", task_type: "local_agent" }] };
+      yield { type: "result", subtype: "error_max_turns", is_error: true };
+    });
+
+    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "reviewer-error" });
+  });
+
+  it("組み込みの道具は、レビュー役が使うものだけを許可リストで渡す（SDK を上げて道具が増えても見せないため）", async () => {
+    const { review, calls } = runner(reviews({ structured_output: CLEAN }));
+
+    await review(PR, () => {});
+
+    expect(calls[0]?.options.tools).toEqual(["Read", "Grep", "Glob", "Agent", "Skill"]);
   });
 });

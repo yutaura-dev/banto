@@ -1,0 +1,137 @@
+import { describe, expect, it } from "bun:test";
+import { SpecialistLedger } from "../../src/worker/review-specialists";
+
+const SECURITY = { subagent_type: "security-reviewer", description: "s", prompt: "x" };
+const SRE = { subagent_type: "yutaura-toolkit:sre-reviewer", description: "s", prompt: "x" };
+// 同梱の CLI（2.1.347）の同期の Agent が PostToolUse に渡す tool_response の形（偽の Messages API につないで確かめた）
+const completed = (agentType: string, totalDurationMs = 1200, totalTokens = 3400) => ({ status: "completed", agentType, totalDurationMs, totalTokens, content: [{ type: "text", text: "指摘なし" }] });
+const ASYNC = { status: "async_launched", isAsync: true, agentId: "a-1", description: "s", prompt: "x" };
+
+function quietLedger() {
+  const warnings: unknown[] = [];
+  return { ledger: new SpecialistLedger((...args: unknown[]) => void warnings.push(args)), warnings };
+}
+
+describe("SpecialistLedger", () => {
+  it("専門レビュワーを 1 つも起動していなければ、まとめてよいとしない", () => {
+    const { ledger } = quietLedger();
+
+    expect(ledger.canConclude()).toBe(false);
+    expect(ledger.unfinished()).toContain("起動 0 回");
+  });
+
+  it("起動したすべての種類に completed の結果があれば、まとめてよい", () => {
+    const { ledger } = quietLedger();
+    ledger.launch("t1", SECURITY);
+    ledger.launch("t2", SRE);
+    ledger.finish("t1", completed("security-reviewer"));
+    ledger.finish("t2", completed("sre-reviewer"));
+
+    expect(ledger.canConclude()).toBe(true);
+    expect(ledger.unfinished()).toBeUndefined();
+  });
+
+  it("結果がまだ来ていない呼び出しがあれば、ほかの種類がそろっていても、まとめてよいとしない", () => {
+    const { ledger } = quietLedger();
+    ledger.launch("t1", SECURITY);
+    ledger.finish("t1", completed("security-reviewer"));
+    ledger.launch("t2", SRE);
+
+    expect(ledger.canConclude()).toBe(false);
+    expect(ledger.unfinished()).toContain("結果が来ていない 1");
+  });
+
+  it("失敗した呼び出しは、同じ種類のやり直しが completed で返れば救われる", () => {
+    const { ledger } = quietLedger();
+    ledger.launch("t1", SECURITY);
+    ledger.fail("t1");
+    ledger.launch("t2", SECURITY);
+    ledger.finish("t2", completed("security-reviewer"));
+
+    expect(ledger.canConclude()).toBe(true);
+    expect(ledger.report().statuses.failed).toBe(1);
+  });
+
+  it("失敗したままやり直していない種類があれば、まとめてよいとしない", () => {
+    const { ledger } = quietLedger();
+    ledger.launch("t1", SECURITY);
+    ledger.finish("t1", completed("security-reviewer"));
+    ledger.launch("t2", SRE);
+    ledger.fail("t2");
+
+    expect(ledger.canConclude()).toBe(false);
+    expect(ledger.unfinished()).toContain("結果の無い種類 1");
+  });
+
+  it("async_launched を一度でも見たら、同じ種類のやり直しが completed で返っても、まとめてよいとしない", () => {
+    const { ledger } = quietLedger();
+    ledger.launch("t1", SECURITY);
+    ledger.finish("t1", ASYNC);
+    ledger.launch("t2", SECURITY);
+    ledger.finish("t2", completed("security-reviewer"));
+
+    expect(ledger.canConclude()).toBe(false);
+    expect(ledger.unfinished()).toContain("async_launched 1");
+  });
+
+  it("見たことのない status は completed と数えず、その値を warn に出す", () => {
+    const { ledger, warnings } = quietLedger();
+    ledger.launch("t1", SECURITY);
+    ledger.finish("t1", { status: "remote_launched" });
+
+    expect(ledger.canConclude()).toBe(false);
+    expect(ledger.report().statuses.unknown).toBe(1);
+    expect(JSON.stringify(warnings)).toContain("remote_launched");
+  });
+
+  it("起動を記録していない ID の結果は数えない", () => {
+    const { ledger } = quietLedger();
+    ledger.launch("t1", SECURITY);
+    ledger.finish("t9", completed("security-reviewer"));
+
+    expect(ledger.canConclude()).toBe(false);
+  });
+
+  it("背景の仕事が残っていれば、結果がそろっていても、まとめが通らない", () => {
+    const { ledger } = quietLedger();
+    ledger.launch("t1", SECURITY);
+    ledger.finish("t1", completed("security-reviewer"));
+    ledger.backgroundTasksLeftAtResult(2);
+
+    expect(ledger.unfinished()).toContain("残った背景の仕事 2");
+  });
+
+  it("失敗の文は、原因を言い切らず、数だけを書く", () => {
+    const { ledger } = quietLedger();
+    ledger.launch("t1", SECURITY);
+    ledger.launch("t2", SECURITY);
+    ledger.launch("t3", SRE);
+    ledger.finish("t1", completed("security-reviewer"));
+
+    expect(ledger.unfinished()).toBe(
+      "専門レビュワーの結果がそろわないまま、レビュー役が結果を返しました（起動 3 回・2 種類、completed 1、結果の無い種類 1、async_launched 0、見たことのない status 0、結果が来ていない 2、失敗 0、残った背景の仕事 0）",
+    );
+  });
+
+  it("記録には、起動した種類と数、status ごとの数、残った背景の仕事、専門レビュワーごとの時間と使用量を載せる", () => {
+    const { ledger } = quietLedger();
+    ledger.launch("t1", SECURITY);
+    ledger.launch("t2", SRE);
+    ledger.launch("t3", SRE);
+    ledger.finish("t1", completed("security-reviewer", 1000, 2000));
+    ledger.fail("t2");
+    ledger.finish("t3", completed("sre-reviewer", 3000, 4000));
+    ledger.backgroundTasksLeftAtResult(0);
+
+    expect(ledger.report()).toEqual({
+      launched: { "security-reviewer": 1, "sre-reviewer": 2 },
+      completed: 2,
+      statuses: { asyncLaunched: 0, unknown: 0, noResult: 0, failed: 1 },
+      backgroundTasksLeft: 0,
+      runs: [
+        { type: "security-reviewer", durationMs: 1000, tokens: 2000 },
+        { type: "sre-reviewer", durationMs: 3000, tokens: 4000 },
+      ],
+    });
+  });
+});

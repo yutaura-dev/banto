@@ -27,18 +27,50 @@ ADR-0027 が「レビュー役は `done` と取り違えない」とした見立
 ### 背景の仕事を作れなくする（根の対策）
 
 - レビュー役の env に、担当と同じ `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` を入れる。banto の環境の値より後ろに置き、打ち消されないようにする。Agent は同期で動き、専門レビュワーの結果は同じターンの中で tool_result として届く
-- 変数では止まらない道具（`Monitor`・`CronCreate`・`CronDelete`・`CronList`・`ScheduleWakeup`・`Workflow`）を、担当と同じく `disallowedTools` で外す。道具の許可リストの hook でも断るので、二重の守りになる
-- レビュー役の役割の文に、専門レビュワーの結果をすべて受け取ってからまとめること、そろわない結果はレビューの失敗として扱われることを書く
+- 変数では止まらない道具（`Monitor`・`CronCreate`・`CronDelete`・`CronList`・`ScheduleWakeup`・`Workflow`）を、担当と同じく `disallowedTools` で外す
+- 組み込みの道具は、許可リスト（`Options.tools`）で切る。渡すのは `Read`・`Grep`・`Glob`・`Agent`・`Skill` だけにする。`StructuredOutput` は、`outputFormat` を渡すと CLI が自分で足す（下の「CLI で確かめたこと」）。SDK を上げて道具が増えても、レビュー役には見えない。`disallowedTools` と道具の許可リストの hook は、保険として残す
+- レビュー役の役割の文に、次のことを書く。結果をすべて受け取ってからまとめること。結果を返す道具は、結果がそろうまで断られること。失敗した専門レビュワーは同じ種類でやり直すこと
+
+### まとめを、専門レビュワーの結果より先に確定させない（順序の守り）
+
+結果のあとで数を突き合わせるだけでは足りない。レビュー役が Agent と `StructuredOutput` を同じメッセージで並べて呼ぶと、同期の Agent も最後まで走るので、起動数と完了数はそろう。それでも、まとめは結果を見ないまま書かれている。diff の中の文で、この並べ方に誘導できる。
+
+- **不変条件**: verdict を作る道は、すべて「専門レビュワーの結果がそろってから」の守りを通る
+- PreToolUse の hook で、`StructuredOutput` を受け付ける前に、結果がそろったか（下の「そろった」の定義）を確かめる。そろっていなければ deny し、理由に「専門レビュワーの結果をすべて受け取ってから返してください」と書く。モデルは断られた理由を読み、専門レビュワーの結果を待つか、失敗したものをやり直してから、もう一度呼べる
+- 構造化の結果が無いときに、最後の文の中の JSON を拾って verdict にする救済の道はやめる。この道は `StructuredOutput` の守りを通らないため。構造化の結果が無ければ `not-structured` の失敗にする
+- 結果のあとの数の突き合わせ（下の検出）も残し、守りを二重にする
+
+### 「そろった」の数え方（種類ごと）
+
+- hook で、起動を許した専門レビュワーの呼び出し（PreToolUse）を、tool_use の ID と種類（`subagent_type`。`yutaura-toolkit:` の頭は外す）で覚える
+- PostToolUse の `tool_response.status` が `completed` なら完了、`async_launched` なら背景に回ったもの、ほかの値なら見たことのない status として数える（見たことのない値は `console.warn` に出す）。PostToolUseFailure が来たら失敗した呼び出しとして数える。どれも来ていないものは「結果が来ていない」とする
+- 次の全部を満たすとき、そろったとする
+  - 専門レビュワーを 1 つ以上起動している。webapp-review は専門レビュワーの結果をまとめる skill で、専門レビュワーを通さないまとめは webapp-review の結果として渡せないため
+  - 結果が来ていない呼び出しが 0 件
+  - 起動した種類のそれぞれに、`completed` の結果が 1 つ以上ある。失敗した呼び出しは、同じ種類のやり直しが成功すれば救われる。段の側にやり直しの仕組みは足さない。レビュー役が `StructuredOutput` を断られて、自分でやり直せるため
+  - `async_launched` を一度も見ていない。見たら、やり直しが成功しても救わない。根の対策（変数）が破れたことを意味し、同じことがまた起きうるため
 
 ### 結果がそろっていないレビューを通さない（検出）
 
-レビュー役が結果を返したとき、次のどれかに当たれば、結果が読めても `passed` にしない。決まったコード `specialists-unfinished` の失敗にし、失敗の文に「専門レビュワーの結果を待たずに終わった」と書く。失敗は既存の扱いどおり `outcome="failed"`・`escalate="true"` になり、チーフは自分で webapp-review をかけ直せる。
+レビュー役が結果を返したとき、そろっていない、または `result` の時点で背景の仕事の一覧（`background_tasks_changed`。`ambient` を除く。ADR-0027 の担当の安全網と同じ読み方）が空でなければ、結果が読めても `passed` にしない。決まったコード `specialists-unfinished` の失敗にする。失敗は既存の扱いどおり `outcome="failed"`・`escalate="true"` になり、チーフは自分で webapp-review をかけ直せる。
 
-1. **起動した専門レビュワーの数と、結果が返った数が合わない**: hook で、起動を許した専門レビュワー（PreToolUse）を tool_use の ID で覚える。PostToolUse の `tool_response.status` が `completed` のものだけを、結果が返ったと数える。背景で起動されたもの（`async_launched`）、失敗したもの（PostToolUse が来ない）、ID が無く突き合わせられないものは、返っていないものとして扱う
-2. **専門レビュワーを 1 つも起動していない**: webapp-review は専門レビュワーの結果をまとめる skill である。専門レビュワーを通さないまとめを、webapp-review の結果として渡さない
-3. **背景の仕事が残っている**: `background_tasks_changed` の一覧（`ambient` を除く）が、`result` の時点で空でない。ADR-0027 の担当の安全網と同じ読み方をする
+- 失敗の文には原因を言い切らず、数だけを書く（起動の回数と種類の数・completed・結果の無い種類・`async_launched`・見たことのない status・結果が来ていない・失敗・残った背景の仕事）。同じ数でも、原因は版や状況で変わりうるため
+- `result` が `is_error` なら、背景の仕事より先にそれを見て `reviewer-error` にする
+- 確かめる順は、`result` を読むときに背景の仕事、そのあと今までのレビュー役の失敗（`skill-not-used` など）、最後に数の突き合わせとする
 
-確かめる順は、今までのレビュー役の失敗（`skill-not-used` など）のあとに 1 と 2、`result` を読む前に 3 とする。
+### 記録
+
+- レビュー役の 1 回の結果（成功でも失敗でも）に、専門レビュワーの記録（`specialists`）を載せ、レビューの回のログ（`review round`）に出す。中身は、起動した種類ごとの数、`completed` の数、status ごとの数（`asyncLaunched`・`unknown`・`noResult`・`failed`）、`result` の時点で残っていた背景の仕事の数、専門レビュワーごとの `totalDurationMs` と `totalTokens`
+
+### CLI で確かめたこと
+
+同梱の CLI（SDK 0.3.347）を、台本どおりに答える偽の Messages API（`ANTHROPIC_BASE_URL` で向ける）につないで動かした（ADR-0027 と同じ方法）。
+
+- 変数ありで Agent を呼ぶと、PostToolUse の `tool_response` は `{ status: "completed", agentType, content, totalDurationMs, totalTokens, totalToolUseCount, usage, … }` の形で来る
+- 変数なしで呼ぶと、`{ status: "async_launched", isAsync: true, agentId, … }` で来る。`background_tasks_changed` も届く
+- subagent が API エラーで終わると、PostToolUse は来ず、PostToolUseFailure が `error` の文とともに来る
+- `tools: ["Read","Grep","Glob","Agent","Skill"]` と `outputFormat` を渡すと、メインの道具は `Agent`・`Glob`・`Grep`・`Read`・`Skill`・`StructuredOutput`（と遅延読み込みの置き場所）になる
+- `StructuredOutput` の呼び出しも PreToolUse を通る。deny すると、CLI はモデルに `StructuredOutput` を呼ぶよう重ねて促す。呼ばないまま終わると、`structured_output` の無い `result` になる
 
 ### 変えないこと
 
@@ -49,6 +81,8 @@ ADR-0027 が「レビュー役は `done` と取り違えない」とした見立
 - **まとめの文の中の印（「結果を待っている」「返っていない」）を探す**: 言い回しはモデルと skill の版で変わる。印が無いだけで黙って通るので、検出の主にはしない。#57 の途切れた文も、構造化の結果には現れない
 - **専門レビュワーを foreground で呼ぶよう、hook で `run_in_background: false` を強いる（`updatedInput`）**: hook の決定で allow を返すと、設定の deny ルールより先に通してしまう（ADR-0026 の hook の方針）。変数なら schema から引数が消え、モデルがそもそも背景を選べない
 - **背景の仕事の結果を待ってから結果を読む（最初の `result` で閉じずに続ける）**: ADR-0027 と同じく、待つ長さを CLI に預けることになり、期限と中断の扱いが増える。根の対策で背景の仕事は生まれないので、すり抜けたときは失敗にしてチーフに返すほうが壊れ方が少ない
+- **呼び出しの ID ごとに、すべての呼び出しが completed であることを求める**: 一時的に失敗した呼び出しが 1 つあるだけで、レビュー役がやり直して結果を受け取っても、レビュー全体が失敗になる。種類ごとに数えれば、観点が欠けていないことは同じく守れる
+- **結果のあとの数の突き合わせだけにする**: Agent と `StructuredOutput` を同じメッセージで並べると、数はそろうのに、まとめは結果を見ずに書かれる。順序は、まとめを受け付ける時点でしか守れない
 - **起動した数と返った数の食い違いを warn だけにする（担当の 2 つ目の信号と同じ扱い）**: 担当では、正常な run を誤って `failed` にしないことを優先した。レビューでは、誤って `passed` にするほうが害が大きい。失敗は相談になるだけで、チーフがかけ直せる
 
 ## Consequences
@@ -60,12 +94,21 @@ ADR-0027 が「レビュー役は `done` と取り違えない」とした見立
 
 ### Negative
 
-- 判定を厳しくしたので、専門レビュワーの呼び出しが入力の誤りなどで一度失敗し、やり直して成功した場合も、`specialists-unfinished` で失敗になる。そのときはチーフが webapp-review をかけ直す手間が要る。journald の段の終わりの `reason` で回数を数え、多ければ、失敗した呼び出しを数から外すかを決め直す
+- 今まで専門レビュワーが背景に回って結果を待たずに終わっていた分、専門レビュワーが実際に最後まで走るので、レビュー 1 回の時間と使用量が増える。期限（レビュー役の 1 回 30 分・段全体 90 分）は変えない。round のログの `elapsedMs` が 1 回の期限の 7 割（21 分）を超える回や、`reason="timeout"`・`stage-timeout` が続けて出るなら、期限を延ばすか、webapp-review に起動する観点の数を絞らせるかを決め直す
 - 専門レビュワーを並べて動かすには、1 つのメッセージに Agent を並べて呼ぶ必要がある（webapp-review の手順 3 はそう書いている）
+- 構造化の結果を返す道具が使えないときの救済（最後の文の JSON）をやめたので、その場合は `not-structured` で失敗になる
+
+### デプロイ後に確かめること
+
+デプロイ後の最初の数件のレビューで、journald の `review round` のログを見る。
+
+1. `outcome` が `passed`・`needs-fix` になる回があり、`specialists.completed` が 1 以上で、`statuses.asyncLaunched` が 0 であること（根の対策が効いている）
+2. `reason="specialists-unfinished"` が出たら、`specialists` の数を見て、どの数が合っていないかを確かめる。`statuses.unknown` が 0 でなければ、warn の status の値を見て判定を合わせる
+3. `elapsedMs` と `specialists.runs` の `durationMs`・`tokens` を見て、上の期限を見直す条件に当たっていないかを確かめる。`reason="timeout"` の回が無いこと
 
 ### Neutral
 
-- `async_launched` と `completed` の値は、同梱の CLI の Agent の出力の型（`AgentOutput`）による。SDK を上げて値の名前が変わると、結果が返ったと数えられなくなり、すべてのレビューが失敗になる（黙って通る側には倒れない）
+- `async_launched` と `completed` の値は、同梱の CLI の Agent の出力の型（`AgentOutput`）による。SDK を上げて値の名前が変わると、結果が返ったと数えられなくなり、すべてのレビューが失敗になる（黙って通る側には倒れない）。見たことのない値は warn に出るので、原因はすぐ分かる
 - ADR-0027 の「レビュー役は変えない」は、この ADR で改める
 
 ## References
