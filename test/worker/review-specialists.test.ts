@@ -20,12 +20,18 @@ describe("SpecialistLedger", () => {
     expect(ledger.unfinished()).toContain("起動 0 回");
   });
 
-  it("起動したすべての種類に completed の結果があれば、まとめてよい", () => {
+  it("起動したすべての種類に completed の結果があり、別の応答のまとめを受け付けていれば、まとめが通る", () => {
     const { ledger } = quietLedger();
+    ledger.observeAssistantMessage("msg_1", [
+      { type: "tool_use", id: "t1", name: "Agent", input: SECURITY },
+      { type: "tool_use", id: "t2", name: "Agent", input: SRE },
+    ]);
     ledger.launch("t1", SECURITY);
     ledger.launch("t2", SRE);
     ledger.finish("t1", completed("security-reviewer"));
     ledger.finish("t2", completed("sre-reviewer"));
+    ledger.observeAssistantMessage("msg_2", [{ type: "tool_use", id: "so-1", name: "StructuredOutput", input: {} }]);
+    ledger.conclude("so-1");
 
     expect(ledger.canConclude()).toBe(true);
     expect(ledger.unfinished()).toBeUndefined();
@@ -109,7 +115,7 @@ describe("SpecialistLedger", () => {
     ledger.finish("t1", completed("security-reviewer"));
 
     expect(ledger.unfinished()).toBe(
-      "専門レビュワーの結果がそろわないまま、レビュー役が結果を返しました（起動 3 回・2 種類、completed 1、結果の無い種類 1、async_launched 0、見たことのない status 0、結果が来ていない 2、失敗 0、残った背景の仕事 0、まとめのあとの起動 0、頼んだのと同じメッセージのまとめ 0、組を確かめられないまとめ 0）",
+      "専門レビュワーの結果がそろわないまま、レビュー役が結果を返しました（起動 3 回・2 種類、completed 1、結果の無い種類 1、async_launched 0、見たことのない status 0、結果が来ていない 2、失敗 0、残った背景の仕事 0、受け付けたまとめ 0、まとめのあとの起動 0、頼んだのと同じメッセージのまとめ 0、組を確かめられないまとめ 0、まとめを断った回数 0）",
     );
   });
 
@@ -131,6 +137,8 @@ describe("SpecialistLedger", () => {
       launchedAfterConclusion: 0,
       concludedAlongsideLaunch: 0,
       concludedUnverified: 0,
+      concluded: 0,
+      refusals: 0,
       runs: [
         { type: "security-reviewer", durationMs: 1000, tokens: 2000 },
         { type: "sre-reviewer", durationMs: 3000, tokens: 4000 },
@@ -259,5 +267,81 @@ describe("SpecialistLedger", () => {
     ledger.finish("t2", completed("security-reviewer"));
 
     expect(ledger.canConclude()).toBe(false);
+  });
+
+  it("受け付けたまとめが 1 つも無ければ、結果がそろっていても、まとめが通らない", () => {
+    const { ledger } = quietLedger();
+    ledger.observeAssistantMessage("msg_1", [{ type: "tool_use", id: "t1", name: "Agent", input: SECURITY }]);
+    ledger.launch("t1", SECURITY);
+    ledger.finish("t1", completed("security-reviewer"));
+
+    expect(ledger.unfinished()).toContain("受け付けたまとめ 0");
+  });
+
+  it("起動を許した専門レビュワーが流れの中に見えていなければ、まとめの組を確かめられないので通さない", () => {
+    const { ledger } = quietLedger();
+    ledger.launch("t1", SECURITY);
+    ledger.finish("t1", completed("security-reviewer"));
+    ledger.observeAssistantMessage("msg_2", [{ type: "tool_use", id: "so-1", name: "StructuredOutput", input: {} }]);
+
+    expect(ledger.canConclude("so-1")).toBe(false);
+    ledger.conclude("so-1");
+    expect(ledger.report().concludedUnverified).toBe(1);
+  });
+
+  it("まとめを断る理由は、状態ごとに分ける", () => {
+    const { ledger } = quietLedger();
+    expect(ledger.refusalReason("so-0")).toContain("まだ 1 つも頼んでいません");
+
+    ledger.observeAssistantMessage("msg_1", [
+      { type: "tool_use", id: "t1", name: "Agent", input: SECURITY },
+      { type: "tool_use", id: "so-1", name: "StructuredOutput", input: {} },
+    ]);
+    ledger.launch("t1", SECURITY);
+    expect(ledger.refusalReason("so-1")).toContain("結果を待っている");
+
+    ledger.fail("t1");
+    expect(ledger.refusalReason("so-1")).toContain("もう一度頼んで");
+
+    ledger.observeAssistantMessage("msg_2", [{ type: "tool_use", id: "t2", name: "Agent", input: SECURITY }]);
+    ledger.launch("t2", SECURITY);
+    ledger.finish("t2", completed("security-reviewer"));
+    expect(ledger.refusalReason("so-1")).toContain("別の応答で呼び直して");
+
+    ledger.observeAssistantMessage("msg_3", [{ type: "tool_use", id: "so-2", name: "StructuredOutput", input: {} }]);
+    expect(ledger.refusalReason("so-2")).toBeUndefined();
+  });
+
+  it("async_launched を見たら、その場で打ち切りを知らせる", async () => {
+    const { ledger } = quietLedger();
+    ledger.launch("t1", SECURITY);
+    ledger.finish("t1", ASYNC);
+
+    expect(await ledger.gaveUp).toContain("async_launched");
+  });
+
+  it("見たことのない status を見たら、その場で打ち切りを知らせる", async () => {
+    const { ledger } = quietLedger();
+    ledger.launch("t1", SECURITY);
+    ledger.finish("t1", { status: "remote_launched" });
+
+    expect(await ledger.gaveUp).toContain("見たことのない status");
+  });
+
+  it("まとめを 3 回断ったら、打ち切りを知らせる", async () => {
+    const { ledger } = quietLedger();
+    ledger.refuse();
+    ledger.refuse();
+    let given = false;
+    void ledger.gaveUp.then(() => {
+      given = true;
+    });
+    await Promise.resolve();
+    expect(given).toBe(false);
+
+    ledger.refuse();
+
+    expect(await ledger.gaveUp).toContain("3 回");
+    expect(ledger.report().refusals).toBe(3);
   });
 });

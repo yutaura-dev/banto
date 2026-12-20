@@ -120,7 +120,7 @@ const READING_TOOLS = ["Read", "Grep", "Glob", "Agent", "Task"];
 const REVIEWER_TOOLS = ["Read", "Grep", "Glob", "Agent", "Skill"];
 const STRUCTURED_OUTPUT_TOOL = "StructuredOutput";
 const NO_SPECIALISTS_AFTER_CONCLUSION = "まとめ（結果を返す道具）を受け付けたあとは、専門レビュワーを新しく頼めません";
-const WAIT_FOR_SPECIALISTS = "専門レビュワーの結果をすべて受け取ってから返してください。結果が返っていない、失敗したままやり直していない、または背景で起動した専門レビュワーがあります";
+const NO_TOOL_USE_ID = "呼び出しの ID が無く、専門レビュワーとまとめが別の応答かを確かめられないため、受け付けられません";
 
 const SUBSCRIPTION_KEY_SOURCE = "none";
 
@@ -128,6 +128,7 @@ const NOT_ASKED = "レビュー役は読むだけの役なので、主人に尋�
 
 const TIMED_OUT = Symbol("timed-out");
 const ABORTED = Symbol("aborted");
+const GAVE_UP = Symbol("gave-up");
 
 type Failure = { ok: false; reason: ReviewFailureReason; error: string };
 type RunResult = { ok: true; verdict: ReviewVerdict } | Failure;
@@ -203,9 +204,12 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
         // 並べて呼ばれると、結果を見ないまま書いたまとめでも数がそろってしまうため（ADR-0038）
         // まとめを受け付けたあとの起動を断る理由: 同じメッセージで StructuredOutput を Agent より先に並べると、まとめは
         // あとから足した専門レビュワーの結果を見ないまま確定するため
+        const refusal = toolName !== STRUCTURED_OUTPUT_TOOL ? undefined : toolUseId === undefined ? NO_TOOL_USE_ID : specialists.refusalReason(toolUseId);
+        // 断った回数を数える理由: CLI はまとめを重ねて促すので、救えないまま断り続けると期限まで空回りするため
+        if (refusal !== undefined) specialists.refuse();
         const decision =
-          toolName === STRUCTURED_OUTPUT_TOOL && (toolUseId === undefined || !specialists.canConclude(toolUseId))
-            ? { allow: false as const, reason: WAIT_FOR_SPECIALISTS }
+          refusal !== undefined
+            ? { allow: false as const, reason: refusal }
             : isSubagentTool(toolName) && !specialists.canLaunch()
               ? { allow: false as const, reason: NO_SPECIALISTS_AFTER_CONCLUSION }
               : reviewerToolDecision(toolName, input);
@@ -323,8 +327,13 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
     };
     try {
       for (;;) {
-        // 期限と止める合図と競わせる理由: abort しても次のメッセージを待ち続ける実装があり、そのときもレビューの段を先へ進めるため
-        const next = await Promise.race([iterator.next(), timedOut, aborted]);
+        // 期限と止める合図と競わせる理由: abort しても次のメッセージを待ち続ける実装があり、そのときもレビューの段を先へ進めるため。
+        // 打ち切りの合図と競わせる理由: 救えないと分かった run を、期限まで空回りさせないため（ADR-0038）
+        const next = await Promise.race([iterator.next(), timedOut, aborted, specialists.gaveUp.then((): typeof GAVE_UP => GAVE_UP)]);
+        if (next === GAVE_UP) {
+          stop();
+          return { ok: false, reason: "specialists-unfinished", error: specialists.giveUpError() };
+        }
         if (next === TIMED_OUT) {
           stop();
           return { ok: false, reason: "timeout", error: `期限（${Math.round(timeoutMs / 60_000)} 分）までにレビューが終わらなかったので止めました` };

@@ -111,11 +111,24 @@ function assistantMessage(id: string | undefined, toolUses: { id: string; name: 
   };
 }
 
-/** 専門レビュワーを頼み、結果が返る（PreToolUse と、status が completed の PostToolUse の両方が来る） */
-async function askSpecialist(options: ReviewQueryOptions, toolUseId: string, input: Record<string, unknown> = SECURITY) {
+/** 専門レビュワーを頼み、結果が返る（流れに Agent の tool_use が出て、PreToolUse と、status が completed の PostToolUse の両方が来る） */
+async function* askSpecialist(options: ReviewQueryOptions, toolUseId: string, input: Record<string, unknown> = SECURITY) {
+  yield assistantMessage(`msg-${toolUseId}`, [{ id: toolUseId, name: "Agent", input }]);
   await preToolUse(options, "Agent", input, toolUseId);
   const type = String(input.subagent_type).replace(/^yutaura-toolkit:/, "");
   await postToolUse(options, "Agent", input, toolUseId, { status: "completed", agentType: type, totalDurationMs: 1000, totalTokens: 2000, content: [{ type: "text", text: "指摘なし" }] });
+}
+
+/** 流れに Agent の tool_use を出したあと、その専門レビュワーの hook（PreToolUse と completed の PostToolUse）だけを呼ぶ */
+async function runSpecialist(options: ReviewQueryOptions, toolUseId: string, input: Record<string, unknown> = SECURITY) {
+  await preToolUse(options, "Agent", input, toolUseId);
+  await postToolUse(options, "Agent", input, toolUseId, { status: "completed", agentType: "security-reviewer", totalDurationMs: 1000, totalTokens: 2000 });
+}
+
+/** 専門レビュワーの結果を受け取ったあとの別の応答で、まとめ（StructuredOutput）を呼ぶ */
+async function* concludes(options: ReviewQueryOptions, toolUseId = "so-final") {
+  yield assistantMessage(`msg-${toolUseId}`, [{ id: toolUseId, name: "StructuredOutput", input: CLEAN }]);
+  await preToolUse(options, "StructuredOutput", CLEAN, toolUseId);
 }
 
 /** webapp-review を呼び、専門レビュワーの結果を受け取ってから結果を返す */
@@ -123,7 +136,8 @@ function reviews(result: Record<string, unknown>): Script {
   return async function* (options) {
     yield INIT;
     await useSkill(options, SKILL);
-    await askSpecialist(options, "agent-1");
+    yield* askSpecialist(options, "agent-1");
+    yield* concludes(options);
     yield { type: "result", subtype: "success", is_error: false, result: "", ...result };
   };
 }
@@ -575,9 +589,10 @@ function reviewsWithBantoRules(result: Record<string, unknown>): Script {
   return async function* (options) {
     yield BANTO_INIT;
     await useSkill(options, SKILL);
-    await askSpecialist(options, "agent-1");
+    yield* askSpecialist(options, "agent-1");
     await preToolUse(options, "Skill", BANTO_SKILL);
     await postToolUse(options, "Skill", BANTO_SKILL);
+    yield* concludes(options);
     yield { type: "result", subtype: "success", is_error: false, result: "", ...result };
   };
 }
@@ -843,16 +858,24 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
     expect(calls[0]?.options.disallowedTools).toEqual(expect.arrayContaining(["Monitor", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "Workflow"]));
   });
 
-  it("専門レビュワーが背景で起動されたまま（結果が async_launched）まとめを返したら、指摘が無くても通さずに失敗にする", async () => {
+  it("専門レビュワーが背景で起動された（結果が async_launched）ら、まとめを待たずにその場で打ち切って失敗にする", async () => {
+    let continued = false;
     const { review } = runner(async function* (options) {
       yield INIT;
       await useSkill(options, SKILL);
+      yield assistantMessage("msg_1", [{ id: "agent-1", name: "Agent", input: SECURITY }]);
       await preToolUse(options, "Agent", SECURITY, "agent-1");
       await postToolUse(options, "Agent", SECURITY, "agent-1", { status: "async_launched", agentId: "a-1", description: "security", prompt: "x" });
+      yield { type: "system", subtype: "status" };
+      continued = true;
+      yield* concludes(options);
       yield DONE;
     });
 
-    expect(await review(PR, () => {})).toMatchObject({
+    const outcome = await review(PR, () => {});
+
+    expect(continued).toBe(false);
+    expect(outcome).toMatchObject({
       ok: false,
       reason: "specialists-unfinished",
       error: expect.stringContaining("async_launched 1"),
@@ -865,7 +888,7 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
     const { review } = runner(async function* (options) {
       yield INIT;
       await useSkill(options, SKILL);
-      await askSpecialist(options, "agent-1");
+      yield* askSpecialist(options, "agent-1");
       await preToolUse(options, "Agent", SRE, "agent-2");
       yield DONE;
     });
@@ -877,7 +900,7 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
     const { review } = runner(async function* (options) {
       yield INIT;
       await useSkill(options, SKILL);
-      await askSpecialist(options, "agent-1");
+      yield* askSpecialist(options, "agent-1");
       yield { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "x", task_type: "local_agent" }] };
       yield DONE;
     });
@@ -889,9 +912,10 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
     const { review } = runner(async function* (options) {
       yield INIT;
       await useSkill(options, SKILL);
-      await askSpecialist(options, "agent-1");
+      yield* askSpecialist(options, "agent-1");
       yield { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "x", task_type: "local_agent" }] };
       yield { type: "system", subtype: "background_tasks_changed", tasks: [] };
+      yield* concludes(options);
       yield DONE;
     });
 
@@ -912,8 +936,9 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
     const { review } = runner(async function* (options) {
       yield INIT;
       await useSkill(options, SKILL);
-      await askSpecialist(options, "agent-1");
+      yield* askSpecialist(options, "agent-1");
       await preToolUse(options, "Agent", { subagent_type: "general-purpose", prompt: "x" }, "agent-2");
+      yield* concludes(options);
       yield DONE;
     });
 
@@ -924,8 +949,9 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
     const { review } = runner(async function* (options) {
       yield INIT;
       await useSkill(options, SKILL);
-      await askSpecialist(options, "agent-1");
-      await askSpecialist(options, "agent-2", SRE);
+      yield* askSpecialist(options, "agent-1");
+      yield* askSpecialist(options, "agent-2", SRE);
+      yield* concludes(options);
       yield DONE;
     });
 
@@ -960,7 +986,7 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
     const { review } = runner(async function* (options) {
       yield INIT;
       await useSkill(options, SKILL);
-      await askSpecialist(options, "agent-1");
+      yield* askSpecialist(options, "agent-1");
       yield assistantMessage("msg_2", [{ id: "so-1", name: "StructuredOutput", input: CLEAN }]);
       await preToolUse(options, "StructuredOutput", CLEAN, "so-1");
       afterConclusion = await preToolUse(options, "Agent", SRE, "agent-2");
@@ -978,7 +1004,7 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
       yield INIT;
       await useSkill(options, SKILL);
       // CLI が assistant のメッセージを流すより先に、hook を Agent・StructuredOutput の順で呼んだ場合
-      await askSpecialist(options, "agent-1");
+      await runSpecialist(options, "agent-1");
       await preToolUse(options, "StructuredOutput", CLEAN, "so-1");
       yield assistantMessage("msg_1", [
         { id: "agent-1", name: "Agent", input: SECURITY },
@@ -999,7 +1025,7 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
         { id: "agent-1", name: "Agent", input: SECURITY },
         { id: "so-1", name: "StructuredOutput", input: CLEAN },
       ]);
-      await askSpecialist(options, "agent-1");
+      await runSpecialist(options, "agent-1");
       first = await preToolUse(options, "StructuredOutput", CLEAN, "so-1");
       yield assistantMessage("msg_2", [{ id: "so-2", name: "StructuredOutput", input: CLEAN }]);
       await preToolUse(options, "StructuredOutput", CLEAN, "so-2");
@@ -1016,7 +1042,7 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
     const { review } = runner(async function* (options) {
       yield INIT;
       await useSkill(options, SKILL);
-      await askSpecialist(options, "agent-1");
+      yield* askSpecialist(options, "agent-1");
       yield assistantMessage(
         "msg_2",
         [
@@ -1038,7 +1064,7 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
       yield INIT;
       await useSkill(options, SKILL);
       yield assistantMessage("msg_1", [{ id: "agent-1", name: "Agent", input: SECURITY }]);
-      await askSpecialist(options, "agent-1");
+      await runSpecialist(options, "agent-1");
       // まとめのブロックが流れに届くより先に、CLI がまとめの hook を呼んで受け付けた場合
       await preToolUse(options, "StructuredOutput", CLEAN, "so-1");
       yield assistantMessage("msg_1", [{ id: "so-1", name: "StructuredOutput", input: CLEAN }]);
@@ -1053,7 +1079,7 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
     const { review } = runner(async function* (options) {
       yield INIT;
       await useSkill(options, SKILL);
-      await askSpecialist(options, "agent-1");
+      yield* askSpecialist(options, "agent-1");
       const [hook] = options.hooks.PreToolUse[0]?.hooks ?? [];
       decision = await hook?.({ tool_name: "StructuredOutput", tool_input: CLEAN }, undefined, { signal: new AbortController().signal });
       yield DONE;
@@ -1062,6 +1088,39 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
     await review(PR, () => {});
 
     expect(decision).toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
+  });
+
+  it("まとめを 3 回断ったら、期限を待たずにその場で打ち切って失敗にする", async () => {
+    const decisions: unknown[] = [];
+    let continued = false;
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      for (const id of ["so-1", "so-2", "so-3"]) {
+        yield assistantMessage(`msg-${id}`, [{ id, name: "StructuredOutput", input: CLEAN }]);
+        decisions.push(await preToolUse(options, "StructuredOutput", CLEAN, id));
+      }
+      yield { type: "system", subtype: "status" };
+      continued = true;
+      yield DONE;
+    });
+
+    const outcome = await review(PR, () => {});
+
+    expect(decisions).toHaveLength(3);
+    expect(continued).toBe(false);
+    expect(outcome).toMatchObject({ ok: false, reason: "specialists-unfinished", error: expect.stringContaining("3 回"), specialists: { refusals: 3 } });
+  });
+
+  it("まとめを受け付けずに result に構造化の結果があれば、失敗にする", async () => {
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      yield* askSpecialist(options, "agent-1");
+      yield DONE;
+    });
+
+    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "specialists-unfinished", error: expect.stringContaining("受け付けたまとめ 0") });
   });
 
   it("専門レビュワーを 1 つも起動していなければ、StructuredOutput を断る", async () => {
@@ -1082,9 +1141,11 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
     const { review } = runner(async function* (options) {
       yield INIT;
       await useSkill(options, SKILL);
+      yield assistantMessage("msg_1", [{ id: "agent-1", name: "Agent", input: SECURITY }]);
       await preToolUse(options, "Agent", SECURITY, "agent-1");
       await postToolUseFailure(options, "Agent", SECURITY, "agent-1");
-      await askSpecialist(options, "agent-2");
+      yield* askSpecialist(options, "agent-2");
+      yield* concludes(options);
       yield DONE;
     });
 
