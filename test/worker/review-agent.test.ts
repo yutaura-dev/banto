@@ -961,6 +961,64 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
     expect(outcome).toMatchObject({ ok: true, specialists: { launched: { "security-reviewer": 1 }, launchedAfterConclusion: 0 } });
   });
 
+  it("専門レビュワーを頼んだのと同じメッセージにまとめを書いたら、CLI が Agent を先に終えてからまとめを受け付けても、通さない", async () => {
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      // CLI が assistant のメッセージを流すより先に、hook を Agent・StructuredOutput の順で呼んだ場合
+      await askSpecialist(options, "agent-1");
+      await preToolUse(options, "StructuredOutput", CLEAN, "so-1");
+      yield {
+        type: "assistant",
+        parent_tool_use_id: null,
+        message: { content: [{ type: "tool_use", id: "agent-1", name: "Agent", input: SECURITY }, { type: "tool_use", id: "so-1", name: "StructuredOutput", input: CLEAN }] },
+      };
+      yield DONE;
+    });
+
+    expect(await review(PR, () => {})).toMatchObject({ ok: false, reason: "specialists-unfinished", specialists: { concludedAlongsideLaunch: 1 } });
+  });
+
+  it("専門レビュワーを頼んだのと同じメッセージのまとめは、流れで先に見えていれば断り、別のメッセージで書き直せば通す", async () => {
+    let first: unknown;
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      yield {
+        type: "assistant",
+        parent_tool_use_id: null,
+        message: { content: [{ type: "tool_use", id: "agent-1", name: "Agent", input: SECURITY }, { type: "tool_use", id: "so-1", name: "StructuredOutput", input: CLEAN }] },
+      };
+      await askSpecialist(options, "agent-1");
+      first = await preToolUse(options, "StructuredOutput", CLEAN, "so-1");
+      yield { type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "tool_use", id: "so-2", name: "StructuredOutput", input: CLEAN }] } };
+      await preToolUse(options, "StructuredOutput", CLEAN, "so-2");
+      yield DONE;
+    });
+
+    const outcome = await review(PR, () => {});
+
+    expect(first).toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
+    expect(outcome).toMatchObject({ ok: true });
+  });
+
+  it("専門レビュワーの中（subagent）のメッセージは、まとめと同じメッセージかの判定に使わない", async () => {
+    const { review } = runner(async function* (options) {
+      yield INIT;
+      await useSkill(options, SKILL);
+      await askSpecialist(options, "agent-1");
+      yield {
+        type: "assistant",
+        parent_tool_use_id: "agent-1",
+        message: { content: [{ type: "tool_use", id: "inner", name: "Agent", input: SECURITY }, { type: "tool_use", id: "so-1", name: "StructuredOutput", input: CLEAN }] },
+      };
+      await preToolUse(options, "StructuredOutput", CLEAN, "so-1");
+      yield DONE;
+    });
+
+    expect(await review(PR, () => {})).toMatchObject({ ok: true });
+  });
+
   it("専門レビュワーを 1 つも起動していなければ、StructuredOutput を断る", async () => {
     let decision: unknown;
     const { review } = runner(async function* (options) {

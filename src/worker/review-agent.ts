@@ -204,7 +204,7 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
         // まとめを受け付けたあとの起動を断る理由: 同じメッセージで StructuredOutput を Agent より先に並べると、まとめは
         // あとから足した専門レビュワーの結果を見ないまま確定するため
         const decision =
-          toolName === STRUCTURED_OUTPUT_TOOL && !specialists.canConclude()
+          toolName === STRUCTURED_OUTPUT_TOOL && !specialists.canConclude(toolUseId)
             ? { allow: false as const, reason: WAIT_FOR_SPECIALISTS }
             : isSubagentTool(toolName) && !specialists.canLaunch()
               ? { allow: false as const, reason: NO_SPECIALISTS_AFTER_CONCLUSION }
@@ -212,7 +212,7 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
         if (decision.allow) {
           // ID が無いときも数える理由: 結果と突き合わせられないものを、結果が返ったものとして扱わないため
           if (isSubagentTool(toolName)) specialists.launch(toolUseId ?? crypto.randomUUID(), input);
-          if (toolName === STRUCTURED_OUTPUT_TOOL) specialists.conclude();
+          if (toolName === STRUCTURED_OUTPUT_TOOL) specialists.conclude(toolUseId);
           return {};
         }
         if (!deniedTools.includes(toolName)) deniedTools.push(toolName);
@@ -362,6 +362,11 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
           // 最後の文の JSON を拾わない理由: StructuredOutput を通らない結果は、専門レビュワーの結果がそろうまで断る守り（ADR-0038）を通らないため
           const verdict = parseVerdict(structured_output);
           return verdict === undefined ? { ok: false, reason: "not-structured", error: "レビュー役が結果を決まった形で返しませんでした" } : { ok: true, verdict };
+        }
+        // 流れの中では assistant のメッセージが result より必ず先に届くので、hook の呼ばれる時機に関係なく、事後の突き合わせに間に合う
+        if (type === "assistant" && (message as { parent_tool_use_id?: unknown }).parent_tool_use_id == null) {
+          const content = (message as { message?: { content?: unknown } }).message?.content;
+          if (Array.isArray(content)) specialists.observeAssistantMessage(content);
         }
         for (const event of tracker.read(message)) onEvent(event);
       }

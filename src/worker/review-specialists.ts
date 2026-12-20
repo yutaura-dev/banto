@@ -1,4 +1,4 @@
-import { REVIEWER_PLUGIN_NAME } from "./reviewer-guard";
+import { isSubagentTool, REVIEWER_PLUGIN_NAME } from "./reviewer-guard";
 
 /**
  * レビュー役が起動した専門レビュワーと、その結果の記録（ADR-0038）。round のログに載せ、失敗の原因を journald から分けられるようにする。
@@ -10,6 +10,7 @@ export type SpecialistReport = {
   statuses: { asyncLaunched: number; unknown: number; noResult: number; failed: number };
   backgroundTasksLeft: number;
   launchedAfterConclusion: number;
+  concludedAlongsideLaunch: number;
   runs: { type: string; durationMs?: number; tokens?: number }[];
 };
 
@@ -27,6 +28,9 @@ export class SpecialistLedger {
   private backgroundTasksLeft = 0;
   private concluded = false;
   private launchedAfterConclusion = 0;
+  // 専門レビュワーを頼んだのと同じ assistant のメッセージに書かれたまとめの ID と、受け付けたまとめの ID
+  private readonly writtenAlongsideLaunch = new Set<string>();
+  private readonly accepted = new Set<string>();
 
   constructor(private readonly warn: (...args: unknown[]) => void = console.warn) {}
 
@@ -59,8 +63,23 @@ export class SpecialistLedger {
    * まとめ（StructuredOutput）を受け付けたことを記録する。以後の起動は断らせ、起きたら数える。
    * 理由: まとめは受け付けた時点の結果だけで書かれている。そのあとに足した専門レビュワーの結果は、まとめに入っていないため
    */
-  conclude(): void {
+  conclude(toolUseId?: string): void {
     this.concluded = true;
+    if (toolUseId !== undefined) this.accepted.add(toolUseId);
+  }
+
+  /**
+   * レビュー役（subagent でない）の assistant のメッセージを読み、専門レビュワーを頼んだのと同じメッセージに書かれたまとめを覚える。
+   * 理由: そのまとめは、専門レビュワーの結果を見る前に書かれている。CLI が同じメッセージの Agent を最後まで動かしてから
+   * まとめの hook を呼ぶと、hook の時点では数がそろって見えるため、メッセージの組で確かめる
+   */
+  observeAssistantMessage(content: readonly unknown[]): void {
+    const blocks = content.filter((block): block is { type: "tool_use"; id: string; name: string } => {
+      const { type, id, name } = (block ?? {}) as Record<string, unknown>;
+      return type === "tool_use" && typeof id === "string" && typeof name === "string";
+    });
+    if (!blocks.some((block) => isSubagentTool(block.name))) return;
+    for (const block of blocks) if (block.name === STRUCTURED_OUTPUT) this.writtenAlongsideLaunch.add(block.id);
   }
 
   canLaunch(): boolean {
@@ -77,20 +96,21 @@ export class SpecialistLedger {
   }
 
   /** まとめ（StructuredOutput）を受け付けてよいか。背景の仕事の数は result の時点でしか分からないので、ここでは見ない */
-  canConclude(): boolean {
+  canConclude(toolUseId?: string): boolean {
+    if (toolUseId !== undefined && this.writtenAlongsideLaunch.has(toolUseId)) return false;
     const report = this.report();
     return this.calls.size > 0 && report.statuses.noResult === 0 && report.statuses.asyncLaunched === 0 && this.typesWithoutResult() === 0;
   }
 
   /** 結果がそろっていなければ、数だけを書いた失敗の文を返す。原因を言い切らない理由: 同じ数でも原因は版や状況で変わりうるため */
   unfinished(): string | undefined {
-    if (this.canConclude() && this.backgroundTasksLeft === 0 && this.launchedAfterConclusion === 0) return undefined;
+    if (this.canConclude() && this.backgroundTasksLeft === 0 && this.launchedAfterConclusion === 0 && this.concludedAlongsideLaunch() === 0) return undefined;
     const { launched, completed, statuses, backgroundTasksLeft } = this.report();
     return (
       "専門レビュワーの結果がそろわないまま、レビュー役が結果を返しました（" +
       `起動 ${this.calls.size} 回・${Object.keys(launched).length} 種類、completed ${completed}、結果の無い種類 ${this.typesWithoutResult()}、` +
       `async_launched ${statuses.asyncLaunched}、見たことのない status ${statuses.unknown}、結果が来ていない ${statuses.noResult}、失敗 ${statuses.failed}、` +
-      `残った背景の仕事 ${backgroundTasksLeft}、まとめのあとの起動 ${this.launchedAfterConclusion}）`
+      `残った背景の仕事 ${backgroundTasksLeft}、まとめのあとの起動 ${this.launchedAfterConclusion}、頼んだのと同じメッセージのまとめ ${this.concludedAlongsideLaunch()}）`
     );
   }
 
@@ -106,7 +126,13 @@ export class SpecialistLedger {
       else if (call.state === "pending") statuses.noResult += 1;
       else statuses.failed += 1;
     }
-    return { launched, completed, statuses, backgroundTasksLeft: this.backgroundTasksLeft, launchedAfterConclusion: this.launchedAfterConclusion, runs: [...this.runs] };
+    return { launched, completed, statuses, backgroundTasksLeft: this.backgroundTasksLeft, launchedAfterConclusion: this.launchedAfterConclusion,
+      concludedAlongsideLaunch: this.concludedAlongsideLaunch(),
+      runs: [...this.runs] };
+  }
+
+  private concludedAlongsideLaunch(): number {
+    return [...this.accepted].filter((id) => this.writtenAlongsideLaunch.has(id)).length;
   }
 
   private typesWithoutResult(): number {
@@ -115,6 +141,8 @@ export class SpecialistLedger {
     return [...types].filter((type) => !done.has(type)).length;
   }
 }
+
+const STRUCTURED_OUTPUT = "StructuredOutput";
 
 function specialistType(value: unknown): string {
   const type = String(value);

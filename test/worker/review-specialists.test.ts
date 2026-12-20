@@ -109,7 +109,7 @@ describe("SpecialistLedger", () => {
     ledger.finish("t1", completed("security-reviewer"));
 
     expect(ledger.unfinished()).toBe(
-      "専門レビュワーの結果がそろわないまま、レビュー役が結果を返しました（起動 3 回・2 種類、completed 1、結果の無い種類 1、async_launched 0、見たことのない status 0、結果が来ていない 2、失敗 0、残った背景の仕事 0、まとめのあとの起動 0）",
+      "専門レビュワーの結果がそろわないまま、レビュー役が結果を返しました（起動 3 回・2 種類、completed 1、結果の無い種類 1、async_launched 0、見たことのない status 0、結果が来ていない 2、失敗 0、残った背景の仕事 0、まとめのあとの起動 0、頼んだのと同じメッセージのまとめ 0）",
     );
   });
 
@@ -129,6 +129,7 @@ describe("SpecialistLedger", () => {
       statuses: { asyncLaunched: 0, unknown: 0, noResult: 0, failed: 1 },
       backgroundTasksLeft: 0,
       launchedAfterConclusion: 0,
+      concludedAlongsideLaunch: 0,
       runs: [
         { type: "security-reviewer", durationMs: 1000, tokens: 2000 },
         { type: "sre-reviewer", durationMs: 3000, tokens: 4000 },
@@ -153,5 +154,43 @@ describe("SpecialistLedger", () => {
     const { ledger } = quietLedger();
 
     expect(ledger.canLaunch()).toBe(true);
+  });
+
+  it("専門レビュワーを頼んだのと同じメッセージに書かれたまとめを受け付けたら、結果がそろっていても、まとめが通らない", () => {
+    const { ledger } = quietLedger();
+    ledger.observeAssistantMessage([
+      { type: "tool_use", id: "t1", name: "Agent", input: SECURITY },
+      { type: "tool_use", id: "so-1", name: "StructuredOutput", input: {} },
+    ]);
+    ledger.launch("t1", SECURITY);
+    ledger.finish("t1", completed("security-reviewer"));
+    ledger.conclude("so-1");
+
+    expect(ledger.unfinished()).toContain("頼んだのと同じメッセージのまとめ 1");
+    expect(ledger.report().concludedAlongsideLaunch).toBe(1);
+  });
+
+  it("専門レビュワーを頼んだのと同じメッセージに書かれたまとめは、受け付けてよいとしない", () => {
+    const { ledger } = quietLedger();
+    ledger.launch("t1", SECURITY);
+    ledger.finish("t1", completed("security-reviewer"));
+    ledger.observeAssistantMessage([
+      { type: "tool_use", id: "t2", name: "Agent", input: SRE },
+      { type: "tool_use", id: "so-1", name: "StructuredOutput", input: {} },
+    ]);
+
+    expect(ledger.canConclude("so-1")).toBe(false);
+  });
+
+  it("結果を受け取ったあとの別のメッセージに書かれたまとめは、受け付けてよい", () => {
+    const { ledger } = quietLedger();
+    ledger.observeAssistantMessage([{ type: "tool_use", id: "t1", name: "Agent", input: SECURITY }]);
+    ledger.launch("t1", SECURITY);
+    ledger.finish("t1", completed("security-reviewer"));
+    ledger.observeAssistantMessage([{ type: "tool_use", id: "so-1", name: "StructuredOutput", input: {} }]);
+    ledger.conclude("so-1");
+
+    expect(ledger.canConclude("so-1")).toBe(true);
+    expect(ledger.unfinished()).toBeUndefined();
   });
 });
