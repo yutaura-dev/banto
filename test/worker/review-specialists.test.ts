@@ -328,10 +328,11 @@ describe("SpecialistLedger", () => {
     expect(await ledger.gaveUp).toContain("見たことのない status");
   });
 
-  it("まとめを 3 回断ったら、打ち切りを知らせる", async () => {
+  it("同じ理由で、専門レビュワーの進みが無いまま 3 回続けて断ったら、打ち切りを知らせる", async () => {
     const { ledger } = quietLedger();
-    ledger.refuse();
-    ledger.refuse();
+    const reason = ledger.refusalReason("so-1") ?? "";
+    ledger.refuse(reason);
+    ledger.refuse(reason);
     let given = false;
     void ledger.gaveUp.then(() => {
       given = true;
@@ -339,9 +340,42 @@ describe("SpecialistLedger", () => {
     await Promise.resolve();
     expect(given).toBe(false);
 
-    ledger.refuse();
+    ledger.refuse(reason);
 
     expect(await ledger.gaveUp).toContain("3 回");
     expect(ledger.report().refusals).toBe(3);
+  });
+
+  it("断るあいだに専門レビュワーの結果が返っていれば、断った回数が 3 回を超えても打ち切らない", async () => {
+    const { ledger } = quietLedger();
+    let given = false;
+    void ledger.gaveUp.then(() => {
+      given = true;
+    });
+    for (const id of ["t1", "t2", "t3"]) {
+      ledger.launch(id, SECURITY);
+      ledger.refuse("結果を待っている専門レビュワーがあります");
+      ledger.finish(id, completed("security-reviewer"));
+    }
+    ledger.refuse("結果を待っている専門レビュワーがあります");
+
+    await Promise.resolve();
+    expect(given).toBe(false);
+    expect(ledger.report().refusals).toBe(4);
+  });
+
+  it("断る理由が変わったら、続けて断った回数を数え直す", async () => {
+    const { ledger } = quietLedger();
+    let given = false;
+    void ledger.gaveUp.then(() => {
+      given = true;
+    });
+    ledger.refuse("理由A");
+    ledger.refuse("理由A");
+    ledger.refuse("理由B");
+    ledger.refuse("理由B");
+
+    await Promise.resolve();
+    expect(given).toBe(false);
   });
 });

@@ -206,7 +206,7 @@ export function createReviewRunner(options: ReviewRunnerOptions) {
         // あとから足した専門レビュワーの結果を見ないまま確定するため
         const refusal = toolName !== STRUCTURED_OUTPUT_TOOL ? undefined : toolUseId === undefined ? NO_TOOL_USE_ID : specialists.refusalReason(toolUseId);
         // 断った回数を数える理由: CLI はまとめを重ねて促すので、救えないまま断り続けると期限まで空回りするため
-        if (refusal !== undefined) specialists.refuse();
+        if (refusal !== undefined) specialists.refuse(refusal);
         const decision =
           refusal !== undefined
             ? { allow: false as const, reason: refusal }

@@ -1090,7 +1090,7 @@ describe("専門レビュワーの結果がそろってからまとめさせる�
     expect(decision).toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
   });
 
-  it("まとめを 3 回断ったら、期限を待たずにその場で打ち切って失敗にする", async () => {
+  it("専門レビュワーを頼まないまま、まとめを同じ理由で 3 回断ったら、期限を待たずにその場で打ち切って失敗にする", async () => {
     const decisions: unknown[] = [];
     let continued = false;
     const { review } = runner(async function* (options) {
