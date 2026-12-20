@@ -7,8 +7,8 @@ id: chief
 display_name: 王翦
 icon_emoji: ":banto-ousen:"
 channels:
-  listen: ["#main"]
-  post: ["#main", "#worker"]
+  listen: ["#banto-main"]
+  post: ["#banto-main", "#banto-tedai"]
 checkin: false
 tools:
   banto: [reply, post, post_image, delegate, continue, answer, settings, change_settings, deploy, nixos_switch]

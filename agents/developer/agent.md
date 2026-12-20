@@ -7,8 +7,8 @@ id: developer
 display_name: 蒙恬
 icon_emoji: ":banto-moten:"
 channels:
-  listen: ["#worker"]
-  post: ["#worker"]
+  listen: ["#banto-tedai"]
+  post: ["#banto-tedai"]
 checkin: true
 tools:
   banto: [env_keys]
