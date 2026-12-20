@@ -39,6 +39,8 @@ export class SpecialistLedger {
   private readonly conclusionResponses = new Map<string, string | null>();
   private readonly accepted = new Set<string>();
   private refusals = 0;
+  private lastRefusal: string | undefined;
+  private refusalStreak = 0;
   private giveUpReason: string | undefined;
   private resolveGiveUp: (reason: string) => void = () => {};
   /** 救えないと分かったときに、理由とともに解決する。レビュー役を期限まで待たずに打ち切るため */
@@ -50,6 +52,7 @@ export class SpecialistLedger {
 
   launch(toolUseId: string, input: Record<string, unknown>): void {
     if (this.concluded) this.launchedAfterConclusion += 1;
+    this.progressed();
     this.calls.set(toolUseId, { type: specialistType(input.subagent_type), state: "pending" });
   }
 
@@ -59,6 +62,7 @@ export class SpecialistLedger {
     const { status, totalDurationMs, totalTokens } = (typeof response === "object" && response !== null ? response : {}) as Record<string, unknown>;
     if (status === "completed") {
       call.state = "completed";
+      this.progressed();
       this.runs.push({
         type: call.type,
         ...(typeof totalDurationMs === "number" ? { durationMs: totalDurationMs } : {}),
@@ -106,7 +110,9 @@ export class SpecialistLedger {
 
   fail(toolUseId: string | undefined): void {
     const call = toolUseId === undefined ? undefined : this.calls.get(toolUseId);
-    if (call !== undefined) call.state = "failed";
+    if (call === undefined) return;
+    call.state = "failed";
+    this.progressed();
   }
 
   backgroundTasksLeftAtResult(count: number): void {
@@ -136,10 +142,20 @@ export class SpecialistLedger {
     return undefined;
   }
 
-  /** まとめを断ったことを数える。上限に達したら打ち切りを知らせる */
-  refuse(): void {
+  /**
+   * まとめを断ったことを数える。同じ理由で、専門レビュワーの進みが無いまま上限まで続けて断ったら、打ち切りを知らせる。
+   * 断った合計で打ち切らない理由: 結果を待つあいだの断りは正当な待ちで、専門レビュワーが多いレビューほど合計が増え、正常なレビューまで失敗にしてしまうため
+   */
+  refuse(reason: string): void {
     this.refusals += 1;
-    if (this.refusals >= MAX_CONCLUSION_REFUSALS) this.giveUp(`まとめを ${this.refusals} 回断りました`);
+    this.refusalStreak = reason === this.lastRefusal ? this.refusalStreak + 1 : 1;
+    this.lastRefusal = reason;
+    if (this.refusalStreak >= MAX_CONCLUSION_REFUSALS) this.giveUp(`同じ理由で、専門レビュワーの進みが無いまま、まとめを ${this.refusalStreak} 回続けて断りました（${reason}）`);
+  }
+
+  private progressed(): void {
+    this.lastRefusal = undefined;
+    this.refusalStreak = 0;
   }
 
   /** 打ち切ったときの失敗の文。理由に数を添える */
